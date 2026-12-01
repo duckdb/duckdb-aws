@@ -1,0 +1,50 @@
+{
+  "version": "2.0",
+  "metadata": {
+    "apiVersion": "2024-01-01",
+    "endpointPrefix": "testsvc",
+    "protocol": "rest-json",
+    "protocols": ["rest-json"],
+    "serviceFullName": "Test Service for aws_sdk_call",
+    "serviceId": "TestSvc",
+    "signatureVersion": "v4",
+    "uid": "testsvc-2024-01-01"
+  },
+  "operations": {
+    "PatchThing": {
+      "name": "PatchThing",
+      "http": {"method": "PATCH", "requestUri": "/things/{name}"},
+      "input": {"shape": "PatchThingRequest"},
+      "output": {"shape": "ThingResponse"}
+    },
+    "GetThingWithBody": {
+      "name": "GetThingWithBody",
+      "http": {"method": "GET", "requestUri": "/things"},
+      "input": {"shape": "GetThingWithBodyRequest"},
+      "output": {"shape": "ThingResponse"}
+    }
+  },
+  "shapes": {
+    "PatchThingRequest": {
+      "type": "structure",
+      "required": ["name"],
+      "members": {
+        "name": {"shape": "String", "location": "uri", "locationName": "name"},
+        "description": {"shape": "String"}
+      }
+    },
+    "GetThingWithBodyRequest": {
+      "type": "structure",
+      "members": {
+        "filter": {"shape": "String"}
+      }
+    },
+    "ThingResponse": {
+      "type": "structure",
+      "members": {
+        "name": {"shape": "String"}
+      }
+    },
+    "String": {"type": "string"}
+  }
+}

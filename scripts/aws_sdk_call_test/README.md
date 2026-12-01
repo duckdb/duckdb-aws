@@ -1,10 +1,14 @@
 # aws_sdk_call offline stub harness
 
-`stub_server.py` is a tiny HTTP server shaped like the S3 Tables control plane: paginated
-`GET /buckets` over three fixed table buckets, and a modelled `NotFoundException` for
-`GET /buckets/<anything>`. It lets `test/sql/env/aws_sdk_call_stub.test` exercise the
-aws_sdk_call response path - auto-pagination, result unnesting, error rows, VARIANT output -
-deterministically, with no AWS account and no network beyond localhost.
+`stub_server.py` is a tiny HTTP server shaped like the S3 Tables and Redshift Serverless
+control planes, covering every HTTP method the interpreter can issue: paginated
+`GET /buckets` over three fixed table buckets, a modelled `NotFoundException` for
+`GET /buckets/<anything>`, `PUT /buckets` (CreateTableBucket), `DELETE /buckets/<arn>`
+(a bodyless 204), the 'json'-protocol `POST /` for ListWorkgroups (paginated), and a
+GetCredentials that alternates 429 ThrottlingException / 200 per call so the retry loop's
+success-after-throttle path is deterministic. It lets `test/sql/env/aws_sdk_call_stub.test`
+exercise the aws_sdk_call response path - auto-pagination, result unnesting, error rows,
+retry status reset, VARIANT output - with no AWS account and no network beyond localhost.
 
 Run it manually:
 

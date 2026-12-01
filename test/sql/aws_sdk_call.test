@@ -247,6 +247,41 @@ FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, regi
 ----
 unknown option 'regio'
 
+# Durations that pass the digit/dot scan but are not numbers, or overflow, error cleanly.
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, retry: '.'});
+----
+invalid options.retry '.'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, retry: '999999999999999999999s'});
+----
+duration out of range
+
+# Unsupported wire features are loud NotImplemented errors, not misleading transport-error
+# rows: PATCH (DuckDB's HTTP layer has no PATCH verb) ...
+statement error
+FROM aws_sdk_call('testsvc patch-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+HTTP PATCH
+
+# ... and a modelled body on a method the transport sends without one (the signature would
+# cover a payload that never goes on the wire).
+statement error
+FROM aws_sdk_call('testsvc get-thing-with-body', inputs := {filter: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+sends a request body on HTTP GET
+
+# Without body members present, the same GET operation is fine.
+query II
+SELECT call_request.method, call_request.url
+FROM aws_sdk_call('testsvc get-thing-with-body',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+GET	https://testsvc.us-east-1.amazonaws.com/things
+
 #===----------------------------------------------------------------------===#
 # Transport failures are rows too (on_error='status' is the default)
 #===----------------------------------------------------------------------===#

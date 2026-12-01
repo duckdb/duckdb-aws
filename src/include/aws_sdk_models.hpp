@@ -70,7 +70,8 @@ struct AwsShape {
 	//! "", "iso8601", "unixTimestamp", "rfc822"
 	string timestamp_format;
 	vector<string> enum_values;
-	//! structure: the members, in model order
+	//! structure: the members, in alphabetical order (Aws::Map iteration order at parse time),
+	//! NOT model order — columns-mode output columns come out alphabetically too
 	vector<AwsMember> members;
 	//! structure: the member that is the HTTP payload ("" when the body is the whole structure)
 	string payload;

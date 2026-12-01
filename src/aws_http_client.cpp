@@ -570,6 +570,18 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			response_body = std::move(response->body);
 		}
 		result.body = std::move(response_body);
+	} catch (InterruptException &) {
+		// A cancelled query must stop, not spend MaxAttempts rounds in the caller's backoff loop.
+		throw;
+	} catch (FatalException &) {
+		throw;
+	} catch (NotImplementedException &) {
+		// A programmer error (unsupported method/feature), not a transport failure: retrying it
+		// can never succeed and the message would be buried in a "TransportError" row.
+		throw;
+	} catch (InvalidConfigurationException &) {
+		// "Install httpfs" guidance: actionable immediately, pointless to retry.
+		throw;
 	} catch (std::exception &ex) {
 		result.request_made = false;
 		result.error = ex.what();

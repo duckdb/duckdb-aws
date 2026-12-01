@@ -20,7 +20,7 @@ import sys
 import zlib
 
 # The services whose models ship inside the extension. Everything else is
-# reachable at runtime through the aws_models_path setting.
+# reachable at runtime through the aws_sdk_models_path setting.
 BAKED_SERVICES = ["s3tables", "redshift-serverless"]
 
 STRIP_KEYS = {"documentation", "documentationUrl", "examples", "smoke"}

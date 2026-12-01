@@ -4,6 +4,7 @@
 #include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -430,7 +431,7 @@ struct UnsignedRequest {
 };
 
 //! Split a requestUri template into literal parts and {label} / {label+} placeholder values.
-void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs, set<string> &consumed,
+void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs,
                       const AwsServiceModel &model, vector<pair<PathPartKind, string>> &parts) {
 	string literal;
 	idx_t i = 0;
@@ -476,7 +477,6 @@ void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, J
 			                            member->name, label);
 		}
 		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::SEGMENT, text);
-		consumed.insert(member->name);
 		i = end + 1;
 	}
 	if (!literal.empty()) {
@@ -487,6 +487,12 @@ void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, J
 UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
 	UnsignedRequest request;
 	request.method = operation.http_method;
+	if (request.method == "PATCH") {
+		// DuckDB's HTTP transport has no PATCH verb; refuse loudly here rather than signing a
+		// request the transport later rejects (which would look like a retryable network failure).
+		throw NotImplementedException("operation %s uses HTTP PATCH, which aws_sdk_call does not support yet",
+		                              operation.name);
+	}
 
 	// The template's static part may carry literal query parameters ("/path?list-type=2").
 	auto uri_template = operation.request_uri;
@@ -497,14 +503,13 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 		uri_template = uri_template.substr(0, question);
 	}
 
-	set<string> consumed;
 	const AwsShape *input_shape = nullptr;
 	if (!operation.input_shape.empty()) {
 		input_shape = &model.RequireShape(operation.input_shape);
 	}
 
 	if (input_shape) {
-		ExpandRequestUri(uri_template, *input_shape, inputs, consumed, model, request.path_parts);
+		ExpandRequestUri(uri_template, *input_shape, inputs, model, request.path_parts);
 	} else {
 		request.path_parts.emplace_back(PathPartKind::LITERAL, uri_template);
 	}
@@ -609,10 +614,18 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 		request.body = FromAws(body.View().WriteCompact());
 		request.has_body = true;
 	} else if (!request.has_body && shape_has_body_members && input_shape->payload.empty() &&
-	           (request.method == "POST" || request.method == "PUT" || request.method == "PATCH")) {
+	           (request.method == "POST" || request.method == "PUT")) {
 		// The operation models a JSON body; an empty one is sent as {}, as the SDK does.
 		request.body = "{}";
 		request.has_body = true;
+	}
+	if (request.has_body && request.method != "POST" && request.method != "PUT") {
+		// The transport cannot send a body on GET/DELETE/HEAD, and SigV4 covers the payload hash:
+		// signing a body that never goes on the wire is a guaranteed SignatureDoesNotMatch. Refuse
+		// loudly instead. (botocore does send such bodies, so this is a transport limitation.)
+		throw NotImplementedException(
+		    "operation %s sends a request body on HTTP %s, which aws_sdk_call does not support yet", operation.name,
+		    request.method);
 	}
 	// The SDK's rest-json clients send Content-Type on every request, body or not.
 	request.headers.emplace_back("content-type", "application/json");
@@ -663,9 +676,8 @@ Aws::Http::HttpMethod ParseHttpMethod(const string &method) {
 	if (method == "HEAD") {
 		return Aws::Http::HttpMethod::HTTP_HEAD;
 	}
-	if (method == "PATCH") {
-		return Aws::Http::HttpMethod::HTTP_PATCH;
-	}
+	// No PATCH: DuckDB's HTTP transport has no PATCH verb, and BuildRestJsonRequest already
+	// refused it with the operation's name.
 	throw NotImplementedException("HTTP method '%s' is not supported by aws_sdk_call", method);
 }
 
@@ -683,16 +695,30 @@ static int64_t ParseDurationMs(const string &text, const char *what) {
 	if (pos == 0) {
 		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
 	}
-	double number = std::stod(text.substr(0, pos));
+	double number;
+	try {
+		// The digit/dot scan admits strings stod rejects ('.') or overflows on; both must
+		// surface as the same clean input error, not a raw std exception out of bind.
+		number = std::stod(text.substr(0, pos));
+	} catch (std::exception &) {
+		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
+	}
+	auto to_ms = [&](double factor) {
+		auto ms = number * factor;
+		if (!(ms >= 0) || ms >= static_cast<double>(NumericLimits<int64_t>::Maximum())) {
+			throw InvalidInputException("invalid %s '%s': duration out of range", what, text);
+		}
+		return static_cast<int64_t>(ms);
+	};
 	auto unit = StringUtil::Lower(StringUtil::Replace(text.substr(pos), " ", ""));
 	if (unit == "ms") {
-		return static_cast<int64_t>(number);
+		return to_ms(1);
 	}
 	if (unit.empty() || unit == "s") {
-		return static_cast<int64_t>(number * 1000);
+		return to_ms(1000);
 	}
 	if (unit == "m" || unit == "min") {
-		return static_cast<int64_t>(number * 60 * 1000);
+		return to_ms(60 * 1000);
 	}
 	throw InvalidInputException("invalid %s '%s': unknown unit '%s'", what, text, unit);
 }
@@ -990,6 +1016,17 @@ static string HeaderOrEmpty(const case_insensitive_map_t<string> &headers, const
 	return it == headers.end() ? string() : it->second;
 }
 
+//! The request id, from the header names AWS services use for it.
+static string RequestIdFromHeaders(const case_insensitive_map_t<string> &headers) {
+	for (auto name : {"x-amzn-requestid", "x-amz-request-id", "x-amzn-request-id"}) {
+		auto value = HeaderOrEmpty(headers, name);
+		if (!value.empty()) {
+			return value;
+		}
+	}
+	return string();
+}
+
 //! The error code, from the places the json/rest-json protocols put it.
 static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsSdkCallResult &result) {
 	auto code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
@@ -1027,13 +1064,7 @@ static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsSdkCallResult 
 			result.error_message = FromAws(view.GetString("errorMessage"));
 		}
 	}
-	result.request_id = HeaderOrEmpty(response.headers, "x-amzn-requestid");
-	if (result.request_id.empty()) {
-		result.request_id = HeaderOrEmpty(response.headers, "x-amz-request-id");
-	}
-	if (result.request_id.empty()) {
-		result.request_id = HeaderOrEmpty(response.headers, "x-amzn-request-id");
-	}
+	result.request_id = RequestIdFromHeaders(response.headers);
 }
 
 static bool IsRetryable(const AwsRawHttpResponse &response, const string &error_code) {
@@ -1082,6 +1113,11 @@ AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel
 		response = PerformAwsHttpRequest(db, signed_request.method, signed_request.url, signed_request.headers,
 		                                 signed_request.body, options.timeout_seconds);
 		if (response.request_made && response.status < 300) {
+			// A success after failed attempts must not keep reporting the failed attempt: the row
+			// is this response's story, so the error fields reset and request_id is the winner's.
+			result.error_code.clear();
+			result.error_message.clear();
+			result.request_id = RequestIdFromHeaders(response.headers);
 			break;
 		}
 		result.error_code.clear();
