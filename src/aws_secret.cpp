@@ -25,7 +25,6 @@
 #include <aws/core/config/AWSConfigFileProfileConfigLoader.h>
 #include <aws/core/config/AWSProfileConfigLoaderBase.h>
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
-#include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
 #include <mutex>
 

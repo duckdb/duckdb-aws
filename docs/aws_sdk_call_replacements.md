@@ -1,20 +1,26 @@
 # The aws-sdk-cpp → AwsSdkCall replacement map
 
-Every AWS SDK client call this extension makes today, with its 1-1 replacement through the
-model-driven interpreter (`AwsSdkCall::Execute`, `src/include/aws_sdk_call.hpp`), what blocks
-it where blocked, and the risks a swap carries. This map is the plan for eventually removing
-the aws-sdk-cpp client dependency; **the SDK is still linked and remains the default path**.
+Every AWS service call this extension makes, with how it runs through the model-driven
+interpreter (`AwsSdkCall::Execute`, `src/include/aws_sdk_call.hpp`). As of round 4 the
+interpreter speaks all four wire protocols the calls need — 'json', 'rest-json', 'query' and
+'rest-xml' — and **every service call is re-pointed**; the two presign helpers run on the
+core SigV4 signer. What remains of aws-sdk-cpp is the auth surface: credential providers
+(including STS assume-role / SSO / web-identity), the SigV4 signer, and the core utilities
+the interpreter itself uses (JSON, URI, DateTime, base64).
 
 Status legend:
 
-- **re-pointed** — already runs through the interpreter when `SET GLOBAL
-  aws_use_model_interpreter = true` (default `false`; the SDK path stays the default).
-  Equivalence is proven three ways: `aws_sdk_serialization_fixtures()` compares the signed
-  request of both paths for identical inputs (18/18 in `test/sql/aws_sdk_call.test`);
-  `test/sql/env/s3tables_interpreter_stub.test` runs every typed s3tables function both ways
-  against the offline stub and diffs full results; `test/sql/aws_sdk_call_live.test` diffs
-  the listing functions both ways against real AWS.
-- **blocked: \<reason\>** — cannot re-point yet; the reason names the missing piece.
+- **re-pointed** — runs through the interpreter. Equivalence was proven three ways while the
+  SDK clients were still linked: `aws_sdk_serialization_fixtures()` compared the signed
+  request of both paths for identical inputs (43/43 operations, including every one below);
+  `test/sql/env/s3tables_interpreter_stub.test` ran the typed s3tables functions both ways
+  against the offline stub and diffed full results; `test/sql/aws_sdk_call_live.test` diffed
+  the listing functions both ways against real AWS. The response paths of the XML protocols
+  are additionally pinned offline by `test/sql/env/aws_sdk_call_xml_stub.test`.
+- **presign** — not an API call: a SigV4-presigned URL built on `Aws::Client::AWSAuthV4Signer`
+  (aws-sdk-core), no service client. Parity with the SDK's `GeneratePresignedUrl` is pinned
+  by the "RDS connect token" case of `aws_sdk_call_api_tests()` (normalizing only
+  X-Amz-Date/Signature and the credential-scope date).
 
 Replacement forms below name the op and the `inputs` STRUCT; `<caller>` stands for the
 credentials provider + region the call site already resolved, used through the lower-level
@@ -27,119 +33,119 @@ by the interpreter (modelled paginators), timestamps are formatted through the s
 `DateTime::ToGmtString(ISO_8601)` code, and failures keep the typed functions' exact
 `"S3 Tables <Op> failed: <code> - <message>"` IOException shape.
 
-| SDK call (file:line) | service op | replacement (op + inputs) | status / risk notes |
-|---|---|---|---|
-| `src/s3tables_functions.cpp:288` | ListTableBuckets | `Execute("s3tables list-table-buckets", NULL)` | re-pointed. Paginated; runs on TaskExecutor sweep threads, so the resolved model is passed in (no ClientContext there). |
-| `src/s3tables_functions.cpp:506` | ListNamespaces | `Execute("s3tables list-namespaces", {tableBucketARN})` | re-pointed. Paginated. |
-| `src/s3tables_functions.cpp:639` | ListTables | `Execute("s3tables list-tables", {tableBucketARN, namespace})` | re-pointed. Paginated. |
-| `src/s3tables_functions.cpp:881` | CreateTableBucket | `Execute("s3tables create-table-bucket", {name, tags})` | re-pointed. Tag override rule (user tags beat the created-by/duckdb-version defaults) replicated with a std::map on both paths. |
-| `src/s3tables_functions.cpp:961` | GetTableBucket | `Execute("s3tables get-table-bucket", {tableBucketARN})` | re-pointed. NotFoundException shape relied on by callers/tests — preserved from `x-amzn-errortype`. |
-| `src/s3tables_functions.cpp:1043` | GetTableMetadataLocation | `Execute("s3tables get-table-metadata-location", {tableBucketARN, namespace, name})` | re-pointed. |
-| `src/s3tables_functions.cpp:1113` | ListTagsForResource | `Execute("s3tables list-tags-for-resource", {resourceArn})` | re-pointed. |
-| `src/s3tables_functions.cpp:1208` | GetTableBucketPolicy | `Execute("s3tables get-table-bucket-policy", {tableBucketARN})` | re-pointed. "No policy" is the modelled NotFoundException — status checked, not thrown. |
-| `src/s3tables_functions.cpp:1377` | PutTableBucketPolicy | `Execute("s3tables put-table-bucket-policy", {tableBucketARN, resourcePolicy})` | re-pointed. Seal failure degrades to a warning on both paths. |
-| `src/s3tables_functions.cpp:1227` | DeleteTableBucketPolicy | `Execute("s3tables delete-table-bucket-policy", {tableBucketARN})` | re-pointed. Best-effort unseal: result ignored on both paths. |
-| `src/s3tables_functions.cpp:1297` | DeleteTable | `Execute("s3tables delete-table", {tableBucketARN, namespace, name})` | re-pointed. |
-| `src/s3tables_functions.cpp:1311` | DeleteNamespace | `Execute("s3tables delete-namespace", {tableBucketARN, namespace})` | re-pointed. |
-| `src/s3tables_functions.cpp:1411` | DeleteTableBucket | `Execute("s3tables delete-table-bucket", {tableBucketARN})` | re-pointed. 204/no-body success path covered by the stub test. |
+| service op | replacement (op + inputs) | notes |
+|---|---|---|
+| ListTableBuckets | `Execute("s3tables list-table-buckets", NULL)` | Paginated; runs on TaskExecutor sweep threads, so the resolved model is passed in (no ClientContext there). |
+| ListNamespaces | `Execute("s3tables list-namespaces", {tableBucketARN})` | Paginated. |
+| ListTables | `Execute("s3tables list-tables", {tableBucketARN, namespace})` | Paginated. |
+| CreateTableBucket | `Execute("s3tables create-table-bucket", {name, tags})` | Tag override rule (user tags beat the created-by/duckdb-version defaults) replicated with a std::map. |
+| GetTableBucket | `Execute("s3tables get-table-bucket", {tableBucketARN})` | NotFoundException shape relied on by callers/tests — preserved from `x-amzn-errortype`. |
+| GetTableMetadataLocation | `Execute("s3tables get-table-metadata-location", {tableBucketARN, namespace, name})` | |
+| ListTagsForResource | `Execute("s3tables list-tags-for-resource", {resourceArn})` | |
+| GetTableBucketPolicy | `Execute("s3tables get-table-bucket-policy", {tableBucketARN})` | "No policy" is the modelled NotFoundException — status checked, not thrown. |
+| PutTableBucketPolicy | `Execute("s3tables put-table-bucket-policy", {tableBucketARN, resourcePolicy})` | Seal failure degrades to a warning. |
+| DeleteTableBucketPolicy | `Execute("s3tables delete-table-bucket-policy", {tableBucketARN})` | Best-effort unseal: result ignored. |
+| DeleteTable | `Execute("s3tables delete-table", {tableBucketARN, namespace, name})` | |
+| DeleteNamespace | `Execute("s3tables delete-namespace", {tableBucketARN, namespace})` | |
+| DeleteTableBucket | `Execute("s3tables delete-table-bucket", {tableBucketARN})` | 204/no-body success path covered by the stub test. |
 
 ## redshift-serverless ('json', 4 ops) — all re-pointed
 
-All routed through `ServerlessCaller` in `src/redshift/redshift_serverless_utils.cpp`
-(`RedshiftServerless::ResolveTarget` / `GetCredentials` now take the `ClientContext`, which
-picks the path; the AWS identity stays the caller-resolved provider). Site-specific
-InvalidConfigurationException messages preserved verbatim.
+All routed through `ServerlessCaller` in `src/redshift/redshift_serverless_utils.cpp`.
+Site-specific InvalidConfigurationException messages preserved verbatim.
 
-| SDK call (file:line) | service op | replacement (op + inputs) | status / risk notes |
-|---|---|---|---|
-| `src/redshift/redshift_serverless_utils.cpp:172` | ListNamespaces | `Execute("redshift-serverless list-namespaces", NULL)` | re-pointed. Paginated; cross-account ownership check (RequireOwnedBy) identical. |
-| `src/redshift/redshift_serverless_utils.cpp:212` | ListWorkgroups | `Execute("redshift-serverless list-workgroups", NULL)` | re-pointed. Paginated; endpoint address/port read from the nested `endpoint` STRUCT. |
-| `src/redshift/redshift_serverless_utils.cpp:256` | GetNamespace | `Execute("redshift-serverless get-namespace", {namespaceName})` | re-pointed. |
-| `src/redshift/redshift_serverless_utils.cpp:359` | GetCredentials | `Execute("redshift-serverless get-credentials", {workgroupName, dbName?, durationSeconds?})` | re-pointed. **Mints live DB credentials** — dbPassword travels through the interpreter's response path; expiration formatted via the same SDK DateTime code. Not exercisable against the stub through SQL (only reachable via ATTACH); covered by the fixtures (signed-request parity) and the retry case of the stub/API tests. |
+| service op | replacement (op + inputs) | notes |
+|---|---|---|
+| ListNamespaces | `Execute("redshift-serverless list-namespaces", NULL)` | Paginated; cross-account ownership check (RequireOwnedBy) identical. |
+| ListWorkgroups | `Execute("redshift-serverless list-workgroups", NULL)` | Paginated; endpoint address/port read from the nested `endpoint` STRUCT. |
+| GetNamespace | `Execute("redshift-serverless get-namespace", {namespaceName})` | |
+| GetCredentials | `Execute("redshift-serverless get-credentials", {workgroupName, dbName?, durationSeconds?})` | **Mints live DB credentials** — dbPassword travels through the interpreter's response path; expiration formatted via the same SDK DateTime code. Covered by the fixtures (signed-request parity) and the retry case of the stub/API tests. |
 
-## s3 (rest-xml, 16 ops) — blocked: rest-xml protocol not implemented
+## s3 (rest-xml, 16 ops) — all re-pointed
 
-The interpreter speaks 'json' and 'rest-json' only. Everything here additionally rides S3's
-special endpoint rules (virtual-host bucket addressing, `s3.<region>.amazonaws.com`), which
-the template endpoint resolver does not produce — these need the endpoint rule-set
-interpreter as well as a rest-xml (de)serializer (tinyxml2 ships inside aws-sdk-core and is
-already linked). Error handling in these functions relies on `GetExceptionName()` of XML
-error bodies (`<Error><Code>`), a shape ParseErrorInfo does not read yet.
+All routed through `S3Caller` in `src/s3_functions.cpp` (plus `MetadataCaller` in
+`src/s3_metadata_functions.cpp`). The interpreter's rest-xml protocol carries S3's extras:
+virtual-host bucket addressing when the endpoint is the model's default (an override — stub,
+gateway — stays path-style), `urlEscapePath = false` signing, bare subresource query keys
+(`?tagging`, signed without `=` exactly as the SDK does), the `x-amz-checksum-crc64nvme`
+request checksum on checksum-required operations, and the bare `<Error><Code>` error shape.
+HEAD errors arrive body-less — the status code is all callers get, as on the SDK path.
 
-| SDK call (file:line) | service op | replacement once rest-xml exists | blocker / risk notes |
-|---|---|---|---|
-| `src/s3_functions.cpp:275` | HeadBucket | `Execute("s3 head-bucket", {Bucket})` | rest-xml; HEAD carries no body, errors arrive body-less (status-only) — error mapping differs from the XML-body ops. |
-| `src/s3_functions.cpp:668` | HeadBucket (probe) | same | rest-xml; used as an existence probe, distinguishes 404/403/301 by exception name. |
-| `src/s3_functions.cpp:296` | GetBucketTagging | `Execute("s3 get-bucket-tagging", {Bucket})` | rest-xml; "NoSuchTagSet" error is the modelled "no tags" answer the caller swallows. |
-| `src/s3_functions.cpp:315` | DeleteBucketTagging | `Execute("s3 delete-bucket-tagging", {Bucket})` | rest-xml. |
-| `src/s3_functions.cpp:333` | PutBucketTagging | `Execute("s3 put-bucket-tagging", {Bucket, Tagging: {TagSet}})` | rest-xml; XML body serialization + Content-MD5 the SDK adds on this op. |
-| `src/s3_functions.cpp:357` | PutBucketVersioning | `Execute("s3 put-bucket-versioning", {Bucket, VersioningConfiguration})` | rest-xml; XML body. |
-| `src/s3_functions.cpp:367` | GetBucketVersioning | `Execute("s3 get-bucket-versioning", {Bucket})` | rest-xml. |
-| `src/s3_functions.cpp:388` | PutPublicAccessBlock | `Execute("s3 put-public-access-block", {Bucket, PublicAccessBlockConfiguration})` | rest-xml; XML body. |
-| `src/s3_functions.cpp:399` | GetPublicAccessBlock | `Execute("s3 get-public-access-block", {Bucket})` | rest-xml; "NoSuchPublicAccessBlockConfiguration" is a modelled "none" answer. |
-| `src/s3_functions.cpp:422` | ListObjectVersions | `Execute("s3 list-object-versions", {Bucket, Prefix?, KeyMarker?, VersionIdMarker?})` | rest-xml; dual-token paginator (KeyMarker + VersionIdMarker) — the current paginator interpreter handles single string tokens only. |
-| `src/s3_functions.cpp:485` | DeleteObjects | `Execute("s3 delete-objects", {Bucket, Delete: {Objects, Quiet}})` | rest-xml; XML body + required Content-MD5 header; partial-failure response (per-key errors) the caller reports row-wise. |
-| `src/s3_functions.cpp:560` | ListBuckets | `Execute("s3 list-buckets", NULL)` | rest-xml; account-level endpoint (no bucket), paginated via ContinuationToken. |
-| `src/s3_functions.cpp:689` | CreateBucket | `Execute("s3 create-bucket", {Bucket, CreateBucketConfiguration?})` | rest-xml; us-east-1 must OMIT the LocationConstraint body — region-dependent request shape. |
-| `src/s3_functions.cpp:713` | DeleteBucket (cleanup) | `Execute("s3 delete-bucket", {Bucket})` | rest-xml. |
-| `src/s3_functions.cpp:999` | DeleteBucket | same | rest-xml. |
-| `src/s3_metadata_functions.cpp:112` | GetBucketMetadataConfiguration | `Execute("s3 get-bucket-metadata-configuration", {Bucket})` | rest-xml; newest S3 surface — model/SDK drift risk, see pack_aws_models notes. |
-| `src/s3_metadata_functions.cpp:217` | CreateBucketMetadataConfiguration | `Execute("s3 create-bucket-metadata-configuration", {Bucket, MetadataConfiguration})` | rest-xml; XML body + Content-MD5. |
-| `src/s3_metadata_functions.cpp:254` | DeleteBucketMetadataConfiguration | `Execute("s3 delete-bucket-metadata-configuration", {Bucket})` | rest-xml. |
+| service op | replacement (op + inputs) | notes |
+|---|---|---|
+| HeadBucket (LocateBucket + probe) | `Execute("s3 head-bucket", {Bucket})` | 404/403/301 distinguished by http_status; the redirect's `x-amz-bucket-region` is read off `AwsCallResult::response_headers`. |
+| GetBucketTagging | `Execute("s3 get-bucket-tagging", {Bucket})` | "NoSuchTagSet" is the modelled "no tags" answer the caller swallows. |
+| DeleteBucketTagging | `Execute("s3 delete-bucket-tagging", {Bucket})` | |
+| PutBucketTagging | `Execute("s3 put-bucket-tagging", {Bucket, Tagging: {TagSet}})` | XML body + request checksum. |
+| PutBucketVersioning | `Execute("s3 put-bucket-versioning", {Bucket, VersioningConfiguration})` | XML body. |
+| GetBucketVersioning | `Execute("s3 get-bucket-versioning", {Bucket})` | |
+| PutPublicAccessBlock | `Execute("s3 put-public-access-block", {Bucket, PublicAccessBlockConfiguration})` | XML body. |
+| GetPublicAccessBlock | `Execute("s3 get-public-access-block", {Bucket})` | "NoSuchPublicAccessBlockConfiguration" is a modelled "none" answer. |
+| ListObjectVersions | `Execute("s3 list-object-versions", {Bucket, MaxKeys, KeyMarker?, VersionIdMarker?})` | Dual-token paginator (KeyMarker + VersionIdMarker) is not modelled by the interpreter; `ForEachObjectBatch` loops the markers itself, exactly as the SDK path did. |
+| DeleteObjects | `Execute("s3 delete-objects", {Bucket, Delete: {Objects, Quiet}})` | XML body + checksum; per-key failures come back in the flattened `Errors` list, reported row-wise. |
+| ListBuckets | `Execute("s3 list-buckets", {MaxBuckets, BucketRegion?, ContinuationToken?})` | Account-level endpoint (no bucket). s3_buckets streams page-by-page, so it drives the token itself (`paginate: false`). |
+| CreateBucket | `Execute("s3 create-bucket", {Bucket, CreateBucketConfiguration?})` | us-east-1 must OMIT the LocationConstraint body — the caller omits the member. |
+| DeleteBucket (cleanup + delete) | `Execute("s3 delete-bucket", {Bucket})` | |
+| GetBucketMetadataConfiguration | `Execute("s3 get-bucket-metadata-configuration", {Bucket})` | The output's payload member wraps the whole response root. |
+| CreateBucketMetadataConfiguration | `Execute("s3 create-bucket-metadata-configuration", {Bucket, MetadataConfiguration})` | XML body + checksum. |
+| DeleteBucketMetadataConfiguration | `Execute("s3 delete-bucket-metadata-configuration", {Bucket})` | |
 
-## cloudformation (query, 5 ops) — blocked: query protocol not implemented
+## cloudformation (query, 5 ops) — all re-pointed
 
-The 'query' protocol is form-encoded POST bodies (`Action=DescribeStacks&Version=...&
-StackName=...`) with XML responses — neither serializer exists yet. Error shape:
-`<ErrorResponse><Error><Code>`; `cloudformation_functions.cpp` matches
-"ValidationError"/"does not exist" messages for the stack-gone answer.
+All routed through `CfnCaller` in `src/cloudformation_functions.cpp`. The query protocol is
+form-encoded POST bodies (`Action=...&Version=...&` + the C2J flattening rules) with XML
+responses unwrapped through `<OperationNameResponse>/<resultWrapper>`; errors keep the
+`<ErrorResponse><Error><Code>` shape, so the "ValidationError" / "does not exist" matching
+for the stack-gone answer is unchanged. `cloudformation_list_stacks` validates
+`status_filter` against the model's StackStatus enum (what the SDK's mapper used to do).
 
-| SDK call (file:line) | service op | replacement once 'query' exists | blocker / risk notes |
-|---|---|---|---|
-| `src/cloudformation_functions.cpp:260` | GetTemplateSummary | `Execute("cloudformation get-template-summary", {TemplateURL \| TemplateBody})` | query protocol; 51,200-byte TemplateBody goes form-encoded. |
-| `src/cloudformation_functions.cpp:419` | CreateStack | `Execute("cloudformation create-stack", {StackName, TemplateURL?, TemplateBody?, Parameters, Tags, ...})` | query protocol; list members flatten to `Parameters.member.N.ParameterKey` form keys. |
-| `src/cloudformation_functions.cpp:561,679,924` | DescribeStacks | `Execute("cloudformation describe-stacks", {StackName?})` | query protocol; paginated (NextToken); "stack does not exist" arrives as ValidationError text the callers match on. |
-| `src/cloudformation_functions.cpp:712` | DeleteStack | `Execute("cloudformation delete-stack", {StackName})` | query protocol; StackName/ARN length trap, see convention notes. |
-| `src/cloudformation_functions.cpp:831` | ListStacks | `Execute("cloudformation list-stacks", {StackStatusFilter})` | query protocol; paginated. |
+| service op | replacement (op + inputs) | notes |
+|---|---|---|
+| GetTemplateSummary | `Execute("cloudformation get-template-summary", {TemplateURL \| TemplateBody})` | Declared-parameter defaults detected by member presence (JSON key), matching `DefaultValueHasBeenSet()`. |
+| CreateStack | `Execute("cloudformation create-stack", {StackName, TemplateURL?, TemplateBody?, Parameters, Tags, Capabilities})` | List members flatten to `Parameters.member.N.ParameterKey` form keys. |
+| DescribeStacks | `Execute("cloudformation describe-stacks", {StackName?})` | Paginated (NextToken); the no-argument region sweep passes the resolved model into TaskExecutor tasks. |
+| DeleteStack | `Execute("cloudformation delete-stack", {StackName})` | StackName/ARN length trap, see convention notes. |
+| ListStacks | `Execute("cloudformation list-stacks", {StackStatusFilter})` | Paginated. |
 
-## redshift (query, 2 ops) — blocked: query protocol not implemented
+## redshift (query, 2 ops) — all re-pointed
 
-| SDK call (file:line) | service op | replacement once 'query' exists | blocker / risk notes |
-|---|---|---|---|
-| `src/redshift/redshift_utils.cpp:33,72` | DescribeClusters | `Execute("redshift describe-clusters", {ClusterIdentifier?})` | query protocol; paginated via Marker; namespace-ARN suffix matching happens client-side. |
-| `src/redshift/redshift_utils.cpp:112` | GetClusterCredentialsWithIAM | `Execute("redshift get-cluster-credentials-with-iam", {ClusterIdentifier, DbName?, DurationSeconds?})` | query protocol; mints live DB credentials. |
+Routed through `src/redshift/redshift_utils.cpp` (the functions now take the
+`ClientContext`, which anchors model resolution; the AWS identity stays the
+caller-resolved provider).
 
-## rds — blocked: query protocol + a presign helper
+| service op | replacement (op + inputs) | notes |
+|---|---|---|
+| DescribeClusters | `Execute("redshift describe-clusters", {ClusterIdentifier?})` | Paginated via Marker; namespace-ARN suffix matching happens client-side. |
+| GetClusterCredentialsWithIAM | `Execute("redshift get-cluster-credentials-with-iam", {ClusterIdentifier, DbName?, DurationSeconds?})` | Mints live DB credentials; Expiration is a modelled timestamp, formatted via the same SDK DateTime code. |
 
-| SDK call (file:line) | service op | replacement | blocker / risk notes |
-|---|---|---|---|
-| `src/rds/rds_utils.cpp:37` | DescribeDBInstances | `Execute("rds describe-db-instances", {DBInstanceIdentifier?})` | query protocol; paginated via Marker. |
-| `src/rds/rds_utils.cpp:86` | GeneratePresignedUrl (`rds-db` connect token) | not an API call — needs a presign entry on the interpreter (SigV4 query-string signing of `GET /?Action=connect&DBUser=...`, 900s expiry, no request sent) | the SDK helper signs into the query string (X-Amz-Signature et al.); an `AwsSdkCall::Presign(...)` producing the URL would replace it. The commented-out `GenerateConnectAuthToken` (`rds_utils.cpp:76`) is the same thing one layer up. |
+## rds — re-pointed + presign
 
-## sts — blocked: credential providers, not client calls
+| service op | replacement | notes |
+|---|---|---|
+| DescribeDBInstances | `Execute("rds describe-db-instances", {DBInstanceIdentifier?})` (`src/rds/rds_utils.cpp`) | Paginated via Marker. |
+| GeneratePresignedUrl (`rds-db` connect token) | `Rds::GenerateAuthToken`: `AWSAuthV4Signer("rds-db").PresignRequest` over a hand-built `GET /?Action=connect&DBUser=...`, 900 s expiry, nothing sent | **presign** — the SDK helper was a signer presign one layer down; this calls the signer directly. Also used by the `rds` template secret (aws_secret.cpp). |
+
+## sts — credential providers, not client calls
 
 STS is used only inside the SDK's credential providers (`CredentialsProviderFromSecret`,
 assume-role / web-identity chains in `src/aws_secret.cpp`). There is no client call to
 re-point; replacing it means reimplementing credential resolution, which is out of scope for
 the interpreter (it *consumes* providers through the lower-level Execute entry).
 
-## How to flip the switch
+## Endpoints
 
-```sql
-SET GLOBAL aws_use_model_interpreter = true;   -- typed functions use the interpreter
-SET GLOBAL aws_use_model_interpreter = false;  -- default: the aws-sdk-cpp clients
-```
+Both paths honor `AWS_ENDPOINT_URL_<SERVICE>` / `AWS_ENDPOINT_URL`, which is what lets the
+stub tests run the typed functions against a local server with no AWS account. The
+interpreter's full endpoint precedence is `options.endpoint` >
+`AWS_ENDPOINT_URL_<SERVICE-ID>` > `AWS_ENDPOINT_URL` > the model's default endpoint for the
+region — so offline tests that assert full URLs pin `options.endpoint` to stay independent
+of the ambient environment. For S3, virtual-host bucket addressing applies only on the
+model's default endpoint; any override is path-style.
 
-Both paths honor `AWS_ENDPOINT_URL_<SERVICE>` / `AWS_ENDPOINT_URL` (the SDK natively, the
-interpreter via `ResolveAwsSdkEndpoint`), which is what lets
-`test/sql/env/s3tables_interpreter_stub.test` run the typed functions both ways against the
-local stub with no AWS account. The interpreter's full endpoint precedence is
-`options.endpoint` > `AWS_ENDPOINT_URL_<SERVICE-ID>` > `AWS_ENDPOINT_URL` > the model's
-default endpoint for the region — so offline tests that assert full URLs pin
-`options.endpoint` to stay independent of the ambient environment.
-
-With the switch on, the typed functions resolve their service model exactly like
-`aws_sdk_call` does: an `aws_sdk_models_path` directory that contains the service (e.g. an
-`s3tables/` dir) **overrides the baked model for the typed functions too**. That is how a
-newer model revision can be tried out against the typed surface, and it is never silent — the
-resolution logs a warning naming the overriding directory.
+The typed functions resolve their service model exactly like `aws_sdk_call` does: an
+`aws_sdk_models_path` directory that contains the service (e.g. an `s3/` dir) **overrides
+the baked model for the typed functions too**. That is how a newer model revision can be
+tried out against the typed surface, and it is never silent — the resolution logs a warning
+naming the overriding directory. (Note: a raw botocore directory carries no `memberOrder`,
+so rest-xml request bodies fall back to alphabetical member order; S3 accepts that today,
+but the baked models keep the model-file order to be exact.)

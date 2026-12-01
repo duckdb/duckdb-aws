@@ -25,6 +25,21 @@ Redshift Serverless surface ('json' protocol POSTs, by x-amz-target):
   GetCredentials    alternates 429 ThrottlingException / 200 per call, so a default-retry
                     call always succeeds on attempt 2 (regression: a retried success must
                     not report the failed attempt's error fields or request id)
+
+Query-protocol surface (form-encoded POSTs, dispatched on the Action parameter):
+  DescribeStacks               paginated (2 stacks over 2 pages); StackName "missing-stack"
+                               answers the ValidationError shape callers match on
+  ListStacks                   2 stack summaries
+  DescribeDBInstances          one postgres instance
+  DescribeClusters             one available cluster
+  GetClusterCredentialsWithIAM temporary credentials with an Expiration timestamp
+
+rest-xml (S3, path-style - the test pins the endpoint, so no virtual host):
+  HEAD /<bucket>               200 with x-amz-bucket-region (404 for "no-such-bucket")
+  GET  /<bucket>?tagging       a two-tag TagSet ("untagged-bucket": the NoSuchTagSet error)
+  GET  /<bucket>?versions      flattened Version + DeleteMarker lists, two pages (dual marker)
+  POST /<bucket>?delete        DeleteResult; key "locked.parquet" produces a per-key <Error>
+  GET  /?...                   ListAllMyBucketsResult with 2 buckets, ContinuationToken paging
 """
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -82,9 +97,197 @@ NOT_FOUND = ({"message": "The specified resource does not exist."},
              {"x-amzn-errortype": "NotFoundException"})
 
 
+CFN_STACKS_XML = ["""
+      <member>
+        <StackName>stack-a</StackName>
+        <StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/stack-a/uuid-a</StackId>
+        <StackStatus>CREATE_COMPLETE</StackStatus>
+        <CreationTime>2023-11-14T22:13:20.000Z</CreationTime>
+        <Description>first stub stack</Description>
+        <Tags><member><Key>created-by</Key><Value>duckdb-aws</Value></member></Tags>
+        <Outputs><member><OutputKey>DuckDBUri</OutputKey><OutputValue>ws://stack-a</OutputValue></member></Outputs>
+      </member>""", """
+      <member>
+        <StackName>stack-b</StackName>
+        <StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/stack-b/uuid-b</StackId>
+        <StackStatus>ROLLBACK_COMPLETE</StackStatus>
+        <StackStatusReason>boom</StackStatusReason>
+        <CreationTime>2023-11-14T22:13:21.000Z</CreationTime>
+        <LastUpdatedTime>2023-11-15T00:00:00.000Z</LastUpdatedTime>
+      </member>"""]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def _send_xml(self, status, body, headers=None, request_id="req-xml"):
+        data = body.encode() if body else b""
+        self.send_response(status)
+        if data:
+            self.send_header("content-type", "application/xml")
+        self.send_header("x-amzn-requestid", request_id)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def _query_error(self, code, message):
+        self._send_xml(400, f"""<ErrorResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/">
+  <Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error>
+  <RequestId>req-query-err</RequestId>
+</ErrorResponse>""")
+
+    def _do_query_action(self, params):
+        action = params.get("Action", [""])[0]
+        if action == "DescribeStacks":
+            if params.get("StackName", [""])[0] == "missing-stack":
+                self._query_error("ValidationError", "Stack with id missing-stack does not exist")
+                return
+            page = 1 if params.get("NextToken", [""])[0] == "page2" else 0
+            next_token = "<NextToken>page2</NextToken>" if page == 0 else ""
+            self._send_xml(200, f"""<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/">
+  <DescribeStacksResult>
+    <Stacks>{CFN_STACKS_XML[page]}</Stacks>{next_token}
+  </DescribeStacksResult>
+  <ResponseMetadata><RequestId>req-cfn</RequestId></ResponseMetadata>
+</DescribeStacksResponse>""")
+            return
+        if action == "ListStacks":
+            self._send_xml(200, """<ListStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/">
+  <ListStacksResult>
+    <StackSummaries>
+      <member>
+        <StackName>stack-a</StackName>
+        <StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/stack-a/uuid-a</StackId>
+        <StackStatus>CREATE_COMPLETE</StackStatus>
+        <CreationTime>2023-11-14T22:13:20.000Z</CreationTime>
+        <TemplateDescription>first stub stack</TemplateDescription>
+      </member>
+      <member>
+        <StackName>stack-b</StackName>
+        <StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/stack-b/uuid-b</StackId>
+        <StackStatus>ROLLBACK_COMPLETE</StackStatus>
+        <CreationTime>2023-11-14T22:13:21.000Z</CreationTime>
+      </member>
+    </StackSummaries>
+  </ListStacksResult>
+  <ResponseMetadata><RequestId>req-cfn</RequestId></ResponseMetadata>
+</ListStacksResponse>""")
+            return
+        if action == "DescribeDBInstances":
+            self._send_xml(200, """<DescribeDBInstancesResponse xmlns="http://rds.amazonaws.com/doc/2014-10-31/">
+  <DescribeDBInstancesResult>
+    <DBInstances>
+      <DBInstance>
+        <DBInstanceIdentifier>stub-db</DBInstanceIdentifier>
+        <Engine>postgres</Engine>
+        <EngineVersion>16.3</EngineVersion>
+        <DBName>appdb</DBName>
+        <MasterUsername>master</MasterUsername>
+        <DBInstanceStatus>available</DBInstanceStatus>
+        <IAMDatabaseAuthenticationEnabled>true</IAMDatabaseAuthenticationEnabled>
+        <Endpoint><Address>stub-db.stub.local</Address><Port>5432</Port></Endpoint>
+      </DBInstance>
+    </DBInstances>
+  </DescribeDBInstancesResult>
+  <ResponseMetadata><RequestId>req-rds</RequestId></ResponseMetadata>
+</DescribeDBInstancesResponse>""")
+            return
+        if action == "DescribeClusters":
+            self._send_xml(200, """<DescribeClustersResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">
+  <DescribeClustersResult>
+    <Clusters>
+      <Cluster>
+        <ClusterIdentifier>stub-cluster</ClusterIdentifier>
+        <ClusterStatus>available</ClusterStatus>
+        <DBName>dev</DBName>
+        <ClusterNamespaceArn>arn:aws:redshift:us-east-1:123456789012:namespace:ns-uuid</ClusterNamespaceArn>
+        <Endpoint><Address>stub-cluster.stub.local</Address><Port>5439</Port></Endpoint>
+      </Cluster>
+    </Clusters>
+  </DescribeClustersResult>
+  <ResponseMetadata><RequestId>req-redshift</RequestId></ResponseMetadata>
+</DescribeClustersResponse>""")
+            return
+        if action == "GetClusterCredentialsWithIAM":
+            self._send_xml(200, """<GetClusterCredentialsWithIAMResponse xmlns="http://redshift.amazonaws.com/doc/2012-12-01/">
+  <GetClusterCredentialsWithIAMResult>
+    <DbUser>IAM:stub</DbUser>
+    <DbPassword>secret</DbPassword>
+    <Expiration>2023-11-15T00:15:00.000Z</Expiration>
+  </GetClusterCredentialsWithIAMResult>
+  <ResponseMetadata><RequestId>req-redshift</RequestId></ResponseMetadata>
+</GetClusterCredentialsWithIAMResponse>""")
+            return
+        self._query_error("InvalidAction", "unknown action " + action)
+
+    def _s3_error(self, status, code, message):
+        self._send_xml(status, f"""<Error><Code>{code}</Code><Message>{message}</Message>
+<RequestId>req-s3-err</RequestId></Error>""")
+
+    def _do_s3(self, bucket, q):
+        if self.command == "HEAD":
+            if bucket == "no-such-bucket":
+                # HEAD errors travel body-less; only the status arrives.
+                self._send_xml(404, "", {"x-amz-bucket-region": ""})
+                return
+            self._send_xml(200, "", {"x-amz-bucket-region": "eu-central-1"})
+            return
+        if "tagging" in q and self.command == "GET":
+            if bucket == "untagged-bucket":
+                self._s3_error(404, "NoSuchTagSet", "The TagSet does not exist")
+                return
+            self._send_xml(200, """<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <TagSet>
+    <Tag><Key>created-by</Key><Value>duckdb</Value></Tag>
+    <Tag><Key>team</Key><Value>data</Value></Tag>
+  </TagSet>
+</Tagging>""")
+            return
+        if "versions" in q and self.command == "GET":
+            if q.get("key-marker", [""])[0] == "k-page2":
+                self._send_xml(200, """<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>false</IsTruncated>
+  <Version><Key>b.parquet</Key><VersionId>v3</VersionId><IsLatest>true</IsLatest><Size>22</Size></Version>
+</ListVersionsResult>""")
+                return
+            self._send_xml(200, """<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>true</IsTruncated>
+  <NextKeyMarker>k-page2</NextKeyMarker>
+  <NextVersionIdMarker>v-page2</NextVersionIdMarker>
+  <Version><Key>a.parquet</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size></Version>
+  <DeleteMarker><Key>gone.parquet</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+</ListVersionsResult>""")
+            return
+        if "delete" in q and self.command == "POST":
+            raw = self.rfile.read(int(self.headers.get("content-length", "0"))).decode()
+            error = ""
+            if "locked.parquet" in raw:
+                error = ("<Error><Key>locked.parquet</Key><Code>AccessDenied</Code>"
+                         "<Message>locked by retention</Message></Error>")
+            self._send_xml(200, f"""<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{error}</DeleteResult>""")
+            return
+        self._s3_error(400, "InvalidRequest", "unsupported stub S3 call")
+
+    def _do_list_buckets(self, q):
+        if q.get("continuation-token", [""])[0] == "b-page2":
+            self._send_xml(200, """<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Buckets>
+    <Bucket><Name>stub-bucket-b</Name><BucketRegion>eu-central-1</BucketRegion>
+      <CreationDate>2023-11-14T22:13:21.000Z</CreationDate></Bucket>
+  </Buckets>
+</ListAllMyBucketsResult>""")
+            return
+        self._send_xml(200, """<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Buckets>
+    <Bucket><Name>stub-bucket-a</Name><BucketRegion>us-east-1</BucketRegion>
+      <CreationDate>2023-11-14T22:13:20.000Z</CreationDate></Bucket>
+  </Buckets>
+  <ContinuationToken>b-page2</ContinuationToken>
+</ListAllMyBucketsResult>""")
 
     def _send(self, status, body, headers=None, request_id="req-123"):
         data = b"" if body is None else json.dumps(body).encode()
@@ -115,10 +318,25 @@ class Handler(BaseHTTPRequestHandler):
         # the raw path and unquoting each piece recovers (resource, arn, rest...).
         return [unquote(part) for part in urlparse(self.path).path.split("/") if part]
 
+    def do_HEAD(self):
+        seg = self._segments()
+        if len(seg) == 1:
+            self._do_s3(seg[0], {})
+            return
+        self._send_xml(400, "")
+
     def do_GET(self):
         url = urlparse(self.path)
-        q = parse_qs(url.query)
+        q = parse_qs(url.query, keep_blank_values=True)
         seg = self._segments()
+        # rest-xml S3 (path-style): subresource query keys on a bucket, or the account-level
+        # listing on "/".
+        if len(seg) == 1 and ("tagging" in q or "versions" in q):
+            self._do_s3(seg[0], q)
+            return
+        if not seg and ("max-buckets" in q or "continuation-token" in q or "bucket-region" in q):
+            self._do_list_buckets(q)
+            return
         if seg == ["buckets"]:
             start = int(q.get("continuationToken", ["0"])[0])
             limit = int(q.get("maxBuckets", ["100"])[0])
@@ -179,6 +397,18 @@ class Handler(BaseHTTPRequestHandler):
         self._bad()
 
     def do_POST(self):
+        # rest-xml S3: POST /<bucket>?delete (DeleteObjects).
+        url = urlparse(self.path)
+        q = parse_qs(url.query, keep_blank_values=True)
+        seg = self._segments()
+        if len(seg) == 1 and "delete" in q:
+            self._do_s3(seg[0], q)
+            return
+        # The query protocol: a form-encoded Action body.
+        if "x-www-form-urlencoded" in self.headers.get("content-type", ""):
+            raw = self.rfile.read(int(self.headers.get("content-length", "0"))).decode()
+            self._do_query_action(parse_qs(raw, keep_blank_values=True))
+            return
         target = self.headers.get("x-amz-target", "")
         body = self._read_body()
         if target.endswith("ListWorkgroups"):

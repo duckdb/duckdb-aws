@@ -147,9 +147,7 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			}
 		}
 		if (options.json_pages) {
-			// XML protocols carry their generic JSON rendering in raw_json; the JSON protocols'
-			// raw body is the canonical tree itself.
-			result.pages_json.push_back(call.raw_json.empty() ? AwsJsonToString(call.body.View()) : call.raw_json);
+			result.pages_json.push_back(AwsJsonToString(call.body.View()));
 		}
 		result.page_status.push_back(call.status);
 

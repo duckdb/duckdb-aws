@@ -22,6 +22,9 @@ struct UnsignedRequest {
 	string method;
 	vector<pair<PathPartKind, string>> path_parts;
 	vector<pair<string, string>> query;
+	//! Value-less query keys from the requestUri template ("/{Bucket}?tagging"): S3 sends the
+	//! bare key, no '=' - matching the SDK byte-for-byte keeps signatures comparable.
+	vector<string> bare_query_keys;
 	vector<pair<string, string>> headers;
 	string body;
 	bool has_body = false;
@@ -59,11 +62,6 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 //! on malformed XML.
 Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, const AwsOperation &operation,
                                                  const string &body);
-
-//! Model-free XML -> JSON text for VARIANT mode: every scalar a string, repeated element names
-//! an array. Best-effort by construction (a single-entry list is indistinguishable from a
-//! nested object without the model).
-string AwsXmlToGenericJsonText(const string &body);
 
 //! Parse an XML error body - <ErrorResponse><Error><Code>/<Message> (query) or S3's bare
 //! <Error><Code>/<Message> - into its parts. False when the body is not one of those shapes.

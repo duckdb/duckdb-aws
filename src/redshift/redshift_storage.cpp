@@ -186,8 +186,8 @@ RedshiftResolvedConnection ResolveConnection(ClientContext &context,
 		return connection;
 	}
 	case RedshiftTargetType::PROVISIONED_NAMESPACE:
-		connection.credential_target =
-		    Redshift::ClusterIdentifierFromNamespace(provider, target.account_id, target.resource_id, target.region);
+		connection.credential_target = Redshift::ClusterIdentifierFromNamespace(context, provider, target.account_id,
+		                                                                        target.resource_id, target.region);
 		break;
 	case RedshiftTargetType::PROVISIONED_CLUSTER:
 		break;
@@ -197,12 +197,13 @@ RedshiftResolvedConnection ResolveConnection(ClientContext &context,
 	// them there is nothing left to discover - skip the call rather than require the caller to
 	// hold the redshift:DescribeClusters permission.
 	if (connection.host.empty() || connection.port.empty() || connection.db_name.empty()) {
-		auto cluster = Redshift::DescribeCluster(provider, connection.credential_target, target.region);
+		auto cluster = Redshift::DescribeCluster(context, provider, connection.credential_target, target.region);
 		FillMissingConnectionOptions(connection, cluster.endpoint_address, cluster.endpoint_port, cluster.db_name);
 	}
 
-	connection.credentials = Redshift::GetClusterCredentials(provider, connection.credential_target, connection.db_name,
-	                                                         target.region, attach_options.duration_seconds);
+	connection.credentials =
+	    Redshift::GetClusterCredentials(context, provider, connection.credential_target, connection.db_name,
+	                                    target.region, attach_options.duration_seconds);
 	return connection;
 }
 
@@ -352,9 +353,9 @@ void Redshift::ResolveArnById(ClientContext &context, const ParsedArn &arn, Atta
 	if (target.type == RedshiftTargetType::PROVISIONED_NAMESPACE) {
 		// DescribeClusters, unfiltered, finds the cluster whose namespace ARN matches; then DescribeClusters for that
 		// cluster gives its endpoint, port and database
-		auto cluster_id =
-		    Redshift::ClusterIdentifierFromNamespace(provider, target.account_id, target.resource_id, target.region);
-		resolved = Redshift::DescribeCluster(provider, cluster_id, target.region);
+		auto cluster_id = Redshift::ClusterIdentifierFromNamespace(context, provider, target.account_id,
+		                                                           target.resource_id, target.region);
+		resolved = Redshift::DescribeCluster(context, provider, cluster_id, target.region);
 	} else {
 		// ListWorkgroups and GetNamespace for a workgroup; ListNamespaces then ListWorkgroups for a namespace
 		resolved = RedshiftServerless::ResolveTarget(context, provider, target.account_id, target.type,

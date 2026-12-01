@@ -39,7 +39,7 @@ CREATE SECRET fixture_secret (
 query II
 SELECT count(*) FILTER (match) AS matching, count(*) AS total FROM aws_sdk_serialization_fixtures();
 ----
-18	18
+43	43
 
 query III
 SELECT op, match, diff FROM aws_sdk_serialization_fixtures() WHERE NOT match;

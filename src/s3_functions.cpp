@@ -1,6 +1,7 @@
 #include "s3_functions.hpp"
 #include "aws_client.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb.hpp"
@@ -14,32 +15,6 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
-
-#include <aws/core/http/HttpResponse.h>
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/BucketLocationConstraint.h>
-#include <aws/s3/model/BucketVersioningStatus.h>
-#include <aws/s3/model/CreateBucketConfiguration.h>
-#include <aws/s3/model/CreateBucketRequest.h>
-#include <aws/s3/model/Delete.h>
-#include <aws/s3/model/DeleteBucketRequest.h>
-#include <aws/s3/model/DeleteBucketTaggingRequest.h>
-#include <aws/s3/model/DeleteObjectsRequest.h>
-#include <aws/s3/model/GetBucketTaggingRequest.h>
-#include <aws/s3/model/GetBucketVersioningRequest.h>
-#include <aws/s3/model/GetPublicAccessBlockRequest.h>
-#include <aws/s3/model/HeadBucketRequest.h>
-#include <aws/s3/model/ListBucketsRequest.h>
-#include <aws/s3/model/ListBucketsResult.h>
-#include <aws/s3/model/ListObjectVersionsRequest.h>
-#include <aws/s3/model/ObjectIdentifier.h>
-#include <aws/s3/model/PublicAccessBlockConfiguration.h>
-#include <aws/s3/model/PutBucketTaggingRequest.h>
-#include <aws/s3/model/PutBucketVersioningRequest.h>
-#include <aws/s3/model/PutPublicAccessBlockRequest.h>
-#include <aws/s3/model/Tag.h>
-#include <aws/s3/model/Tagging.h>
-#include <aws/s3/model/VersioningConfiguration.h>
 
 #include <functional>
 #include <map>
@@ -223,12 +198,28 @@ string BucketArn(const string &name, const string &region) {
 	return "arn:" + partition + ":s3:::" + name;
 }
 
+//===--------------------------------------------------------------------===//
+// The call path: the model-driven interpreter (AwsSdkCall)
+//
+// Every S3 control-plane call here goes through the interpreter's 'rest-xml'
+// protocol (same signed requests as the SDK's generated client - proven by
+// aws_sdk_serialization_fixtures); docs/aws_sdk_call_replacements.md maps each
+// site. Object I/O stays in httpfs - only bucket-level calls live here.
+//===--------------------------------------------------------------------===//
+
 //! `region` is the caller's choice after the usual resolution order (argument, secret, s3_region,
-//! environment, profile); empty means nothing configured one and the SDK's own default stands.
+//! environment, profile); when nothing configured one, the SDK ClientConfiguration's own default
+//! (`sdk_default_region`) stands in, as it did on the SDK client path.
 struct S3Access {
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
-	Aws::S3::S3ClientConfiguration config;
+	shared_ptr<const AwsServiceModel> model;
 	string region;
+	string sdk_default_region;
+
+	//! The region the first request of a lookup goes to.
+	string StartRegion() const {
+		return region.empty() ? sdk_default_region : region;
+	}
 };
 
 //! Credentials resolve exactly as for the other control-plane functions, so listing, creating and
@@ -236,104 +227,113 @@ struct S3Access {
 S3Access ResolveAccess(ClientContext &context, const string &secret_name, const string &explicit_region) {
 	auto entry = FindAwsSecret(context, secret_name);
 	auto &secret = entry->secret->Cast<KeyValueSecret>();
-	S3Access access {CredentialsProviderFromSecret(secret, "S3"),
-	                 Aws::S3::S3ClientConfiguration(BuildClientConfigWithCa()), string()};
+	S3Access access;
+	access.provider = CredentialsProviderFromSecret(secret, "S3");
+	access.model = AwsSdkCall::Resolve(context, "s3 list-buckets").model;
+	WarnOnUserModelOverride(context, *access.model);
+	// The ClientConfiguration carries the SDK's own region/profile discovery (env, profile,
+	// instance metadata), which remains the last fallback exactly as on the SDK client path.
+	auto config = BuildClientConfigWithCa();
 	auto requested = explicit_region.empty() ? GetSecretString(secret, "region") : explicit_region;
-	access.region = ResolveAwsRegion(context, requested, FromAws(access.config.profileName));
-	if (!access.region.empty()) {
-		access.config.region = access.region.c_str();
-	}
-	access.config.useUSEast1RegionalEndPointOption = Aws::S3::US_EAST_1_REGIONAL_ENDPOINT_OPTION::REGIONAL;
+	access.region = ResolveAwsRegion(context, requested, FromAws(config.profileName));
+	access.sdk_default_region = FromAws(config.region);
 	return access;
 }
 
-unique_ptr<Aws::S3::S3Client> MakeClient(const S3Access &access, const string &region) {
-	auto config = access.config;
-	config.region = region.c_str();
-	return make_uniq<Aws::S3::S3Client>(access.provider, nullptr, config);
+struct S3Caller {
+	DatabaseInstance &db;
+	const S3Access &access;
+	string region;
+
+	//! One interpreter call; S3's dual-token paginator is not modelled, so pagination is
+	//! always the caller's loop.
+	AwsCallResult TryCall(const char *operation, const Value &inputs) const {
+		AwsSdkOp op;
+		op.model = access.model;
+		op.operation = &access.model->RequireOperation(operation);
+		AwsCallOptions options;
+		return AwsSdkCall::Execute(db, op, inputs, options, access.provider, region);
+	}
+
+	//! Same, failing with the uniform "S3 <Op> failed" error.
+	AwsCallResult Call(const char *operation, const Value &inputs) const {
+		auto result = TryCall(operation, inputs);
+		if (!result.status.ok) {
+			ThrowS3Error(operation, result.status);
+		}
+		return result;
+	}
+
+	//! Uniform "the AWS call failed" error. HEAD responses carry no body, so no error name
+	//! arrives for those; the status code is all there is to report.
+	[[noreturn]] static void ThrowS3Error(const char *call, const AwsCallStatus &status) {
+		auto name = status.error_code;
+		if (name.empty() || name == "HTTP" + std::to_string(status.http_status)) {
+			name = "HTTP " + std::to_string(status.http_status);
+		}
+		throw IOException("S3 %s failed: %s - %s", call, name, status.error_message);
+	}
+};
+
+S3Caller MakeCaller(ClientContext &context, const S3Access &access, const string &region) {
+	return S3Caller {DatabaseInstance::GetDatabase(context), access, region};
 }
 
-//! Uniform "the AWS call failed" error. HEAD responses carry no body, so the SDK cannot name
-//! those errors; the status code is all there is to report.
-template <class OUTCOME>
-[[noreturn]] void ThrowAwsError(const char *call, const OUTCOME &outcome) {
-	const auto &error = outcome.GetError();
-	auto name = FromAws(error.GetExceptionName());
-	if (name.empty()) {
-		name = "HTTP " + to_string(static_cast<int>(error.GetResponseCode()));
-	}
-	throw IOException("S3 %s failed: %s - %s", call, name, FromAws(error.GetMessage()));
+Value BucketInput(const string &name) {
+	return Value::STRUCT({{"Bucket", Value(name)}});
 }
 
 //! Bucket names are global, but every call must go to the bucket's own region. HeadBucket from
 //! the configured region answers with the real one: in the result when the request was routed
 //! right, otherwise in the x-amz-bucket-region header of the refusal.
-string LocateBucket(const S3Access &access, const string &name) {
-	auto client = MakeClient(access, FromAws(access.config.region));
-	Aws::S3::Model::HeadBucketRequest request;
-	request.SetBucket(name.c_str());
-	auto outcome = client->HeadBucket(request);
-	if (outcome.IsSuccess()) {
-		auto region = FromAws(outcome.GetResult().GetBucketRegion());
-		return region.empty() ? FromAws(access.config.region) : region;
+string LocateBucket(ClientContext &context, const S3Access &access, const string &name) {
+	auto caller = MakeCaller(context, access, access.StartRegion());
+	auto call = caller.TryCall("HeadBucket", BucketInput(name));
+	if (call.status.ok) {
+		auto region = StructFieldString(call.output, "BucketRegion");
+		return region.empty() ? caller.region : region;
 	}
-	const auto &error = outcome.GetError();
-	const auto &headers = error.GetResponseHeaders();
-	auto hint = headers.find("x-amz-bucket-region");
-	if (hint != headers.end() && !hint->second.empty()) {
-		return FromAws(hint->second);
+	auto hint = call.response_headers.find("x-amz-bucket-region");
+	if (hint != call.response_headers.end() && !hint->second.empty()) {
+		return hint->second;
 	}
-	if (error.GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
+	if (call.status.http_status == 404) {
 		throw IOException("S3 HeadBucket failed: NoSuchBucket - bucket '%s' does not exist", name);
 	}
-	ThrowAwsError("HeadBucket", outcome);
+	S3Caller::ThrowS3Error("HeadBucket", call.status);
 }
 
 //! The bucket's tag set; a bucket without one answers NoSuchTagSet, which is an empty set here.
-std::map<string, string> GetTags(Aws::S3::S3Client &client, const string &name) {
-	Aws::S3::Model::GetBucketTaggingRequest request;
-	request.SetBucket(name.c_str());
-	auto outcome = client.GetBucketTagging(request);
+std::map<string, string> GetTags(const S3Caller &caller, const string &name) {
+	auto call = caller.TryCall("GetBucketTagging", BucketInput(name));
 	std::map<string, string> result;
-	if (!outcome.IsSuccess()) {
-		if (FromAws(outcome.GetError().GetExceptionName()) == "NoSuchTagSet") {
+	if (!call.status.ok) {
+		if (call.status.error_code == "NoSuchTagSet") {
 			return result;
 		}
-		ThrowAwsError("GetBucketTagging", outcome);
+		S3Caller::ThrowS3Error("GetBucketTagging", call.status);
 	}
-	for (const auto &tag : outcome.GetResult().GetTagSet()) {
-		result[FromAws(tag.GetKey())] = FromAws(tag.GetValue());
+	auto tag_set = StructFieldByName(call.output, "TagSet");
+	if (!tag_set.IsNull()) {
+		for (auto &tag : ListValue::GetChildren(tag_set)) {
+			result[StructFieldString(tag, "Key")] = StructFieldString(tag, "Value");
+		}
 	}
 	return result;
 }
 
 //! PutBucketTagging replaces the whole set, and an empty set is only expressible as a delete.
-void PutTags(Aws::S3::S3Client &client, const string &name, const std::map<string, string> &tags) {
+void PutTags(const S3Caller &caller, const string &name, const std::map<string, string> &tags) {
 	if (tags.empty()) {
-		Aws::S3::Model::DeleteBucketTaggingRequest request;
-		request.SetBucket(name.c_str());
-		auto outcome = client.DeleteBucketTagging(request);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("DeleteBucketTagging", outcome);
-		}
+		caller.Call("DeleteBucketTagging", BucketInput(name));
 		return;
 	}
-	Aws::Vector<Aws::S3::Model::Tag> tag_set;
+	vector<Value> tag_set;
 	for (auto &tag : tags) {
-		Aws::S3::Model::Tag entry;
-		entry.SetKey(tag.first.c_str());
-		entry.SetValue(tag.second.c_str());
-		tag_set.push_back(std::move(entry));
+		tag_set.push_back(Value::STRUCT({{"Key", Value(tag.first)}, {"Value", Value(tag.second)}}));
 	}
-	Aws::S3::Model::Tagging tagging;
-	tagging.SetTagSet(std::move(tag_set));
-	Aws::S3::Model::PutBucketTaggingRequest request;
-	request.SetBucket(name.c_str());
-	request.SetTagging(std::move(tagging));
-	auto outcome = client.PutBucketTagging(request);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("PutBucketTagging", outcome);
-	}
+	auto tagging = Value::STRUCT({{"TagSet", Value::LIST(tag_set[0].type(), std::move(tag_set))}});
+	caller.Call("PutBucketTagging", Value::STRUCT({{"Bucket", Value(name)}, {"Tagging", std::move(tagging)}}));
 }
 
 Value TagsValue(const std::map<string, string> &tags) {
@@ -347,152 +347,141 @@ Value TagsValue(const std::map<string, string> &tags) {
 }
 
 //! S3 versioning cannot be turned off once enabled, only suspended, so false means Suspended.
-void PutVersioning(Aws::S3::S3Client &client, const string &name, bool enabled) {
-	Aws::S3::Model::VersioningConfiguration configuration;
-	configuration.SetStatus(enabled ? Aws::S3::Model::BucketVersioningStatus::Enabled
-	                                : Aws::S3::Model::BucketVersioningStatus::Suspended);
-	Aws::S3::Model::PutBucketVersioningRequest request;
-	request.SetBucket(name.c_str());
-	request.SetVersioningConfiguration(std::move(configuration));
-	auto outcome = client.PutBucketVersioning(request);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("PutBucketVersioning", outcome);
-	}
+void PutVersioning(const S3Caller &caller, const string &name, bool enabled) {
+	auto configuration = Value::STRUCT({{"Status", Value(enabled ? "Enabled" : "Suspended")}});
+	caller.Call("PutBucketVersioning",
+	            Value::STRUCT({{"Bucket", Value(name)}, {"VersioningConfiguration", std::move(configuration)}}));
 }
 
 //! The versioning status as S3 names it, NULL for a bucket that was never versioned.
-Value GetVersioning(Aws::S3::S3Client &client, const string &name) {
-	Aws::S3::Model::GetBucketVersioningRequest request;
-	request.SetBucket(name.c_str());
-	auto outcome = client.GetBucketVersioning(request);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("GetBucketVersioning", outcome);
-	}
-	auto status = outcome.GetResult().GetStatus();
-	if (status == Aws::S3::Model::BucketVersioningStatus::NOT_SET) {
-		return Value();
-	}
-	return Value(FromAws(Aws::S3::Model::BucketVersioningStatusMapper::GetNameForBucketVersioningStatus(status)));
+Value GetVersioning(const S3Caller &caller, const string &name) {
+	auto call = caller.Call("GetBucketVersioning", BucketInput(name));
+	auto status = StructFieldByName(call.output, "Status");
+	return status.IsNull() ? Value() : Value(StringValue::Get(status));
 }
 
 //! All four public-access blocks are set together; partial configurations are deliberately not offered.
-void PutPublicAccessBlock(Aws::S3::S3Client &client, const string &name, bool blocked) {
-	Aws::S3::Model::PublicAccessBlockConfiguration configuration;
-	configuration.SetBlockPublicAcls(blocked);
-	configuration.SetIgnorePublicAcls(blocked);
-	configuration.SetBlockPublicPolicy(blocked);
-	configuration.SetRestrictPublicBuckets(blocked);
-	Aws::S3::Model::PutPublicAccessBlockRequest request;
-	request.SetBucket(name.c_str());
-	request.SetPublicAccessBlockConfiguration(std::move(configuration));
-	auto outcome = client.PutPublicAccessBlock(request);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("PutPublicAccessBlock", outcome);
-	}
+void PutPublicAccessBlock(const S3Caller &caller, const string &name, bool blocked) {
+	auto blocked_value = Value::BOOLEAN(blocked);
+	auto configuration = Value::STRUCT({{"BlockPublicAcls", blocked_value},
+	                                    {"IgnorePublicAcls", blocked_value},
+	                                    {"BlockPublicPolicy", blocked_value},
+	                                    {"RestrictPublicBuckets", blocked_value}});
+	caller.Call("PutPublicAccessBlock",
+	            Value::STRUCT({{"Bucket", Value(name)}, {"PublicAccessBlockConfiguration", std::move(configuration)}}));
 }
 
 //! True only when all four blocks are on; NULL when the bucket has no configuration of its own
 //! (the account-level setting, if any, then applies).
-Value GetPublicAccessBlock(Aws::S3::S3Client &client, const string &name) {
-	Aws::S3::Model::GetPublicAccessBlockRequest request;
-	request.SetBucket(name.c_str());
-	auto outcome = client.GetPublicAccessBlock(request);
-	if (!outcome.IsSuccess()) {
-		if (FromAws(outcome.GetError().GetExceptionName()) == "NoSuchPublicAccessBlockConfiguration") {
+Value GetPublicAccessBlock(const S3Caller &caller, const string &name) {
+	auto call = caller.TryCall("GetPublicAccessBlock", BucketInput(name));
+	if (!call.status.ok) {
+		if (call.status.error_code == "NoSuchPublicAccessBlockConfiguration") {
 			return Value();
 		}
-		ThrowAwsError("GetPublicAccessBlock", outcome);
+		S3Caller::ThrowS3Error("GetPublicAccessBlock", call.status);
 	}
-	const auto &configuration = outcome.GetResult().GetPublicAccessBlockConfiguration();
-	return Value::BOOLEAN(configuration.GetBlockPublicAcls() && configuration.GetIgnorePublicAcls() &&
-	                      configuration.GetBlockPublicPolicy() && configuration.GetRestrictPublicBuckets());
+	auto configuration = StructFieldByName(call.output, "PublicAccessBlockConfiguration");
+	auto flag = [&](const char *member) {
+		auto value = StructFieldByName(configuration, member);
+		return !value.IsNull() && BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+	};
+	return Value::BOOLEAN(flag("BlockPublicAcls") && flag("IgnorePublicAcls") && flag("BlockPublicPolicy") &&
+	                      flag("RestrictPublicBuckets"));
 }
+
+//! An object to delete: key + version id, as ListObjectVersions reports them.
+using ObjectBatch = vector<pair<string, string>>;
 
 //! Every object version and delete marker, one page at a time. On an unversioned bucket this is
 //! every object with version id "null", which DeleteObjects accepts, so one listing serves both
 //! kinds of bucket. Each batch is at most 1000 entries, the DeleteObjects limit.
+//! ListObjectVersions continues through TWO markers (key + version id), which the interpreter's
+//! single-token paginator does not model - this loop is the pagination.
 template <class FN>
-void ForEachObjectBatch(ClientContext &context, Aws::S3::S3Client &client, const string &name, FN &&fn) {
+void ForEachObjectBatch(ClientContext &context, const S3Caller &caller, const string &name, FN &&fn) {
 	static constexpr idx_t BATCH_SIZE = 1000;
-	Aws::S3::Model::ListObjectVersionsRequest request;
-	request.SetBucket(name.c_str());
-	request.SetMaxKeys(static_cast<int>(BATCH_SIZE));
+	string key_marker;
+	string version_id_marker;
 	while (true) {
 		context.InterruptCheck();
-		auto outcome = client.ListObjectVersions(request);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("ListObjectVersions", outcome);
+		child_list_t<Value> inputs;
+		inputs.emplace_back("Bucket", Value(name));
+		inputs.emplace_back("MaxKeys", Value::INTEGER(static_cast<int32_t>(BATCH_SIZE)));
+		if (!key_marker.empty()) {
+			inputs.emplace_back("KeyMarker", Value(key_marker));
 		}
-		const auto &page = outcome.GetResult();
-		Aws::Vector<Aws::S3::Model::ObjectIdentifier> batch;
+		if (!version_id_marker.empty()) {
+			inputs.emplace_back("VersionIdMarker", Value(version_id_marker));
+		}
+		auto call = caller.Call("ListObjectVersions", Value::STRUCT(std::move(inputs)));
+		const auto &page = call.output;
+
+		ObjectBatch batch;
 		auto flush = [&]() {
 			if (!batch.empty()) {
 				fn(std::move(batch));
 				batch.clear();
 			}
 		};
-		for (const auto &version : page.GetVersions()) {
-			Aws::S3::Model::ObjectIdentifier id;
-			id.SetKey(version.GetKey());
-			id.SetVersionId(version.GetVersionId());
-			batch.push_back(std::move(id));
-			if (batch.size() == BATCH_SIZE) {
-				flush();
+		auto collect = [&](const char *member) {
+			auto list = StructFieldByName(page, member);
+			if (list.IsNull()) {
+				return;
 			}
-		}
-		for (const auto &marker : page.GetDeleteMarkers()) {
-			Aws::S3::Model::ObjectIdentifier id;
-			id.SetKey(marker.GetKey());
-			id.SetVersionId(marker.GetVersionId());
-			batch.push_back(std::move(id));
-			if (batch.size() == BATCH_SIZE) {
-				flush();
+			for (auto &entry : ListValue::GetChildren(list)) {
+				batch.emplace_back(StructFieldString(entry, "Key"), StructFieldString(entry, "VersionId"));
+				if (batch.size() == BATCH_SIZE) {
+					flush();
+				}
 			}
-		}
+		};
+		collect("Versions");
+		collect("DeleteMarkers");
 		flush();
-		if (!page.GetIsTruncated()) {
+
+		auto truncated = StructFieldByName(page, "IsTruncated");
+		if (truncated.IsNull() || !BooleanValue::Get(truncated.DefaultCastAs(LogicalType::BOOLEAN))) {
 			return;
 		}
-		if (page.GetNextKeyMarker() == request.GetKeyMarker() &&
-		    page.GetNextVersionIdMarker() == request.GetVersionIdMarker()) {
+		auto next_key_marker = StructFieldString(page, "NextKeyMarker");
+		auto next_version_id_marker = StructFieldString(page, "NextVersionIdMarker");
+		if (next_key_marker == key_marker && next_version_id_marker == version_id_marker) {
 			throw IOException("S3 ListObjectVersions returned a repeated continuation marker");
 		}
-		request.SetKeyMarker(page.GetNextKeyMarker());
-		request.SetVersionIdMarker(page.GetNextVersionIdMarker());
+		key_marker = next_key_marker;
+		version_id_marker = next_version_id_marker;
 	}
 }
 
-idx_t CountObjects(ClientContext &context, Aws::S3::S3Client &client, const string &name) {
+idx_t CountObjects(ClientContext &context, const S3Caller &caller, const string &name) {
 	idx_t count = 0;
-	ForEachObjectBatch(context, client, name,
-	                   [&](Aws::Vector<Aws::S3::Model::ObjectIdentifier> &&batch) { count += batch.size(); });
+	ForEachObjectBatch(context, caller, name, [&](ObjectBatch &&batch) { count += batch.size(); });
 	return count;
 }
 
 //! Delete everything in the bucket. Partial failures inside one batch are reported per object by
 //! S3 rather than as a failed call, so they are checked explicitly; the first one is enough to
 //! name, since the usual causes (Object Lock retention, MFA delete) apply to many objects at once.
-idx_t EmptyBucket(ClientContext &context, Aws::S3::S3Client &client, const string &name) {
+idx_t EmptyBucket(ClientContext &context, const S3Caller &caller, const string &name) {
 	idx_t deleted = 0;
-	ForEachObjectBatch(context, client, name, [&](Aws::Vector<Aws::S3::Model::ObjectIdentifier> &&batch) {
+	ForEachObjectBatch(context, caller, name, [&](ObjectBatch &&batch) {
 		auto batch_size = batch.size();
-		Aws::S3::Model::Delete to_delete;
-		to_delete.SetObjects(std::move(batch));
-		to_delete.SetQuiet(true);
-		Aws::S3::Model::DeleteObjectsRequest request;
-		request.SetBucket(name.c_str());
-		request.SetDelete(std::move(to_delete));
-		auto outcome = client.DeleteObjects(request);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("DeleteObjects", outcome);
+		vector<Value> objects;
+		for (auto &object : batch) {
+			objects.push_back(Value::STRUCT({{"Key", Value(object.first)}, {"VersionId", Value(object.second)}}));
 		}
-		const auto &errors = outcome.GetResult().GetErrors();
-		if (!errors.empty()) {
-			const auto &first = errors[0];
+		auto to_delete = Value::STRUCT(
+		    {{"Objects", Value::LIST(objects[0].type(), std::move(objects))}, {"Quiet", Value::BOOLEAN(true)}});
+		auto call =
+		    caller.Call("DeleteObjects", Value::STRUCT({{"Bucket", Value(name)}, {"Delete", std::move(to_delete)}}));
+		auto errors = StructFieldByName(call.output, "Errors");
+		if (!errors.IsNull() && !ListValue::GetChildren(errors).empty()) {
+			const auto &first = ListValue::GetChildren(errors)[0];
 			throw IOException(
 			    "S3 DeleteObjects failed for %llu of %llu objects after deleting %llu; first: '%s' %s - %s",
-			    idx_t(errors.size()), idx_t(batch_size), deleted, FromAws(first.GetKey()), FromAws(first.GetCode()),
-			    FromAws(first.GetMessage()));
+			    idx_t(ListValue::GetChildren(errors).size()), idx_t(batch_size), deleted,
+			    StructFieldString(first, "Key"), StructFieldString(first, "Code"), StructFieldString(first, "Message"));
 		}
 		deleted += batch_size;
 	});
@@ -513,10 +502,14 @@ struct S3BucketsBindData : public S3BindData {
 };
 
 struct S3BucketsState : public GlobalTableFunctionState {
-	unique_ptr<Aws::S3::S3Client> client;
-	Aws::S3::Model::ListBucketsRequest request;
-	Aws::S3::Model::ListBucketsResult page;
+	//! Resolved once at init; the caller's region never moves (ListBuckets is account-level).
+	unique_ptr<S3Access> access;
+	//! The requested BucketRegion filter; "" lists every region.
+	string region_filter;
+	//! The current page's buckets and the cursor into them.
+	vector<Value> buckets;
 	idx_t cursor = 0;
+	string continuation_token;
 	bool finished = false;
 };
 
@@ -536,51 +529,64 @@ unique_ptr<GlobalTableFunctionState> S3BucketsInit(ClientContext &context, Table
 	auto &data = input.bind_data->Cast<S3BucketsBindData>();
 	CheckExternalAccess(context, data);
 	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
-	auto access = ResolveAccess(context, data.secret_name, data.region);
 
 	auto result = make_uniq<S3BucketsState>();
-	result->client = MakeClient(access, FromAws(access.config.region));
-	result->request.SetMaxBuckets(1000);
+	result->access = make_uniq<S3Access>(ResolveAccess(context, data.secret_name, data.region));
 	// A configured endpoint region must not silently restrict an account-wide listing.
-	if (!data.region.empty()) {
-		result->request.SetBucketRegion(data.region.c_str());
-	}
+	result->region_filter = data.region;
 	return std::move(result);
 }
 
 void S3BucketsFun(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &state = input.global_state->Cast<S3BucketsState>();
+	auto caller = MakeCaller(context, *state.access, state.access->StartRegion());
 
-	while (state.cursor == state.page.GetBuckets().size()) {
+	while (state.cursor == state.buckets.size()) {
 		if (state.finished) {
 			return;
 		}
 		context.InterruptCheck();
-		auto outcome = state.client->ListBuckets(state.request);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("ListBuckets", outcome);
+		child_list_t<Value> inputs;
+		inputs.emplace_back("MaxBuckets", Value::INTEGER(1000));
+		if (!state.region_filter.empty()) {
+			inputs.emplace_back("BucketRegion", Value(state.region_filter));
 		}
-		state.page = outcome.GetResultWithOwnership();
-		const auto &token = state.page.GetContinuationToken();
+		if (!state.continuation_token.empty()) {
+			inputs.emplace_back("ContinuationToken", Value(state.continuation_token));
+		}
+		// paginate := false in spirit: the loop here streams page by page, so each call must
+		// return one page. The input token advances manually.
+		AwsSdkOp op;
+		op.model = state.access->model;
+		op.operation = &state.access->model->RequireOperation("ListBuckets");
+		AwsCallOptions options;
+		options.paginate = false;
+		auto call = AwsSdkCall::Execute(caller.db, op, Value::STRUCT(std::move(inputs)), options,
+		                                state.access->provider, caller.region);
+		if (!call.status.ok) {
+			S3Caller::ThrowS3Error("ListBuckets", call.status);
+		}
+		auto token = StructFieldString(call.output, "ContinuationToken");
 		state.finished = token.empty();
-		if (!state.finished && token == state.request.GetContinuationToken()) {
+		if (!state.finished && token == state.continuation_token) {
 			throw IOException("S3 ListBuckets returned a repeated continuation token");
 		}
-		state.request.SetContinuationToken(token);
+		state.continuation_token = token;
+		auto buckets = StructFieldByName(call.output, "Buckets");
+		state.buckets = buckets.IsNull() ? vector<Value>() : ListValue::GetChildren(buckets);
 		state.cursor = 0;
 	}
 
-	const auto &buckets = state.page.GetBuckets();
-	auto count = MinValue<idx_t>(buckets.size() - state.cursor, STANDARD_VECTOR_SIZE);
+	auto count = MinValue<idx_t>(state.buckets.size() - state.cursor, STANDARD_VECTOR_SIZE);
 	for (idx_t i = 0; i < count; i++) {
-		const auto &bucket = buckets[state.cursor + i];
-		output.data[0].Append(bucket.NameHasBeenSet() ? Value(FromAws(bucket.GetName())) : Value());
-		output.data[1].Append(bucket.BucketRegionHasBeenSet() ? Value(FromAws(bucket.GetBucketRegion())) : Value());
-		output.data[2].Append(
-		    bucket.CreationDateHasBeenSet()
-		        ? Value::TIMESTAMPTZ(timestamp_tz_t(Timestamp::FromEpochMs(bucket.GetCreationDate().Millis())))
-		        : Value());
+		const auto &bucket = state.buckets[state.cursor + i];
+		auto name = StructFieldByName(bucket, "Name");
+		auto region = StructFieldByName(bucket, "BucketRegion");
+		auto created = StructFieldByName(bucket, "CreationDate");
+		output.data[0].Append(name);
+		output.data[1].Append(region);
+		output.data[2].Append(created);
 	}
 	output.CheckCardinality(count);
 	state.cursor += count;
@@ -657,39 +663,30 @@ void CreateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 		return;
 	}
 
-	auto client = MakeClient(access, region);
+	auto caller = MakeCaller(context, access, region);
 	// In us-east-1 CreateBucket answers 200 for a bucket the account already owns, where every other
 	// region answers BucketAlreadyOwnedByYou. Taken at face value this call would reconfigure, and on
 	// a later failure delete, a bucket it did not create. So the name is probed first there, and only
 	// a clean NoSuchBucket proceeds. A creator racing between probe and create is not covered.
 	if (region == "us-east-1") {
-		Aws::S3::Model::HeadBucketRequest probe;
-		probe.SetBucket(data.name.c_str());
-		auto probe_outcome = client->HeadBucket(probe);
-		if (probe_outcome.IsSuccess()) {
+		auto probe = caller.TryCall("HeadBucket", BucketInput(data.name));
+		if (probe.status.ok) {
 			throw IOException("S3 CreateBucket refused: bucket '%s' already exists", data.name);
 		}
-		auto code = static_cast<int>(probe_outcome.GetError().GetResponseCode());
-		if (code != static_cast<int>(Aws::Http::HttpResponseCode::NOT_FOUND)) {
+		if (probe.status.http_status != 404) {
 			throw IOException(
 			    "S3 CreateBucket refused: bucket '%s' may already exist (HeadBucket answered HTTP %d, not "
 			    "404) and us-east-1 would reuse it",
-			    data.name, code);
+			    data.name, probe.status.http_status);
 		}
 	}
-	Aws::S3::Model::CreateBucketRequest request;
-	request.SetBucket(data.name.c_str());
+	child_list_t<Value> create_inputs;
+	create_inputs.emplace_back("Bucket", Value(data.name));
 	// us-east-1 is the one region that must be asked for by omitting the LocationConstraint.
 	if (region != "us-east-1") {
-		Aws::S3::Model::CreateBucketConfiguration configuration;
-		configuration.SetLocationConstraint(
-		    Aws::S3::Model::BucketLocationConstraintMapper::GetBucketLocationConstraintForName(region.c_str()));
-		request.SetCreateBucketConfiguration(std::move(configuration));
+		create_inputs.emplace_back("CreateBucketConfiguration", Value::STRUCT({{"LocationConstraint", Value(region)}}));
 	}
-	auto outcome = client->CreateBucket(request);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("CreateBucket", outcome);
-	}
+	caller.Call("CreateBucket", Value::STRUCT(std::move(create_inputs)));
 
 	// Provenance, so a bucket can say what made it long after this instance is gone; see the same
 	// in s3tables_create_table_bucket. Caller-supplied tags win.
@@ -697,24 +694,22 @@ void CreateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	tags.emplace("created-by", "duckdb");
 	tags.emplace("duckdb-version", DuckDB::LibraryVersion());
 	try {
-		PutTags(*client, data.name, tags);
+		PutTags(caller, data.name, tags);
 		if (data.settings.versioning.value_or(false)) {
-			PutVersioning(*client, data.name, true);
+			PutVersioning(caller, data.name, true);
 		}
 		if (data.settings.block_public_access) {
-			PutPublicAccessBlock(*client, data.name, *data.settings.block_public_access);
+			PutPublicAccessBlock(caller, data.name, *data.settings.block_public_access);
 		}
 	} catch (std::exception &ex) {
 		// A bucket that exists but is not what was asked for is worse than none, and this one is
 		// empty and ours (see the us-east-1 probe above), so remove it: a retry after fixing the
 		// cause then does not trip over BucketAlreadyOwnedByYou.
-		Aws::S3::Model::DeleteBucketRequest cleanup;
-		cleanup.SetBucket(data.name.c_str());
-		auto cleanup_outcome = client->DeleteBucket(cleanup);
-		if (!cleanup_outcome.IsSuccess()) {
+		auto cleanup = caller.TryCall("DeleteBucket", BucketInput(data.name));
+		if (!cleanup.status.ok) {
 			ErrorData error(ex);
 			throw IOException("%s; bucket '%s' was created but could not be removed again (%s)", error.RawMessage(),
-			                  data.name, FromAws(cleanup_outcome.GetError().GetExceptionName()));
+			                  data.name, cleanup.status.error_code);
 		}
 		throw;
 	}
@@ -763,14 +758,14 @@ void GetBucketFun(ClientContext &context, TableFunctionInput &input, DataChunk &
 	state.done = true;
 
 	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
-	auto region = LocateBucket(access, data.bucket.name);
-	auto client = MakeClient(access, region);
+	auto region = LocateBucket(context, access, data.bucket.name);
+	auto caller = MakeCaller(context, access, region);
 
 	output.data[0].Append(Value(data.bucket.name));
 	output.data[1].Append(Value(region));
 	output.data[2].Append(Value(BucketArn(data.bucket.name, region)));
-	output.data[3].Append(GetVersioning(*client, data.bucket.name));
-	output.data[4].Append(GetPublicAccessBlock(*client, data.bucket.name));
+	output.data[3].Append(GetVersioning(caller, data.bucket.name));
+	output.data[4].Append(GetPublicAccessBlock(caller, data.bucket.name));
 	output.CheckCardinality(1);
 }
 
@@ -809,9 +804,9 @@ void BucketTagsFun(ClientContext &context, TableFunctionInput &input, DataChunk 
 
 	if (!state.ran) {
 		auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
-		auto region = LocateBucket(access, data.bucket.name);
-		auto client = MakeClient(access, region);
-		for (auto &tag : GetTags(*client, data.bucket.name)) {
+		auto region = LocateBucket(context, access, data.bucket.name);
+		auto caller = MakeCaller(context, access, region);
+		for (auto &tag : GetTags(caller, data.bucket.name)) {
 			state.rows.emplace_back(tag.first, tag.second);
 		}
 		state.ran = true;
@@ -880,8 +875,8 @@ void UpdateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	state.done = true;
 
 	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
-	auto region = LocateBucket(access, data.bucket.name);
-	auto client = MakeClient(access, region);
+	auto region = LocateBucket(context, access, data.bucket.name);
+	auto caller = MakeCaller(context, access, region);
 	const auto &name = data.bucket.name;
 
 	// Untouched settings come back NULL, so the row only states what this call decided.
@@ -890,7 +885,7 @@ void UpdateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	Value block_public_access_out;
 
 	if (!data.tags.empty()) {
-		auto tags = GetTags(*client, name);
+		auto tags = GetTags(caller, name);
 		for (auto &tag : data.tags.set) {
 			tags[tag.first] = tag.second;
 		}
@@ -898,19 +893,19 @@ void UpdateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 			tags.erase(key);
 		}
 		if (!data.dry_run) {
-			PutTags(*client, name, tags);
+			PutTags(caller, name, tags);
 		}
 		tags_out = TagsValue(tags);
 	}
 	if (data.settings.versioning) {
 		if (!data.dry_run) {
-			PutVersioning(*client, name, *data.settings.versioning);
+			PutVersioning(caller, name, *data.settings.versioning);
 		}
 		versioning_out = Value(*data.settings.versioning ? "Enabled" : "Suspended");
 	}
 	if (data.settings.block_public_access) {
 		if (!data.dry_run) {
-			PutPublicAccessBlock(*client, name, *data.settings.block_public_access);
+			PutPublicAccessBlock(caller, name, *data.settings.block_public_access);
 		}
 		block_public_access_out = Value::BOOLEAN(*data.settings.block_public_access);
 	}
@@ -969,15 +964,15 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	state.done = true;
 
 	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
-	auto region = LocateBucket(access, data.bucket.name);
-	auto client = MakeClient(access, region);
+	auto region = LocateBucket(context, access, data.bucket.name);
+	auto caller = MakeCaller(context, access, region);
 	const auto &name = data.bucket.name;
 
 	idx_t deleted_objects = 0;
 	string warning;
 
 	if (data.dry_run) {
-		deleted_objects = CountObjects(context, *client, name);
+		deleted_objects = CountObjects(context, caller, name);
 		if (!data.cascade && deleted_objects > 0) {
 			warning = "bucket is not empty and cascade := false, so the delete would fail";
 		}
@@ -991,19 +986,16 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	}
 
 	if (data.cascade) {
-		deleted_objects = EmptyBucket(context, *client, name);
+		deleted_objects = EmptyBucket(context, caller, name);
 	}
 
-	Aws::S3::Model::DeleteBucketRequest request;
-	request.SetBucket(name.c_str());
-	auto outcome = client->DeleteBucket(request);
-	if (!outcome.IsSuccess()) {
+	auto outcome = caller.TryCall("DeleteBucket", BucketInput(name));
+	if (!outcome.status.ok) {
 		if (deleted_objects > 0) {
-			const auto &error = outcome.GetError();
 			throw IOException("S3 DeleteBucket failed after %llu objects were deleted: %s - %s", deleted_objects,
-			                  FromAws(error.GetExceptionName()), FromAws(error.GetMessage()));
+			                  outcome.status.error_code, outcome.status.error_message);
 		}
-		ThrowAwsError("DeleteBucket", outcome);
+		S3Caller::ThrowS3Error("DeleteBucket", outcome.status);
 	}
 
 	output.data[0].Append(Value("deleted"));

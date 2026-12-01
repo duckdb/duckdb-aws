@@ -296,41 +296,6 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 	}
 }
 
-JsonValue GenericXmlToJson(const AwsXmlNode &node) {
-	JsonValue result;
-	if (node.children.empty()) {
-		return result.AsString(ToAws(node.text));
-	}
-	result.AsObject(JsonValue());
-	// Group repeated element names into arrays; first-appearance order is lost to the JSON
-	// object representation, which is fine for a diagnostic rendering.
-	vector<string> order;
-	case_insensitive_map_t<vector<const AwsXmlNode *>> grouped;
-	for (auto &child : node.children) {
-		auto entry = grouped.find(child->name);
-		if (entry == grouped.end()) {
-			order.push_back(child->name);
-			grouped[child->name] = {child.get()};
-		} else {
-			entry->second.push_back(child.get());
-		}
-	}
-	for (auto &name : order) {
-		auto &nodes = grouped[name];
-		if (nodes.size() == 1) {
-			result.WithObject(ToAws(name), GenericXmlToJson(*nodes[0]));
-		} else {
-			Aws::Utils::Array<JsonValue> array(nodes.size());
-			for (idx_t i = 0; i < nodes.size(); i++) {
-				array[i] = GenericXmlToJson(*nodes[i]);
-			}
-			JsonValue list;
-			result.WithObject(ToAws(name), list.AsArray(array));
-		}
-	}
-	return result;
-}
-
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -414,7 +379,8 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 		for (auto &kv : StringUtil::Split(static_query, '&')) {
 			auto eq = kv.find('=');
 			if (eq == string::npos) {
-				request.query.emplace_back(kv, "");
+				// "?tagging": S3 sends the bare key with no '=', and signs it that way.
+				request.bare_query_keys.push_back(kv);
 			} else {
 				request.query.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
 			}
@@ -510,8 +476,9 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 		}
 	}
 
+	// The SDK's rest-xml clients send Content-Type on every request, body or not.
+	request.headers.emplace_back("content-type", "application/xml");
 	if (request.has_body) {
-		request.headers.emplace_back("content-type", "application/xml");
 		if (operation.checksum_required) {
 			// What the AWS SDK (1.11.820) computes for checksum-required operations when the
 			// caller picked no algorithm: CRC-64/NVMe of the payload, base64, in this header.
@@ -571,11 +538,6 @@ Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, c
 		}
 	}
 	return XmlToJsonByShape(model, operation.output_shape, *result_node);
-}
-
-string AwsXmlToGenericJsonText(const string &body) {
-	auto root = ParseAwsXml(body);
-	return FromAws(GenericXmlToJson(*root).View().WriteCompact());
 }
 
 bool ParseAwsXmlErrorBody(const string &body, string &code, string &message, string &request_id) {

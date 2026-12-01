@@ -985,6 +985,16 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	for (auto &param : unsigned_request.query) {
 		uri.AddQueryStringParameter(param.first.c_str(), param.second.c_str());
 	}
+	if (!unsigned_request.bare_query_keys.empty()) {
+		// S3's "?tagging"-style subresource keys carry no '='; the SDK sends and signs them
+		// bare, so they are spliced in front of the parsed parameters as raw query text.
+		auto existing = FromAws(uri.GetQueryString()); // "?a=b" or ""
+		auto combined = "?" + StringUtil::Join(unsigned_request.bare_query_keys, "&");
+		if (existing.size() > 1) {
+			combined += "&" + existing.substr(1);
+		}
+		uri.SetQueryString(ToAws(combined));
+	}
 
 	auto request = Aws::MakeShared<Aws::Http::Standard::StandardHttpRequest>("aws_sdk_call", uri,
 	                                                                         ParseHttpMethod(unsigned_request.method));
@@ -1191,11 +1201,12 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "query" || model.protocol == "rest-xml") {
-		// The XML protocols: the typed JSON tree comes from the model-driven conversion, the
-		// generic rendering (every scalar a string) is kept for VARIANT mode.
+		// The XML protocols: the canonical JSON tree comes from the model-driven conversion.
+		// It also feeds VARIANT mode - XML has no faithful model-free JSON rendering (a
+		// single-element list is indistinguishable from a nested object), so unlike the JSON
+		// protocols, fields the model does not know are not preserved there.
 		try {
 			result.body = AwsXmlResponseToJson(model, operation, response.body);
-			result.raw_json = AwsXmlToGenericJsonText(response.body);
 		} catch (std::exception &ex) {
 			status.ok = false;
 			status.error_code = "SerializationError";

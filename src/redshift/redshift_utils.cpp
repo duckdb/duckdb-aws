@@ -1,125 +1,120 @@
 #include "redshift/redshift_utils.hpp"
 
-#include "aws_client.hpp"
+#include "aws_sdk_call.hpp"
+#include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-
-#include <aws/redshift/RedshiftClient.h>
-#include <aws/redshift/model/DescribeClustersRequest.h>
-#include <aws/redshift/model/GetClusterCredentialsWithIAMRequest.h>
 
 namespace duckdb {
 
 namespace {
 
-Aws::Redshift::RedshiftClient MakeClient(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                         const string &region) {
-	Aws::Client::ClientConfiguration config = BuildClientConfigWithCa();
-	config.region = region;
-	return Aws::Redshift::RedshiftClient(provider, config);
+//! All provisioned-Redshift lookups go through the model-driven interpreter
+//! (docs/aws_sdk_call_replacements.md); the context anchors model resolution, the AWS identity
+//! stays the caller-resolved provider.
+AwsCallResult RedshiftCall(ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                           const string &region, const char *operation, const Value &inputs) {
+	auto op = AwsSdkCall::Resolve(context, string("redshift ") + operation);
+	WarnOnUserModelOverride(context, *op.model);
+	AwsCallOptions options;
+	return AwsSdkCall::Execute(DatabaseInstance::GetDatabase(context), op, inputs, options, provider, region);
 }
 
-} // namespace
-
-RedshiftTargetInfo Redshift::DescribeCluster(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                             const string &cluster_id, const string &region) {
-	auto redshift_client = MakeClient(provider, region);
-
-	Aws::Redshift::Model::DescribeClustersRequest request;
-	request.SetClusterIdentifier(cluster_id.c_str());
-
-	auto outcome = redshift_client.DescribeClusters(request);
-	if (!outcome.IsSuccess()) {
-		throw InvalidConfigurationException("DescribeClusters failed for Redshift cluster '%s' in region '%s': %s",
-		                                    cluster_id, region, string(outcome.GetError().GetMessage().c_str()));
-	}
-
-	// The identifier is unique within an account+region, so a successful lookup by identifier
-	// returns exactly one cluster.
-	auto &clusters = outcome.GetResult().GetClusters();
-	if (clusters.empty()) {
-		throw InvalidConfigurationException("No Redshift cluster named '%s' found in region '%s'", cluster_id, region);
-	}
-	auto &cluster = clusters.front();
-
+RedshiftTargetInfo TargetFromCluster(const Value &cluster, const string &cluster_id, const string &region) {
 	RedshiftTargetInfo info;
 	info.credential_target = cluster_id;
-	info.endpoint_address = string(cluster.GetEndpoint().GetAddress().c_str());
-	info.endpoint_port = cluster.GetEndpoint().GetPort();
-	info.db_name = string(cluster.GetDBName().c_str());
+	auto endpoint = StructFieldByName(cluster, "Endpoint");
+	info.endpoint_address = StructFieldString(endpoint, "Address");
+	auto port = StructFieldByName(endpoint, "Port");
+	info.endpoint_port = port.IsNull() ? 0 : port.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>();
+	info.db_name = StructFieldString(cluster, "DBName");
 
 	// A cluster only has an endpoint once it is available; a paused/resuming/creating cluster
 	// describes fine but cannot be connected to. Report the status rather than letting the
 	// Postgres connect fail against an empty host.
 	if (info.endpoint_address.empty()) {
-		auto cluster_status = string(cluster.GetClusterStatus().c_str());
+		auto cluster_status = StructFieldString(cluster, "ClusterStatus");
 		throw InvalidConfigurationException(
 		    "Redshift cluster '%s' has no endpoint to connect to (cluster status: '%s')", cluster_id, cluster_status);
 	}
 	return info;
 }
 
-string Redshift::ClusterIdentifierFromNamespace(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                                const string &account_id, const string &resource,
-                                                const string &region) {
-	auto redshift_client = MakeClient(provider, region);
-	Aws::Redshift::Model::DescribeClustersRequest request;
-	auto expected_suffix = ":" + account_id + ":" + resource;
+} // namespace
 
-	while (true) {
-		auto outcome = redshift_client.DescribeClusters(request);
-		if (!outcome.IsSuccess()) {
-			throw InvalidConfigurationException(
-			    "DescribeClusters failed while resolving Redshift namespace '%s' in account '%s' and region '%s': %s",
-			    resource, account_id, region, string(outcome.GetError().GetMessage().c_str()));
-		}
-
-		for (auto &cluster : outcome.GetResult().GetClusters()) {
-			auto namespace_arn = string(cluster.GetClusterNamespaceArn().c_str());
-			if (StringUtil::EndsWith(namespace_arn, expected_suffix)) {
-				return string(cluster.GetClusterIdentifier().c_str());
-			}
-		}
-
-		auto marker = outcome.GetResult().GetMarker();
-		if (marker.empty()) {
-			break;
-		}
-		request.SetMarker(marker);
+RedshiftTargetInfo Redshift::DescribeCluster(ClientContext &context,
+                                             const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                                             const string &cluster_id, const string &region) {
+	auto call = RedshiftCall(context, provider, region, "describe-clusters",
+	                         Value::STRUCT({{"ClusterIdentifier", Value(cluster_id)}}));
+	if (!call.status.ok) {
+		throw InvalidConfigurationException("DescribeClusters failed for Redshift cluster '%s' in region '%s': %s",
+		                                    cluster_id, region, call.status.error_message);
 	}
 
+	// The identifier is unique within an account+region, so a successful lookup by identifier
+	// returns exactly one cluster.
+	auto clusters = StructFieldByName(call.output, "Clusters");
+	if (clusters.IsNull() || ListValue::GetChildren(clusters).empty()) {
+		throw InvalidConfigurationException("No Redshift cluster named '%s' found in region '%s'", cluster_id, region);
+	}
+	return TargetFromCluster(ListValue::GetChildren(clusters).front(), cluster_id, region);
+}
+
+string Redshift::ClusterIdentifierFromNamespace(ClientContext &context,
+                                                const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                                                const string &account_id, const string &resource,
+                                                const string &region) {
+	// Unfiltered DescribeClusters; the interpreter follows the Marker paginator to the end.
+	auto call = RedshiftCall(context, provider, region, "describe-clusters", Value());
+	if (!call.status.ok) {
+		throw InvalidConfigurationException(
+		    "DescribeClusters failed while resolving Redshift namespace '%s' in account '%s' and region '%s': %s",
+		    resource, account_id, region, call.status.error_message);
+	}
+	auto expected_suffix = ":" + account_id + ":" + resource;
+	for (auto &page : call.pages) {
+		auto clusters = StructFieldByName(page, "Clusters");
+		if (clusters.IsNull()) {
+			continue;
+		}
+		for (auto &cluster : ListValue::GetChildren(clusters)) {
+			auto namespace_arn = StructFieldString(cluster, "ClusterNamespaceArn");
+			if (StringUtil::EndsWith(namespace_arn, expected_suffix)) {
+				return StructFieldString(cluster, "ClusterIdentifier");
+			}
+		}
+	}
 	throw InvalidConfigurationException("No Redshift cluster found for namespace '%s' in account '%s' and region '%s'",
 	                                    resource, account_id, region);
 }
 
-RedshiftIamCredentials
-Redshift::GetClusterCredentials(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                const string &cluster_id, const string &db_name, const string &region,
-                                int duration_seconds) {
-	auto redshift_client = MakeClient(provider, region);
-
-	Aws::Redshift::Model::GetClusterCredentialsWithIAMRequest request;
-	request.SetClusterIdentifier(cluster_id.c_str());
+RedshiftIamCredentials Redshift::GetClusterCredentials(
+    ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+    const string &cluster_id, const string &db_name, const string &region, int duration_seconds) {
+	child_list_t<Value> inputs;
+	inputs.emplace_back("ClusterIdentifier", Value(cluster_id));
 	if (!db_name.empty()) {
-		request.SetDbName(db_name.c_str());
+		inputs.emplace_back("DbName", Value(db_name));
 	}
 	if (duration_seconds > 0) {
-		request.SetDurationSeconds(duration_seconds);
+		inputs.emplace_back("DurationSeconds", Value::INTEGER(duration_seconds));
 	}
-
-	auto outcome = redshift_client.GetClusterCredentialsWithIAM(request);
-	if (!outcome.IsSuccess()) {
+	auto call =
+	    RedshiftCall(context, provider, region, "get-cluster-credentials-with-iam", Value::STRUCT(std::move(inputs)));
+	if (!call.status.ok) {
 		throw InvalidConfigurationException("GetClusterCredentialsWithIAM failed for Redshift cluster '%s': %s",
-		                                    cluster_id, string(outcome.GetError().GetMessage().c_str()));
+		                                    cluster_id, call.status.error_message);
 	}
 
-	auto &api_result = outcome.GetResult();
 	RedshiftIamCredentials creds;
-	creds.db_user = string(api_result.GetDbUser().c_str());
-	creds.db_password = string(api_result.GetDbPassword().c_str());
-	creds.expiration = string(api_result.GetExpiration().ToGmtString(Aws::Utils::DateFormat::ISO_8601).c_str());
+	creds.db_user = StructFieldString(call.output, "DbUser");
+	creds.db_password = StructFieldString(call.output, "DbPassword");
+	creds.expiration = StructFieldIsoTime(call.output, "Expiration");
 	return creds;
 }
 

@@ -54,10 +54,6 @@ struct AwsSdkCallResult {
 	//! The parsed response body as the canonical JSON tree; '{}' stands in for an empty body.
 	//! For the XML protocols this is the model-driven conversion of the XML response.
 	Aws::Utils::Json::JsonValue body;
-	//! XML protocols only: the model-free JSON rendering of the response body, what
-	//! pages_json / VARIANT mode report. Empty for the JSON protocols (whose raw body is
-	//! already JSON) and for empty bodies.
-	string raw_json;
 	case_insensitive_map_t<string> response_headers;
 };
 

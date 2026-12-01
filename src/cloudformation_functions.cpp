@@ -1,5 +1,6 @@
 #include "cloudformation_functions.hpp"
 #include "aws_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb.hpp"
@@ -15,17 +16,6 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
-#include <aws/cloudformation/CloudFormationClient.h>
-#include <aws/cloudformation/model/Capability.h>
-#include <aws/cloudformation/model/CreateStackRequest.h>
-#include <aws/cloudformation/model/DeleteStackRequest.h>
-#include <aws/cloudformation/model/DescribeStacksRequest.h>
-#include <aws/cloudformation/model/GetTemplateSummaryRequest.h>
-#include <aws/cloudformation/model/ListStacksRequest.h>
-#include <aws/cloudformation/model/Parameter.h>
-#include <aws/cloudformation/model/StackStatus.h>
-#include <aws/cloudformation/model/Tag.h>
-#include <aws/core/utils/DateTime.h>
 #include <aws/core/utils/json/JsonSerializer.h>
 
 #include <cctype>
@@ -35,17 +25,54 @@ namespace duckdb {
 
 namespace {
 
-//! Aws::String only differs from duckdb's string when the SDK is built with
-//! USE_AWS_MEMORY_MANAGEMENT (a custom allocator). Copying by range rather than
-//! via the C string is exact under both builds: no strlen, and embedded NULs survive.
-string FromAws(const Aws::String &s) {
-	return {s.data(), s.size()};
-}
-
 static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CloudFormationCredentialsProvider(ClientContext &context) {
 	auto entry = FindAwsSecret(context, "");
 	auto &secret = entry->secret->Cast<KeyValueSecret>();
 	return CredentialsProviderFromSecret(secret, "CloudFormation");
+}
+
+//===--------------------------------------------------------------------===//
+// The call path: the model-driven interpreter (AwsSdkCall)
+//
+// Every CloudFormation call here goes through the interpreter's 'query' protocol
+// (same signed requests as the SDK's generated client - proven by
+// aws_sdk_serialization_fixtures); docs/aws_sdk_call_replacements.md maps each site.
+//===--------------------------------------------------------------------===//
+
+struct CfnCaller {
+	DatabaseInstance &db;
+	shared_ptr<const AwsServiceModel> model;
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
+	string region;
+
+	//! One call, pagination followed; each site composes its own error from the status.
+	AwsCallResult TryCall(const char *operation, const Value &inputs) const {
+		AwsSdkOp op;
+		op.model = model;
+		op.operation = &model->RequireOperation(operation);
+		AwsCallOptions options;
+		return AwsSdkCall::Execute(db, op, inputs, options, provider, region);
+	}
+
+	//! Same, failing with the uniform "CloudFormation <Op> failed: <code> - <message>" error.
+	AwsCallResult Call(const char *operation, const Value &inputs) const {
+		auto result = TryCall(operation, inputs);
+		if (!result.status.ok) {
+			throw IOException("CloudFormation %s failed: %s - %s", operation, result.status.error_code,
+			                  result.status.error_message);
+		}
+		return result;
+	}
+};
+
+CfnCaller MakeCfnCaller(ClientContext &context, const string &region) {
+	CfnCaller caller {DatabaseInstance::GetDatabase(context), nullptr, CloudFormationCredentialsProvider(context),
+	                  region};
+	// Any op resolves the whole service model; individual ops come off it per call. The
+	// resolution honors aws_sdk_models_path like aws_sdk_call does - loudly, not silently.
+	caller.model = AwsSdkCall::Resolve(context, "cloudformation describe-stacks").model;
+	WarnOnUserModelOverride(context, *caller.model);
+	return caller;
 }
 
 //! Case-sensitive, insertion-order-preserving string map. The index map must be
@@ -231,63 +258,71 @@ struct ResolvedStackRequest {
 	string stack_name;
 	bool template_is_url = false;
 	//! The parameters sent with the request: exactly what the caller supplied.
-	Aws::Vector<Aws::CloudFormation::Model::Parameter> parameters;
+	vector<pair<string, string>> parameters;
 	//! Template defaults for the declared parameters the caller did not supply (NoEcho ones excluded), so
 	//! the result row can report the effective parameter set the stack runs with. Not sent: CloudFormation
 	//! applies them itself.
 	vector<pair<string, string>> defaulted_parameters;
-	Aws::Vector<Aws::CloudFormation::Model::Tag> tags;
-	Aws::Vector<Aws::CloudFormation::Model::Capability> capabilities;
+	//! Auto-tags plus caller overrides, in insertion order.
+	OrderedStringMap tags;
+	vector<string> capabilities;
 	string description;
 };
 
 //! Resolve the caller's arguments into a validated CreateStack request. Throws on
 //! any input the template cannot accept, so callers reach CreateStack only with a
 //! request CloudFormation has a chance of honouring.
-ResolvedStackRequest ResolveStackRequest(Aws::CloudFormation::CloudFormationClient &client,
-                                         const CloudFormationCreateStackBindData &data) {
+ResolvedStackRequest ResolveStackRequest(const CfnCaller &caller, const CloudFormationCreateStackBindData &data) {
 	ResolvedStackRequest resolved;
 	resolved.template_is_url = LooksLikeUrl(data.template_arg);
 
 	// Ask CloudFormation to parse the template: declared parameters, required
 	// capabilities, and the Metadata section.
-	Aws::CloudFormation::Model::GetTemplateSummaryRequest summary_req;
-	if (resolved.template_is_url) {
-		summary_req.SetTemplateURL(data.template_arg.c_str());
-	} else {
-		summary_req.SetTemplateBody(data.template_arg.c_str());
+	auto summary_inputs =
+	    Value::STRUCT({{resolved.template_is_url ? "TemplateURL" : "TemplateBody", Value(data.template_arg)}});
+	auto summary_call = caller.TryCall("GetTemplateSummary", summary_inputs);
+	if (!summary_call.status.ok) {
+		throw IOException("CloudFormation GetTemplateSummary failed: %s - %s", summary_call.status.error_code,
+		                  summary_call.status.error_message);
 	}
-	auto summary_outcome = client.GetTemplateSummary(summary_req);
-	if (!summary_outcome.IsSuccess()) {
-		const auto &err = summary_outcome.GetError();
-		throw IOException("CloudFormation GetTemplateSummary failed: %s - %s", FromAws(err.GetExceptionName()),
-		                  FromAws(err.GetMessage()));
+	const auto &summary = summary_call.output;
+	auto capabilities = StructFieldByName(summary, "Capabilities");
+	if (!capabilities.IsNull()) {
+		for (auto &capability : ListValue::GetChildren(capabilities)) {
+			resolved.capabilities.push_back(StringValue::Get(capability));
+		}
 	}
-	const auto &summary = summary_outcome.GetResult();
-	resolved.capabilities = summary.GetCapabilities();
-	resolved.description = FromAws(summary.GetDescription());
+	resolved.description = StructFieldString(summary, "Description");
 
 	// A declared parameter with no default must be supplied by the caller.
 	// Track those separately so we can report the ones left unsatisfied below.
 	std::set<string> declared_params;
 	std::set<string> unsatisfied_params;
-	for (const auto &pd : summary.GetParameters()) {
-		auto key = FromAws(pd.GetParameterKey());
-		declared_params.insert(key);
-		if (!pd.DefaultValueHasBeenSet()) {
-			unsatisfied_params.insert(key);
-		} else if (!data.template_parameters.contains(key) && !pd.GetNoEcho()) {
-			resolved.defaulted_parameters.emplace_back(key, FromAws(pd.GetDefaultValue()));
+	auto declarations = StructFieldByName(summary, "Parameters");
+	if (!declarations.IsNull()) {
+		for (auto &pd : ListValue::GetChildren(declarations)) {
+			auto key = StructFieldString(pd, "ParameterKey");
+			declared_params.insert(key);
+			auto default_value = StructFieldByName(pd, "DefaultValue");
+			auto no_echo = StructFieldByName(pd, "NoEcho");
+			bool no_echo_set = !no_echo.IsNull() && BooleanValue::Get(no_echo.DefaultCastAs(LogicalType::BOOLEAN));
+			if (default_value.IsNull()) {
+				unsatisfied_params.insert(key);
+			} else if (!data.template_parameters.contains(key) && !no_echo_set) {
+				resolved.defaulted_parameters.emplace_back(key, StringValue::Get(default_value));
+			}
 		}
 	}
 
 	string metadata_stack_name;
-	if (!summary.GetMetadata().empty()) {
-		Aws::Utils::Json::JsonValue meta(summary.GetMetadata());
+	auto metadata = StructFieldString(summary, "Metadata");
+	if (!metadata.empty()) {
+		Aws::Utils::Json::JsonValue meta((Aws::String(metadata.data(), metadata.size())));
 		if (meta.WasParseSuccessful()) {
 			auto view = meta.View();
 			if (view.KeyExists("StackName")) {
-				metadata_stack_name = FromAws(view.GetString("StackName"));
+				auto name = view.GetString("StackName");
+				metadata_stack_name = string(name.data(), name.size());
 			}
 		}
 	}
@@ -331,10 +366,7 @@ ResolvedStackRequest ResolveStackRequest(Aws::CloudFormation::CloudFormationClie
 			    kv.first);
 		}
 		unsatisfied_params.erase(kv.first);
-		Aws::CloudFormation::Model::Parameter param;
-		param.SetParameterKey(kv.first.c_str());
-		param.SetParameterValue(kv.second.c_str());
-		resolved.parameters.push_back(param);
+		resolved.parameters.emplace_back(kv.first, kv.second);
 	}
 
 	// Whatever is left declares no default and was not supplied: CreateStack
@@ -348,22 +380,15 @@ ResolvedStackRequest ResolveStackRequest(Aws::CloudFormation::CloudFormationClie
 	// Tags: provenance auto-tags first, then caller-supplied extras (which
 	// override on key collision because they're applied last). operator[] gives
 	// last-wins override while keeping insertion order.
-	OrderedStringMap tags;
-	tags["created-by"] = "duckdb-aws";
-	tags["created-by-version"] = DUCKDB_AWS_GIT_SHA;
-	tags["duckdb-version"] = DuckDB::LibraryVersion();
-	tags["duckdb-session-id"] = SessionId();
+	resolved.tags["created-by"] = "duckdb-aws";
+	resolved.tags["created-by-version"] = DUCKDB_AWS_GIT_SHA;
+	resolved.tags["duckdb-version"] = DuckDB::LibraryVersion();
+	resolved.tags["duckdb-session-id"] = SessionId();
 	if (!metadata_stack_name.empty()) {
-		tags["stack-name"] = metadata_stack_name;
+		resolved.tags["stack-name"] = metadata_stack_name;
 	}
 	for (auto &kv : data.tags_override) {
-		tags[kv.first] = kv.second;
-	}
-	for (auto &kv : tags) {
-		Aws::CloudFormation::Model::Tag t;
-		t.SetKey(kv.first.c_str());
-		t.SetValue(kv.second.c_str());
-		resolved.tags.push_back(t);
+		resolved.tags[kv.first] = kv.second;
 	}
 
 	return resolved;
@@ -388,41 +413,46 @@ static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionIn
 	// for describe_stack, delete_stack and list_stacks. Accepting per-call
 	// credential overrides here and nowhere else meant a stack created under an
 	// assumed role could not be deleted through this extension.
-	auto provider = CloudFormationCredentialsProvider(context);
-	auto client_config = BuildClientConfigWithCa();
-	client_config.region = region.c_str();
-	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, client_config);
+	auto caller = MakeCfnCaller(context, region);
 
-	auto resolved = ResolveStackRequest(cloudformation_client, data);
+	auto resolved = ResolveStackRequest(caller, data);
 
 	// A dry run stops here: everything above is read-only, everything below
 	// mutates. The handle stays NULL because no stack exists to refer to.
 	Value handle(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	if (!data.dry_run) {
-		Aws::CloudFormation::Model::CreateStackRequest req;
-		req.SetStackName(resolved.stack_name.c_str());
-		if (resolved.template_is_url) {
-			req.SetTemplateURL(data.template_arg.c_str());
-		} else {
-			req.SetTemplateBody(data.template_arg.c_str());
-		}
+		child_list_t<Value> inputs;
+		inputs.emplace_back("StackName", Value(resolved.stack_name));
+		inputs.emplace_back(resolved.template_is_url ? "TemplateURL" : "TemplateBody", Value(data.template_arg));
 		if (!resolved.parameters.empty()) {
-			req.SetParameters(resolved.parameters);
+			vector<Value> parameters;
+			for (auto &kv : resolved.parameters) {
+				parameters.push_back(
+				    Value::STRUCT({{"ParameterKey", Value(kv.first)}, {"ParameterValue", Value(kv.second)}}));
+			}
+			inputs.emplace_back("Parameters", Value::LIST(parameters[0].type(), std::move(parameters)));
 		}
 		if (!resolved.capabilities.empty()) {
-			req.SetCapabilities(resolved.capabilities);
+			vector<Value> capabilities;
+			for (auto &capability : resolved.capabilities) {
+				capabilities.emplace_back(capability);
+			}
+			inputs.emplace_back("Capabilities", Value::LIST(LogicalType::VARCHAR, std::move(capabilities)));
 		}
 		if (!resolved.tags.empty()) {
-			req.SetTags(resolved.tags);
+			vector<Value> tags;
+			for (auto &kv : resolved.tags) {
+				tags.push_back(Value::STRUCT({{"Key", Value(kv.first)}, {"Value", Value(kv.second)}}));
+			}
+			inputs.emplace_back("Tags", Value::LIST(tags[0].type(), std::move(tags)));
 		}
 
-		auto outcome = cloudformation_client.CreateStack(req);
-		if (!outcome.IsSuccess()) {
-			const auto &err = outcome.GetError();
-			throw IOException("CloudFormation CreateStack failed: %s - %s", FromAws(err.GetExceptionName()),
-			                  FromAws(err.GetMessage()));
+		auto call = caller.TryCall("CreateStack", Value::STRUCT(std::move(inputs)));
+		if (!call.status.ok) {
+			throw IOException("CloudFormation CreateStack failed: %s - %s", call.status.error_code,
+			                  call.status.error_message);
 		}
-		string stack_id = FromAws(outcome.GetResult().GetStackId());
+		string stack_id = StructFieldString(call.output, "StackId");
 
 		vector<Value> keys;
 		vector<Value> values;
@@ -439,8 +469,8 @@ static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionIn
 	vector<Value> param_keys;
 	vector<Value> param_values;
 	for (const auto &p : resolved.parameters) {
-		param_keys.emplace_back(FromAws(p.GetParameterKey()));
-		param_values.emplace_back(FromAws(p.GetParameterValue()));
+		param_keys.emplace_back(p.first);
+		param_values.emplace_back(p.second);
 	}
 	for (const auto &p : resolved.defaulted_parameters) {
 		param_keys.emplace_back(p.first);
@@ -449,12 +479,12 @@ static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionIn
 	vector<Value> tag_keys;
 	vector<Value> tag_values;
 	for (const auto &t : resolved.tags) {
-		tag_keys.emplace_back(FromAws(t.GetKey()));
-		tag_values.emplace_back(FromAws(t.GetValue()));
+		tag_keys.emplace_back(t.first);
+		tag_values.emplace_back(t.second);
 	}
 	vector<Value> capabilities;
 	for (const auto &c : resolved.capabilities) {
-		capabilities.emplace_back(FromAws(Aws::CloudFormation::Model::CapabilityMapper::GetNameForCapability(c)));
+		capabilities.emplace_back(c);
 	}
 
 	output.data[0].Append(handle);
@@ -501,6 +531,24 @@ CloudFormationHandle ParseHandle(const Value &handle_value, const char *fn_name)
 		throw InvalidInputException("%s: handle is missing 'region'", fn_name);
 	}
 	return h;
+}
+
+//! The (key, value) MAP of a Tags- or Outputs-shaped list member (Key/Value, OutputKey/OutputValue).
+Value PairListToMap(const Value &list, const char *key_member, const char *value_member) {
+	vector<Value> keys;
+	vector<Value> values;
+	if (!list.IsNull()) {
+		for (auto &entry : ListValue::GetChildren(list)) {
+			keys.emplace_back(StructFieldString(entry, key_member));
+			values.emplace_back(StructFieldString(entry, value_member));
+		}
+	}
+	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
+}
+
+//! LastUpdatedTime is only reported for stacks that were updated; "" when absent.
+string OptionalIsoTime(const Value &strct, const char *member) {
+	return StructFieldByName(strct, member).IsNull() ? string() : StructFieldIsoTime(strct, member);
 }
 
 } // namespace
@@ -551,62 +599,34 @@ static void CloudFormationDescribeStackFun(ClientContext &context, TableFunction
 		return;
 	}
 
-	auto provider = CloudFormationCredentialsProvider(context);
-	auto cfg = BuildClientConfigWithCa();
-	cfg.region = data.handle.region.c_str();
-	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
-
-	Aws::CloudFormation::Model::DescribeStacksRequest req;
-	req.SetStackName(data.handle.stack_ref.c_str());
-	auto outcome = cloudformation_client.DescribeStacks(req);
-	if (!outcome.IsSuccess()) {
-		const auto &err = outcome.GetError();
-		throw IOException("CloudFormation DescribeStacks failed: %s - %s", FromAws(err.GetExceptionName()),
-		                  FromAws(err.GetMessage()));
+	auto caller = MakeCfnCaller(context, data.handle.region);
+	auto call = caller.TryCall("DescribeStacks", Value::STRUCT({{"StackName", Value(data.handle.stack_ref)}}));
+	if (!call.status.ok) {
+		throw IOException("CloudFormation DescribeStacks failed: %s - %s", call.status.error_code,
+		                  call.status.error_message);
 	}
-	const auto &stacks = outcome.GetResult().GetStacks();
-	if (stacks.empty()) {
+	auto stacks = StructFieldByName(call.output, "Stacks");
+	if (stacks.IsNull() || ListValue::GetChildren(stacks).empty()) {
 		throw IOException("CloudFormation DescribeStacks returned no stack for '%s'", data.handle.stack_ref);
 	}
-	const auto &stack = stacks[0];
+	const auto &stack = ListValue::GetChildren(stacks)[0];
 
-	string status =
-	    FromAws(Aws::CloudFormation::Model::StackStatusMapper::GetNameForStackStatus(stack.GetStackStatus()));
-	string reason = FromAws(stack.GetStackStatusReason());
-	string created = FromAws(stack.GetCreationTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-	string updated;
-	if (stack.LastUpdatedTimeHasBeenSet()) {
-		updated = FromAws(stack.GetLastUpdatedTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-	}
-	string description = FromAws(stack.GetDescription());
-
-	vector<Value> tag_keys;
-	vector<Value> tag_values;
-	for (const auto &t : stack.GetTags()) {
-		tag_keys.emplace_back(FromAws(t.GetKey()));
-		tag_values.emplace_back(FromAws(t.GetValue()));
-	}
-	auto tags = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(tag_keys), std::move(tag_values));
-
-	vector<Value> output_keys;
-	vector<Value> output_values;
-	for (const auto &o : stack.GetOutputs()) {
-		output_keys.emplace_back(FromAws(o.GetOutputKey()));
-		output_values.emplace_back(FromAws(o.GetOutputValue()));
-	}
-	auto outputs =
-	    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(output_keys), std::move(output_values));
+	auto status = StructFieldString(stack, "StackStatus");
+	auto reason = StructFieldString(stack, "StackStatusReason");
+	auto created = StructFieldIsoTime(stack, "CreationTime");
+	auto updated = OptionalIsoTime(stack, "LastUpdatedTime");
+	auto description = StructFieldString(stack, "Description");
 
 	output.data[0].Append(Value(data.handle.region));
-	output.data[1].Append(Value(FromAws(stack.GetStackName())));
-	output.data[2].Append(Value(FromAws(stack.GetStackId())));
+	output.data[1].Append(Value(StructFieldString(stack, "StackName")));
+	output.data[2].Append(Value(StructFieldString(stack, "StackId")));
 	output.data[3].Append(Value(status));
 	output.data[4].Append(reason.empty() ? Value() : Value(reason));
 	output.data[5].Append(created.empty() ? Value() : Value(created));
 	output.data[6].Append(updated.empty() ? Value() : Value(updated));
 	output.data[7].Append(description.empty() ? Value() : Value(description));
-	output.data[8].Append(tags);
-	output.data[9].Append(outputs);
+	output.data[8].Append(PairListToMap(StructFieldByName(stack, "Tags"), "Key", "Value"));
+	output.data[9].Append(PairListToMap(StructFieldByName(stack, "Outputs"), "OutputKey", "OutputValue"));
 	output.CheckCardinality(1);
 	data.finished = true;
 }
@@ -661,10 +681,7 @@ static void CloudFormationDeleteStackFun(ClientContext &context, TableFunctionIn
 		return;
 	}
 
-	auto provider = CloudFormationCredentialsProvider(context);
-	auto cfg = BuildClientConfigWithCa();
-	cfg.region = data.handle.region.c_str();
-	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
+	auto caller = MakeCfnCaller(context, data.handle.region);
 
 	// Describe first, on both paths, so the row says the same thing whether or not
 	// the delete fired. DeleteStack itself performs these checks server-side, so a
@@ -674,32 +691,29 @@ static void CloudFormationDeleteStackFun(ClientContext &context, TableFunctionIn
 	Value exists;                 // NULL when DescribeStacks could not answer
 	Value status;                 // NULL when the stack is gone or unknown
 	Value termination_protection; // NULL when not reported by CloudFormation
-	Aws::CloudFormation::Model::DescribeStacksRequest desc_req;
-	desc_req.SetStackName(data.handle.stack_ref.c_str());
-	auto desc_outcome = cloudformation_client.DescribeStacks(desc_req);
-	if (desc_outcome.IsSuccess()) {
-		const auto &stacks = desc_outcome.GetResult().GetStacks();
-		if (stacks.empty()) {
+	auto desc_call = caller.TryCall("DescribeStacks", Value::STRUCT({{"StackName", Value(data.handle.stack_ref)}}));
+	if (desc_call.status.ok) {
+		auto stacks = StructFieldByName(desc_call.output, "Stacks");
+		if (stacks.IsNull() || ListValue::GetChildren(stacks).empty()) {
 			exists = Value::BOOLEAN(false);
 		} else {
-			const auto &stack = stacks[0];
+			const auto &stack = ListValue::GetChildren(stacks)[0];
 			exists = Value::BOOLEAN(true);
-			status = Value(
-			    FromAws(Aws::CloudFormation::Model::StackStatusMapper::GetNameForStackStatus(stack.GetStackStatus())));
-			if (stack.EnableTerminationProtectionHasBeenSet()) {
-				termination_protection = Value::BOOLEAN(stack.GetEnableTerminationProtection());
+			status = Value(StructFieldString(stack, "StackStatus"));
+			auto protection = StructFieldByName(stack, "EnableTerminationProtection");
+			if (!protection.IsNull()) {
+				termination_protection = Value::BOOLEAN(BooleanValue::Get(protection));
 			}
 		}
 	} else {
-		const auto &err = desc_outcome.GetError();
 		// CloudFormation reports an absent stack as ValidationError. DeleteStack is
 		// idempotent there - it succeeds - so a dry run must report the absence
 		// rather than raise, or it would predict a failure that never happens.
-		if (FromAws(err.GetExceptionName()) == "ValidationError") {
+		if (desc_call.status.error_code == "ValidationError") {
 			exists = Value::BOOLEAN(false);
 		} else if (data.dry_run) {
-			throw IOException("CloudFormation DescribeStacks failed: %s - %s", FromAws(err.GetExceptionName()),
-			                  FromAws(err.GetMessage()));
+			throw IOException("CloudFormation DescribeStacks failed: %s - %s", desc_call.status.error_code,
+			                  desc_call.status.error_message);
 		}
 	}
 
@@ -707,13 +721,10 @@ static void CloudFormationDeleteStackFun(ClientContext &context, TableFunctionIn
 	// also keeps a dry-run row from being mistaken for proof of deletion.
 	Value handle(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	if (!data.dry_run) {
-		Aws::CloudFormation::Model::DeleteStackRequest req;
-		req.SetStackName(data.handle.stack_ref.c_str());
-		auto outcome = cloudformation_client.DeleteStack(req);
-		if (!outcome.IsSuccess()) {
-			const auto &err = outcome.GetError();
-			throw IOException("CloudFormation DeleteStack failed: %s - %s", FromAws(err.GetExceptionName()),
-			                  FromAws(err.GetMessage()));
+		auto call = caller.TryCall("DeleteStack", Value::STRUCT({{"StackName", Value(data.handle.stack_ref)}}));
+		if (!call.status.ok) {
+			throw IOException("CloudFormation DeleteStack failed: %s - %s", call.status.error_code,
+			                  call.status.error_message);
 		}
 		// Pass-through: echo the input handle byte-for-byte. Any extra keys the
 		// caller put in (annotations, timestamps, custom metadata) survive intact.
@@ -748,7 +759,7 @@ struct CloudFormationListStacksRow {
 
 struct CloudFormationListStacksBindData : public TableFunctionData {
 	string region;
-	vector<Aws::CloudFormation::Model::StackStatus> status_filter;
+	vector<string> status_filter;
 	bool initialized = false;
 	vector<CloudFormationListStacksRow> rows;
 	idx_t cursor = 0;
@@ -771,19 +782,28 @@ static unique_ptr<FunctionData> CloudFormationListStacksBind(ClientContext &cont
 		auto key = StringUtil::Lower(np.first.GetIdentifierName());
 		if (key == "status_filter") {
 			if (!np.second.IsNull()) {
+				// Validate against the model's StackStatus enum, as the SDK's mapper used to.
+				// Resolving the baked model makes no network call.
+				auto model = AwsSdkCall::Resolve(context, "cloudformation list-stacks").model;
+				auto &status_shape = model->RequireShape("StackStatus");
 				auto &children = ListValue::GetChildren(np.second);
 				for (auto &child : children) {
 					if (child.IsNull()) {
 						continue;
 					}
 					auto str = StringValue::Get(child);
-					auto status_enum =
-					    Aws::CloudFormation::Model::StackStatusMapper::GetStackStatusForName(str.c_str());
-					if (status_enum == Aws::CloudFormation::Model::StackStatus::NOT_SET) {
+					bool known = false;
+					for (auto &candidate : status_shape.enum_values) {
+						if (candidate == str) {
+							known = true;
+							break;
+						}
+					}
+					if (!known) {
 						throw InvalidInputException(
 						    "cloudformation_list_stacks: unknown stack status '%s' in status_filter", str);
 					}
-					result->status_filter.push_back(status_enum);
+					result->status_filter.push_back(str);
 				}
 			}
 		}
@@ -814,45 +834,39 @@ static void CloudFormationListStacksFun(ClientContext &context, TableFunctionInp
 	auto &data = (CloudFormationListStacksBindData &)*data_p.bind_data;
 
 	if (!data.initialized) {
-		auto provider = CloudFormationCredentialsProvider(context);
-		auto cfg = BuildClientConfigWithCa();
-		cfg.region = data.region.c_str();
-		Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
-
-		Aws::String next_token;
-		do {
-			Aws::CloudFormation::Model::ListStacksRequest req;
-			if (!data.status_filter.empty()) {
-				req.SetStackStatusFilter(data.status_filter);
+		auto caller = MakeCfnCaller(context, data.region);
+		Value inputs;
+		if (!data.status_filter.empty()) {
+			vector<Value> statuses;
+			for (auto &status : data.status_filter) {
+				statuses.emplace_back(status);
 			}
-			if (!next_token.empty()) {
-				req.SetNextToken(next_token);
+			inputs = Value::STRUCT({{"StackStatusFilter", Value::LIST(LogicalType::VARCHAR, std::move(statuses))}});
+		}
+		// The interpreter follows the NextToken paginator to the end.
+		auto call = caller.TryCall("ListStacks", inputs);
+		if (!call.status.ok) {
+			throw IOException("CloudFormation ListStacks failed: %s - %s", call.status.error_code,
+			                  call.status.error_message);
+		}
+		for (auto &page : call.pages) {
+			auto summaries = StructFieldByName(page, "StackSummaries");
+			if (summaries.IsNull()) {
+				continue;
 			}
-			auto outcome = cloudformation_client.ListStacks(req);
-			if (!outcome.IsSuccess()) {
-				const auto &err = outcome.GetError();
-				throw IOException("CloudFormation ListStacks failed: %s - %s", FromAws(err.GetExceptionName()),
-				                  FromAws(err.GetMessage()));
-			}
-			const auto &res = outcome.GetResult();
-			for (const auto &s : res.GetStackSummaries()) {
+			for (auto &s : ListValue::GetChildren(summaries)) {
 				CloudFormationListStacksRow row;
 				row.region = data.region;
-				row.stack_name = FromAws(s.GetStackName());
-				row.stack_id = FromAws(s.GetStackId());
-				row.status =
-				    FromAws(Aws::CloudFormation::Model::StackStatusMapper::GetNameForStackStatus(s.GetStackStatus()));
-				row.status_reason = FromAws(s.GetStackStatusReason());
-				row.creation_time = FromAws(s.GetCreationTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-				if (s.LastUpdatedTimeHasBeenSet()) {
-					row.last_updated_time =
-					    FromAws(s.GetLastUpdatedTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-				}
-				row.description = FromAws(s.GetTemplateDescription());
+				row.stack_name = StructFieldString(s, "StackName");
+				row.stack_id = StructFieldString(s, "StackId");
+				row.status = StructFieldString(s, "StackStatus");
+				row.status_reason = StructFieldString(s, "StackStatusReason");
+				row.creation_time = StructFieldIsoTime(s, "CreationTime");
+				row.last_updated_time = OptionalIsoTime(s, "LastUpdatedTime");
+				row.description = StructFieldString(s, "TemplateDescription");
 				data.rows.push_back(row);
 			}
-			next_token = res.GetNextToken();
-		} while (!next_token.empty());
+		}
 		data.initialized = true;
 	}
 
@@ -907,64 +921,33 @@ struct CloudFormationDescribeStacksRow {
 // Fetch all stacks in one region (paginated), appending to `out`. Throws on AWS error.
 static void DescribeRegionStacks(DatabaseInstance &db,
                                  const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                 const string &region, vector<CloudFormationDescribeStacksRow> &out) {
+                                 shared_ptr<const AwsServiceModel> model, const string &region,
+                                 vector<CloudFormationDescribeStacksRow> &out) {
 	// Runs as a scheduler task on another thread, where the thread-local binding set by the
 	// table function does not reach, so establish one here.
 	AwsInstanceBinding aws_binding(db);
-	auto cfg = BuildClientConfigWithCa();
-	cfg.region = region.c_str();
-	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
-
-	Aws::String next_token;
-	do {
-		Aws::CloudFormation::Model::DescribeStacksRequest req;
-		if (!next_token.empty()) {
-			req.SetNextToken(next_token);
+	CfnCaller caller {db, std::move(model), provider, region};
+	auto call = caller.Call("DescribeStacks", Value());
+	for (auto &page : call.pages) {
+		auto stacks = StructFieldByName(page, "Stacks");
+		if (stacks.IsNull()) {
+			continue;
 		}
-		auto outcome = cloudformation_client.DescribeStacks(req);
-		if (!outcome.IsSuccess()) {
-			const auto &err = outcome.GetError();
-			throw IOException("CloudFormation DescribeStacks failed: %s - %s", FromAws(err.GetExceptionName()),
-			                  FromAws(err.GetMessage()));
-		}
-		const auto &res = outcome.GetResult();
-		for (const auto &stack : res.GetStacks()) {
+		for (auto &stack : ListValue::GetChildren(stacks)) {
 			CloudFormationDescribeStacksRow row;
 			row.region = region;
-			row.stack_name = FromAws(stack.GetStackName());
-			row.stack_id = FromAws(stack.GetStackId());
-			row.status =
-			    FromAws(Aws::CloudFormation::Model::StackStatusMapper::GetNameForStackStatus(stack.GetStackStatus()));
-			row.status_reason = FromAws(stack.GetStackStatusReason());
-			row.creation_time = FromAws(stack.GetCreationTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-			if (stack.LastUpdatedTimeHasBeenSet()) {
-				row.last_updated_time =
-				    FromAws(stack.GetLastUpdatedTime().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-			}
-			row.description = FromAws(stack.GetDescription());
-
-			vector<Value> tag_keys;
-			vector<Value> tag_values;
-			for (const auto &t : stack.GetTags()) {
-				tag_keys.emplace_back(FromAws(t.GetKey()));
-				tag_values.emplace_back(FromAws(t.GetValue()));
-			}
-			row.tags =
-			    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(tag_keys), std::move(tag_values));
-
-			vector<Value> output_keys;
-			vector<Value> output_values;
-			for (const auto &o : stack.GetOutputs()) {
-				output_keys.emplace_back(FromAws(o.GetOutputKey()));
-				output_values.emplace_back(FromAws(o.GetOutputValue()));
-			}
-			row.outputs = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(output_keys),
-			                         std::move(output_values));
-
+			row.stack_name = StructFieldString(stack, "StackName");
+			row.stack_id = StructFieldString(stack, "StackId");
+			row.status = StructFieldString(stack, "StackStatus");
+			row.status_reason = StructFieldString(stack, "StackStatusReason");
+			row.creation_time = StructFieldIsoTime(stack, "CreationTime");
+			row.last_updated_time = OptionalIsoTime(stack, "LastUpdatedTime");
+			row.description = StructFieldString(stack, "Description");
+			row.tags = PairListToMap(StructFieldByName(stack, "Tags"), "Key", "Value");
+			row.outputs = PairListToMap(StructFieldByName(stack, "Outputs"), "OutputKey", "OutputValue");
 			out.push_back(std::move(row));
 		}
-		next_token = res.GetNextToken();
-	} while (!next_token.empty());
+	}
 }
 
 // One region's DescribeStacks as a scheduler task. Catches its own AWS error (never PushError, which would
@@ -972,14 +955,15 @@ static void DescribeRegionStacks(DatabaseInstance &db,
 // a dead region is surfaced-but-not-fatal instead of silently vanishing.
 struct DescribeRegionTask : public BaseExecutorTask {
 	DescribeRegionTask(TaskExecutor &executor, DatabaseInstance &db_p,
-	                   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider_p, string region_p,
+	                   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider_p,
+	                   shared_ptr<const AwsServiceModel> model_p, string region_p,
 	                   vector<CloudFormationDescribeStacksRow> &slot_p)
-	    : BaseExecutorTask(executor), db(db_p), provider(std::move(provider_p)), region(std::move(region_p)),
-	      slot(slot_p) {
+	    : BaseExecutorTask(executor), db(db_p), provider(std::move(provider_p)), model(std::move(model_p)),
+	      region(std::move(region_p)), slot(slot_p) {
 	}
 	void ExecuteTask() override {
 		try {
-			DescribeRegionStacks(db, provider, region, slot);
+			DescribeRegionStacks(db, provider, model, region, slot);
 		} catch (const std::exception &e) {
 			EmitError(e.what());
 		} catch (...) {
@@ -997,6 +981,7 @@ struct DescribeRegionTask : public BaseExecutorTask {
 	}
 	DatabaseInstance &db;
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
+	shared_ptr<const AwsServiceModel> model;
 	string region;
 	vector<CloudFormationDescribeStacksRow> &slot;
 };
@@ -1079,9 +1064,11 @@ static void CloudFormationDescribeStacksFun(ClientContext &context, TableFunctio
 
 	if (!data.initialized) {
 		auto provider = CloudFormationCredentialsProvider(context);
+		auto model = AwsSdkCall::Resolve(context, "cloudformation describe-stacks").model;
+		WarnOnUserModelOverride(context, *model);
 		if (data.throw_on_region_error) {
 			// Single explicit region: run inline and let its error propagate.
-			DescribeRegionStacks(DatabaseInstance::GetDatabase(context), provider, data.regions[0], data.rows);
+			DescribeRegionStacks(DatabaseInstance::GetDatabase(context), provider, model, data.regions[0], data.rows);
 		} else {
 			// Parallel fan-out: one task per region into its own slot; a region that errors is skipped. Fixed-size
 			// `slots` so the vector never reallocates while tasks hold references into it.
@@ -1089,7 +1076,7 @@ static void CloudFormationDescribeStacksFun(ClientContext &context, TableFunctio
 			TaskExecutor executor(context);
 			for (idx_t i = 0; i < data.regions.size(); i++) {
 				executor.ScheduleTask(make_uniq<DescribeRegionTask>(executor, DatabaseInstance::GetDatabase(context),
-				                                                    provider, data.regions[i], slots[i]));
+				                                                    provider, model, data.regions[i], slots[i]));
 			}
 			executor.WorkOnTasks();
 			for (auto &slot : slots) {

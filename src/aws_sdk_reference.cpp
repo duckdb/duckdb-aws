@@ -11,6 +11,8 @@
 #include "aws_sdk_call_functions.hpp"
 #include "aws_sdk_interpreter.hpp"
 #include "aws_client.hpp"
+#include "aws_xml.hpp"
+#include "rds/rds_utils.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb.hpp"
@@ -19,6 +21,34 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/cloudformation/CloudFormationClient.h>
+#include <aws/cloudformation/model/CreateStackRequest.h>
+#include <aws/cloudformation/model/DeleteStackRequest.h>
+#include <aws/cloudformation/model/DescribeStacksRequest.h>
+#include <aws/cloudformation/model/GetTemplateSummaryRequest.h>
+#include <aws/cloudformation/model/ListStacksRequest.h>
+#include <aws/rds/RDSClient.h>
+#include <aws/rds/model/DescribeDBInstancesRequest.h>
+#include <aws/redshift/RedshiftClient.h>
+#include <aws/redshift/model/DescribeClustersRequest.h>
+#include <aws/redshift/model/GetClusterCredentialsWithIAMRequest.h>
+#include <aws/s3/S3Client.h>
+#include <aws/s3/model/CreateBucketMetadataConfigurationRequest.h>
+#include <aws/s3/model/CreateBucketRequest.h>
+#include <aws/s3/model/DeleteBucketMetadataConfigurationRequest.h>
+#include <aws/s3/model/DeleteBucketRequest.h>
+#include <aws/s3/model/DeleteBucketTaggingRequest.h>
+#include <aws/s3/model/DeleteObjectsRequest.h>
+#include <aws/s3/model/GetBucketMetadataConfigurationRequest.h>
+#include <aws/s3/model/GetBucketTaggingRequest.h>
+#include <aws/s3/model/GetBucketVersioningRequest.h>
+#include <aws/s3/model/GetPublicAccessBlockRequest.h>
+#include <aws/s3/model/HeadBucketRequest.h>
+#include <aws/s3/model/ListBucketsRequest.h>
+#include <aws/s3/model/ListObjectVersionsRequest.h>
+#include <aws/s3/model/PutBucketTaggingRequest.h>
+#include <aws/s3/model/PutBucketVersioningRequest.h>
+#include <aws/s3/model/PutPublicAccessBlockRequest.h>
 #include <aws/redshift-serverless/RedshiftServerlessClient.h>
 #include <aws/redshift-serverless/model/GetCredentialsRequest.h>
 #include <aws/redshift-serverless/model/GetNamespaceRequest.h>
@@ -61,18 +91,23 @@ struct Fixture {
 	string inputs_json;
 	//! issues the same call through the typed SDK client (whose request is captured)
 	std::function<void()> invoke_sdk;
+	//! the region both sides use; "" means FIXTURE_REGION
+	string region;
 };
 
 //! The volatile or bookkeeping headers excluded from comparison. amz-sdk-invocation-id is a
 //! per-request UUID (and signed, which is why the authorization signature cannot be compared
-//! either); x-amz-date moves with the clock; user-agent is informational. content-length is
-//! derived from the body bytes, and the SDK pretty-prints its JSON bodies where the interpreter
-//! writes them compact - the bodies themselves are compared canonically instead.
+//! either); x-amz-date moves with the clock; user-agent is informational. content-length and
+//! the request checksums (x-amz-checksum-*, content-md5) are derived from the exact body
+//! bytes, and the SDK pretty-prints its XML/JSON bodies (declaration, indentation) where the
+//! interpreter writes them compact - the bodies themselves are compared canonically instead,
+//! and each side's checksum matches the body that side would send.
 bool IsVolatileHeader(const string &name) {
 	auto lower = StringUtil::Lower(name);
 	return lower == "authorization" || lower == "x-amz-date" || lower == "amz-sdk-invocation-id" ||
 	       lower == "amz-sdk-request" || lower == "user-agent" || lower == "x-amz-api-version" ||
-	       lower == "x-amz-content-sha256" || lower == "content-length";
+	       lower == "x-amz-content-sha256" || lower == "content-length" || lower == "content-md5" ||
+	       StringUtil::StartsWith(lower, "x-amz-checksum-");
 }
 
 //! scheme://host/path?query -> path and sorted query, so parameter order does not matter.
@@ -97,6 +132,63 @@ string DescribeHeaders(const vector<pair<string, string>> &headers) {
 	return StringUtil::Join(parts, "; ");
 }
 
+//! Canonical XML for comparison only: attributes and sibling elements sorted, text kept.
+//! Element order is deliberately erased - both sides follow the model's order on the wire,
+//! but the SDK's pretty-printing (declaration, indentation whitespace) is not wire-relevant.
+void WriteCanonicalXmlNode(const AwsXmlNode &node, string &out) {
+	out += '<';
+	out += node.name;
+	auto attributes = node.attributes;
+	std::sort(attributes.begin(), attributes.end());
+	for (auto &attr : attributes) {
+		out += ' ' + attr.first + "=\"" + AwsXmlEscape(attr.second) + '"';
+	}
+	out += '>';
+	auto text = node.text;
+	StringUtil::Trim(text);
+	out += AwsXmlEscape(text);
+	vector<string> children;
+	for (auto &child : node.children) {
+		string rendered;
+		WriteCanonicalXmlNode(*child, rendered);
+		children.push_back(std::move(rendered));
+	}
+	std::sort(children.begin(), children.end());
+	for (auto &child : children) {
+		out += child;
+	}
+	out += "</" + node.name + '>';
+}
+
+//! Bodies are compared canonically per their syntax: JSON with sorted keys, XML with sorted
+//! attributes/siblings and whitespace erased, form-encoded with sorted parameters.
+string CanonicalBody(const string &body) {
+	if (body.empty()) {
+		return body;
+	}
+	auto first_char = body.find_first_not_of(" \t\r\n");
+	if (first_char != string::npos && body[first_char] == '<') {
+		try {
+			string result;
+			WriteCanonicalXmlNode(*ParseAwsXml(body), result);
+			return result;
+		} catch (std::exception &) {
+			return body;
+		}
+	}
+	auto json = AwsCanonicalJson(body);
+	if (json != body) {
+		return json;
+	}
+	if (body.find('=') != string::npos && body.find('\n') == string::npos) {
+		// A form-encoded body: parameter order is not wire-relevant.
+		auto params = StringUtil::Split(body, '&');
+		std::sort(params.begin(), params.end());
+		return StringUtil::Join(params, "&");
+	}
+	return body;
+}
+
 //! Compare the SDK-built and interpreter-built requests; empty result means they match.
 string CompareRequests(const AwsCapturedRequest &sdk, const AwsSdkSignedRequest &interp) {
 	vector<string> diffs;
@@ -114,8 +206,8 @@ string CompareRequests(const AwsCapturedRequest &sdk, const AwsSdkSignedRequest 
 		diffs.push_back(StringUtil::Format("query: sdk=%s interp=%s", StringUtil::Join(sdk_query, "&"),
 		                                   StringUtil::Join(interp_query, "&")));
 	}
-	auto sdk_body = AwsCanonicalJson(sdk.body);
-	auto interp_body = AwsCanonicalJson(interp.body);
+	auto sdk_body = CanonicalBody(sdk.body);
+	auto interp_body = CanonicalBody(interp.body);
 	if (sdk_body != interp_body) {
 		diffs.push_back(StringUtil::Format("body: sdk=%s interp=%s", sdk_body.empty() ? "<empty>" : sdk_body,
 		                                   interp_body.empty() ? "<empty>" : interp_body));
@@ -261,6 +353,261 @@ vector<Fixture> BuildFixtures(const std::shared_ptr<Aws::Auth::AWSCredentialsPro
 		                    req.SetMaxResults(2);
 		                    make_redshift().ListWorkgroups(req);
 	                    }});
+
+	//===----------------------------------------------------------------===//
+	// The query (cloudformation / rds / redshift) and rest-xml (s3) protocols:
+	// one fixture per call site docs/aws_sdk_call_replacements.md re-points.
+	//===----------------------------------------------------------------===//
+
+	auto make_cfn = [credentials]() {
+		auto config = BuildClientConfigWithCa();
+		config.region = FIXTURE_REGION;
+		return Aws::CloudFormation::CloudFormationClient(credentials, config);
+	};
+	auto make_rds = [credentials]() {
+		auto config = BuildClientConfigWithCa();
+		config.region = FIXTURE_REGION;
+		return Aws::RDS::RDSClient(credentials, config);
+	};
+	auto make_redshift_provisioned = [credentials]() {
+		auto config = BuildClientConfigWithCa();
+		config.region = FIXTURE_REGION;
+		return Aws::Redshift::RedshiftClient(credentials, config);
+	};
+	// The same configuration the s3_* call sites use: regional us-east-1 endpoint.
+	auto make_s3 = [credentials](const char *region) {
+		Aws::S3::S3ClientConfiguration config(BuildClientConfigWithCa());
+		config.region = region;
+		config.useUSEast1RegionalEndPointOption = Aws::S3::US_EAST_1_REGIONAL_ENDPOINT_OPTION::REGIONAL;
+		return Aws::S3::S3Client(credentials, nullptr, config);
+	};
+
+	const char *TEMPLATE_BODY = "AWSTemplateFormatVersion: 2010-09-09";
+	fixtures.push_back(
+	    {"cloudformation get-template-summary", R"({"TemplateBody": "AWSTemplateFormatVersion: 2010-09-09"})", [=] {
+		     Aws::CloudFormation::Model::GetTemplateSummaryRequest req;
+		     req.SetTemplateBody(TEMPLATE_BODY);
+		     make_cfn().GetTemplateSummary(req);
+	     }});
+	fixtures.push_back({"cloudformation create-stack",
+	                    R"({"StackName": "fixture-stack", "TemplateBody": "AWSTemplateFormatVersion: 2010-09-09",
+	         "Parameters": [{"ParameterKey": "k1", "ParameterValue": "v1"}, {"ParameterKey": "k2", "ParameterValue": "v2"}],
+	         "Tags": [{"Key": "created-by", "Value": "duckdb-aws"}],
+	         "Capabilities": ["CAPABILITY_IAM"]})",
+	                    [=] {
+		                    Aws::CloudFormation::Model::CreateStackRequest req;
+		                    req.SetStackName("fixture-stack");
+		                    req.SetTemplateBody(TEMPLATE_BODY);
+		                    Aws::CloudFormation::Model::Parameter p1;
+		                    p1.SetParameterKey("k1");
+		                    p1.SetParameterValue("v1");
+		                    Aws::CloudFormation::Model::Parameter p2;
+		                    p2.SetParameterKey("k2");
+		                    p2.SetParameterValue("v2");
+		                    req.SetParameters({p1, p2});
+		                    Aws::CloudFormation::Model::Tag tag;
+		                    tag.SetKey("created-by");
+		                    tag.SetValue("duckdb-aws");
+		                    req.SetTags({tag});
+		                    req.SetCapabilities({Aws::CloudFormation::Model::Capability::CAPABILITY_IAM});
+		                    make_cfn().CreateStack(req);
+	                    }});
+	fixtures.push_back({"cloudformation describe-stacks", R"({"StackName": "fixture-stack", "NextToken": "tok"})", [=] {
+		                    Aws::CloudFormation::Model::DescribeStacksRequest req;
+		                    req.SetStackName("fixture-stack");
+		                    req.SetNextToken("tok");
+		                    make_cfn().DescribeStacks(req);
+	                    }});
+	fixtures.push_back({"cloudformation delete-stack", R"({"StackName": "fixture-stack"})", [=] {
+		                    Aws::CloudFormation::Model::DeleteStackRequest req;
+		                    req.SetStackName("fixture-stack");
+		                    make_cfn().DeleteStack(req);
+	                    }});
+	fixtures.push_back(
+	    {"cloudformation list-stacks", R"({"StackStatusFilter": ["CREATE_COMPLETE", "ROLLBACK_COMPLETE"]})", [=] {
+		     Aws::CloudFormation::Model::ListStacksRequest req;
+		     req.SetStackStatusFilter({Aws::CloudFormation::Model::StackStatus::CREATE_COMPLETE,
+		                               Aws::CloudFormation::Model::StackStatus::ROLLBACK_COMPLETE});
+		     make_cfn().ListStacks(req);
+	     }});
+
+	fixtures.push_back({"rds describe-db-instances", R"({"DBInstanceIdentifier": "fixture-db"})", [=] {
+		                    Aws::RDS::Model::DescribeDBInstancesRequest req;
+		                    req.SetDBInstanceIdentifier("fixture-db");
+		                    make_rds().DescribeDBInstances(req);
+	                    }});
+
+	fixtures.push_back(
+	    {"redshift describe-clusters", R"({"ClusterIdentifier": "fixture-cluster", "Marker": "mk"})", [=] {
+		     Aws::Redshift::Model::DescribeClustersRequest req;
+		     req.SetClusterIdentifier("fixture-cluster");
+		     req.SetMarker("mk");
+		     make_redshift_provisioned().DescribeClusters(req);
+	     }});
+	fixtures.push_back({"redshift get-cluster-credentials-with-iam",
+	                    R"({"ClusterIdentifier": "fixture-cluster", "DbName": "dev", "DurationSeconds": 900})", [=] {
+		                    Aws::Redshift::Model::GetClusterCredentialsWithIAMRequest req;
+		                    req.SetClusterIdentifier("fixture-cluster");
+		                    req.SetDbName("dev");
+		                    req.SetDurationSeconds(900);
+		                    make_redshift_provisioned().GetClusterCredentialsWithIAM(req);
+	                    }});
+
+	const char *BUCKET = "fixture-bucket";
+	fixtures.push_back({"s3 head-bucket", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::HeadBucketRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).HeadBucket(req);
+	                    }});
+	fixtures.push_back({"s3 create-bucket", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    // us-east-1 style: no LocationConstraint body.
+		                    Aws::S3::Model::CreateBucketRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).CreateBucket(req);
+	                    }});
+	fixtures.push_back(
+	    {"s3 create-bucket",
+	     R"({"Bucket": "fixture-bucket", "CreateBucketConfiguration": {"LocationConstraint": "eu-central-1"}})",
+	     [=] {
+		     // The non-us-east-1 shape: the LocationConstraint body.
+		     Aws::S3::Model::CreateBucketRequest req;
+		     req.SetBucket(BUCKET);
+		     Aws::S3::Model::CreateBucketConfiguration conf;
+		     conf.SetLocationConstraint(Aws::S3::Model::BucketLocationConstraint::eu_central_1);
+		     req.SetCreateBucketConfiguration(std::move(conf));
+		     make_s3("eu-central-1").CreateBucket(req);
+	     },
+	     "eu-central-1"});
+	fixtures.push_back({"s3 delete-bucket", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::DeleteBucketRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).DeleteBucket(req);
+	                    }});
+	fixtures.push_back({"s3 get-bucket-tagging", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::GetBucketTaggingRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).GetBucketTagging(req);
+	                    }});
+	fixtures.push_back(
+	    {"s3 put-bucket-tagging",
+	     R"({"Bucket": "fixture-bucket", "Tagging": {"TagSet": [{"Key": "created-by", "Value": "duckdb"}, {"Key": "team", "Value": "data"}]}})",
+	     [=] {
+		     Aws::S3::Model::Tag tag1;
+		     tag1.SetKey("created-by");
+		     tag1.SetValue("duckdb");
+		     Aws::S3::Model::Tag tag2;
+		     tag2.SetKey("team");
+		     tag2.SetValue("data");
+		     Aws::S3::Model::Tagging tagging;
+		     tagging.SetTagSet({tag1, tag2});
+		     Aws::S3::Model::PutBucketTaggingRequest req;
+		     req.SetBucket(BUCKET);
+		     req.SetTagging(std::move(tagging));
+		     make_s3(FIXTURE_REGION).PutBucketTagging(req);
+	     }});
+	fixtures.push_back({"s3 delete-bucket-tagging", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::DeleteBucketTaggingRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).DeleteBucketTagging(req);
+	                    }});
+	fixtures.push_back({"s3 put-bucket-versioning",
+	                    R"({"Bucket": "fixture-bucket", "VersioningConfiguration": {"Status": "Enabled"}})", [=] {
+		                    Aws::S3::Model::VersioningConfiguration conf;
+		                    conf.SetStatus(Aws::S3::Model::BucketVersioningStatus::Enabled);
+		                    Aws::S3::Model::PutBucketVersioningRequest req;
+		                    req.SetBucket(BUCKET);
+		                    req.SetVersioningConfiguration(std::move(conf));
+		                    make_s3(FIXTURE_REGION).PutBucketVersioning(req);
+	                    }});
+	fixtures.push_back({"s3 get-bucket-versioning", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::GetBucketVersioningRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).GetBucketVersioning(req);
+	                    }});
+	fixtures.push_back(
+	    {"s3 put-public-access-block",
+	     R"({"Bucket": "fixture-bucket", "PublicAccessBlockConfiguration": {"BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}})",
+	     [=] {
+		     Aws::S3::Model::PublicAccessBlockConfiguration conf;
+		     conf.SetBlockPublicAcls(true);
+		     conf.SetIgnorePublicAcls(true);
+		     conf.SetBlockPublicPolicy(true);
+		     conf.SetRestrictPublicBuckets(true);
+		     Aws::S3::Model::PutPublicAccessBlockRequest req;
+		     req.SetBucket(BUCKET);
+		     req.SetPublicAccessBlockConfiguration(std::move(conf));
+		     make_s3(FIXTURE_REGION).PutPublicAccessBlock(req);
+	     }});
+	fixtures.push_back({"s3 get-public-access-block", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::GetPublicAccessBlockRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).GetPublicAccessBlock(req);
+	                    }});
+	fixtures.push_back({"s3 list-object-versions",
+	                    R"({"Bucket": "fixture-bucket", "MaxKeys": 1000, "KeyMarker": "k0", "VersionIdMarker": "v0"})",
+	                    [=] {
+		                    Aws::S3::Model::ListObjectVersionsRequest req;
+		                    req.SetBucket(BUCKET);
+		                    req.SetMaxKeys(1000);
+		                    req.SetKeyMarker("k0");
+		                    req.SetVersionIdMarker("v0");
+		                    make_s3(FIXTURE_REGION).ListObjectVersions(req);
+	                    }});
+	fixtures.push_back(
+	    {"s3 delete-objects",
+	     R"({"Bucket": "fixture-bucket", "Delete": {"Objects": [{"Key": "a.parquet", "VersionId": "ver1"}, {"Key": "b/c.parquet", "VersionId": "null"}], "Quiet": true}})",
+	     [=] {
+		     Aws::S3::Model::ObjectIdentifier id1;
+		     id1.SetKey("a.parquet");
+		     id1.SetVersionId("ver1");
+		     Aws::S3::Model::ObjectIdentifier id2;
+		     id2.SetKey("b/c.parquet");
+		     id2.SetVersionId("null");
+		     Aws::S3::Model::Delete del;
+		     del.SetObjects({id1, id2});
+		     del.SetQuiet(true);
+		     Aws::S3::Model::DeleteObjectsRequest req;
+		     req.SetBucket(BUCKET);
+		     req.SetDelete(std::move(del));
+		     make_s3(FIXTURE_REGION).DeleteObjects(req);
+	     }});
+	fixtures.push_back(
+	    {"s3 list-buckets", R"({"MaxBuckets": 1000, "ContinuationToken": "tok", "BucketRegion": "us-east-1"})", [=] {
+		     Aws::S3::Model::ListBucketsRequest req;
+		     req.SetMaxBuckets(1000);
+		     req.SetContinuationToken("tok");
+		     req.SetBucketRegion(FIXTURE_REGION);
+		     make_s3(FIXTURE_REGION).ListBuckets(req);
+	     }});
+	fixtures.push_back({"s3 get-bucket-metadata-configuration", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::GetBucketMetadataConfigurationRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).GetBucketMetadataConfiguration(req);
+	                    }});
+	fixtures.push_back(
+	    {"s3 create-bucket-metadata-configuration",
+	     R"({"Bucket": "fixture-bucket", "MetadataConfiguration": {"JournalTableConfiguration": {"RecordExpiration": {"Expiration": "ENABLED", "Days": 30}}, "InventoryTableConfiguration": {"ConfigurationState": "ENABLED"}}})",
+	     [=] {
+		     Aws::S3::Model::RecordExpiration expiration;
+		     expiration.SetExpiration(Aws::S3::Model::ExpirationState::ENABLED);
+		     expiration.SetDays(30);
+		     Aws::S3::Model::JournalTableConfiguration journal;
+		     journal.SetRecordExpiration(expiration);
+		     Aws::S3::Model::InventoryTableConfiguration inventory;
+		     inventory.SetConfigurationState(Aws::S3::Model::InventoryConfigurationState::ENABLED);
+		     Aws::S3::Model::MetadataConfiguration configuration;
+		     configuration.SetJournalTableConfiguration(journal);
+		     configuration.SetInventoryTableConfiguration(inventory);
+		     Aws::S3::Model::CreateBucketMetadataConfigurationRequest req;
+		     req.SetBucket(BUCKET);
+		     req.SetMetadataConfiguration(configuration);
+		     make_s3(FIXTURE_REGION).CreateBucketMetadataConfiguration(req);
+	     }});
+	fixtures.push_back({"s3 delete-bucket-metadata-configuration", R"({"Bucket": "fixture-bucket"})", [=] {
+		                    Aws::S3::Model::DeleteBucketMetadataConfigurationRequest req;
+		                    req.SetBucket(BUCKET);
+		                    make_s3(FIXTURE_REGION).DeleteBucketMetadataConfiguration(req);
+	                    }});
 	return fixtures;
 }
 
@@ -330,7 +677,7 @@ void RunFixtures(ClientContext &context, FixturesState &state) {
 			// Interpreter side: the same call through the aws_sdk_call machinery (baked models,
 			// JSON inputs path, same endpoint resolution and signer).
 			AwsCallOptions options;
-			options.region = FIXTURE_REGION;
+			options.region = fixture.region.empty() ? FIXTURE_REGION : fixture.region;
 			auto op = ResolveAwsSdkOp(context, fixture.op, options.models_path);
 			auto inputs = NormalizeAwsSdkInputs(*op.model, *op.operation, Value(fixture.inputs_json));
 			auto region = ResolveAwsSdkRegion(context, options, "");
@@ -534,6 +881,51 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 			return result.request.method + " " + result.request.url;
 		}
 		return string();
+	});
+	RunApiTest(state, "the RDS connect token matches the SDK's GeneratePresignedUrl", [&] {
+		// The presign helper replaced RDSClient::GeneratePresignedUrl with a core-signer
+		// presign over the same hand-built request. Both sides sign with the same fixture
+		// identity; only the clock-dependent pieces (X-Amz-Date, the date inside
+		// X-Amz-Credential, X-Amz-Signature) are normalized away.
+		auto credentials = FixtureCredentials();
+		auto sdk_config = BuildClientConfigWithCa();
+		sdk_config.region = FIXTURE_REGION;
+		Aws::RDS::RDSClient sdk_client(credentials, sdk_config);
+		Aws::Http::URI uri("http://db.example.com:5432");
+		uri.AddQueryStringParameter("Action", "connect");
+		uri.AddQueryStringParameter("DBUser", "app_user");
+		auto sdk_url =
+		    sdk_client.GeneratePresignedUrl(uri, Aws::Http::HttpMethod::HTTP_GET, FIXTURE_REGION, "rds-db", 900ll);
+		auto sdk_token = string(sdk_url.data(), sdk_url.size());
+		auto prefix = string("http://db.example.com:5432");
+		sdk_token = StringUtil::Replace(sdk_token, prefix, "db.example.com:5432/");
+
+		auto interp_token = Rds::GenerateAuthToken(credentials, "db.example.com", 5432, FIXTURE_REGION, "app_user");
+
+		auto normalize = [](const string &token) {
+			auto question = token.find('?');
+			auto params = StringUtil::Split(token.substr(question + 1), '&');
+			for (auto &param : params) {
+				if (StringUtil::StartsWith(param, "X-Amz-Date=") || StringUtil::StartsWith(param, "X-Amz-Signature=")) {
+					param = param.substr(0, param.find('=')) + "=<volatile>";
+				}
+				if (StringUtil::StartsWith(param, "X-Amz-Credential=")) {
+					// AKIDEXAMPLE%2F20250101%2Fus-east-1%2Frds-db%2Faws4_request: blank the date.
+					auto parts = StringUtil::Split(param, "%2F");
+					if (parts.size() >= 2) {
+						parts[1] = "<date>";
+					}
+					param = StringUtil::Join(parts, "%2F");
+				}
+			}
+			std::sort(params.begin(), params.end());
+			return token.substr(0, question) + "?" + StringUtil::Join(params, "&");
+		};
+		auto sdk_normalized = normalize(sdk_token);
+		auto interp_normalized = normalize(interp_token);
+		return sdk_normalized == interp_normalized
+		           ? string()
+		           : StringUtil::Format("sdk=%s interp=%s", sdk_normalized, interp_normalized);
 	});
 	RunApiTest(state, "AwsCallStatus::ToValue matches AwsCallStatusType", [&] {
 		AwsCallStatus status;

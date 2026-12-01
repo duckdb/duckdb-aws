@@ -48,14 +48,17 @@ struct Redshift {
 	//! is every other ARN.
 	static void ResolveArnById(ClientContext &context, const ParsedArn &arn, AttachInfo &info, AttachOptions &options);
 
-	//! Look up a cluster by identifier via the Redshift `DescribeClusters` API. Throws when the
+	//! Look up a cluster by identifier via the Redshift `DescribeClusters` API (through the
+	//! model-driven interpreter; the context anchors model resolution). Throws when the
 	//! cluster does not exist or exposes no endpoint (e.g. while it is still being created).
-	static RedshiftTargetInfo DescribeCluster(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	static RedshiftTargetInfo DescribeCluster(ClientContext &context,
+	                                          const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                          const string &cluster_id, const string &region);
 
 	//! Resolve a provisioned Redshift namespace ARN's account/resource components to the cluster
 	//! identifier whose ClusterNamespaceArn matches. DescribeClusters is paginated when necessary.
-	static string ClusterIdentifierFromNamespace(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	static string ClusterIdentifierFromNamespace(ClientContext &context,
+	                                             const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                             const string &account_id, const string &resource,
 	                                             const string &region);
 
@@ -63,8 +66,8 @@ struct Redshift {
 	//! provider supplies (and signs with) the AWS identity; the returned credentials are scoped to
 	//! the cluster and short-lived (see duration_seconds, default ~900s).
 	static RedshiftIamCredentials
-	GetClusterCredentials(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider, const string &cluster_id,
-	                      const string &db_name, const string &region, int duration_seconds);
+	GetClusterCredentials(ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	                      const string &cluster_id, const string &db_name, const string &region, int duration_seconds);
 };
 
 struct RedshiftServerless {
