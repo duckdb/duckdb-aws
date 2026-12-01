@@ -26,6 +26,11 @@ set(EXTENSION_SOURCES
     src/aws_default_secret_storage.cpp
     src/aws_extension.cpp
     src/aws_http_client.cpp
+    src/aws_sdk_call.cpp
+    src/aws_sdk_interpreter.cpp
+    src/aws_sdk_models.cpp
+    src/aws_sdk_models_generated.cpp
+    src/aws_sdk_reference.cpp
     src/aws_secret.cpp
     src/cloudformation_functions.cpp
     src/create_aws_legacy_function_stubs.cpp
@@ -77,12 +82,13 @@ find_package(
 # Build static lib
 target_include_directories(${EXTENSION_NAME}
                            PUBLIC $<BUILD_INTERFACE:${AWSSDK_INCLUDE_DIRS}>)
-target_link_libraries(${EXTENSION_NAME} ${AWSSDK_LINK_LIBRARIES})
+target_link_libraries(${EXTENSION_NAME} ${AWSSDK_LINK_LIBRARIES} ZLIB::ZLIB)
 
 # Build loadable binary
 target_include_directories(aws_loadable_extension
                            PRIVATE $<BUILD_INTERFACE:${AWSSDK_INCLUDE_DIRS}>)
-target_link_libraries(aws_loadable_extension ${AWSSDK_LINK_LIBRARIES})
+target_link_libraries(aws_loadable_extension ${AWSSDK_LINK_LIBRARIES}
+                      ZLIB::ZLIB)
 
 install(
   TARGETS ${EXTENSION_NAME}

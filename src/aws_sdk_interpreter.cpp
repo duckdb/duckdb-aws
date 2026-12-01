@@ -1,0 +1,1373 @@
+#include "aws_sdk_interpreter.hpp"
+
+#include "aws_http_client.hpp"
+#include "utils/utils.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+
+#include <aws/core/auth/AWSAuthSigner.h>
+#include <aws/core/http/URI.h>
+#include <aws/core/http/standard/StandardHttpRequest.h>
+#include <aws/core/utils/DateTime.h>
+#include <aws/core/utils/memory/stl/AWSStringStream.h>
+
+#include <chrono>
+#include <thread>
+
+namespace duckdb {
+
+namespace {
+
+using Aws::Utils::Json::JsonValue;
+using Aws::Utils::Json::JsonView;
+
+string FromAws(const Aws::String &s) {
+	return {s.data(), s.size()};
+}
+
+Aws::String ToAws(const string &s) {
+	return {s.data(), s.size()};
+}
+
+//! Member-name matching is forgiving about case and separators: the model's own casing,
+//! snake_case and kebab-case all address the same member.
+string NormalizeMemberKey(const string &name) {
+	string result;
+	for (auto c : name) {
+		if (c == '_' || c == '-') {
+			continue;
+		}
+		result += StringUtil::CharacterToLower(c);
+	}
+	return result;
+}
+
+[[noreturn]] void ThrowUnknownMember(const AwsShape &shape, const string &key) {
+	vector<string> candidates;
+	for (auto &member : shape.members) {
+		candidates.push_back(member.name);
+	}
+	throw InvalidInputException("unknown input member '%s' for '%s'%s", key, shape.name,
+	                            StringUtil::CandidatesErrorMessage(candidates, key, "Did you mean"));
+}
+
+const AwsMember &FindMember(const AwsShape &shape, const string &key) {
+	auto normalized = NormalizeMemberKey(key);
+	for (auto &member : shape.members) {
+		if (NormalizeMemberKey(member.name) == normalized) {
+			return member;
+		}
+	}
+	ThrowUnknownMember(shape, key);
+}
+
+void ValidateEnum(const AwsShape &shape, const string &value) {
+	if (shape.enum_values.empty()) {
+		return;
+	}
+	for (auto &candidate : shape.enum_values) {
+		if (candidate == value) {
+			return;
+		}
+	}
+	throw InvalidInputException("'%s' is not a valid value for %s; expected one of: %s", value, shape.name,
+	                            StringUtil::Join(shape.enum_values, ", "));
+}
+
+//===--------------------------------------------------------------------===//
+// Input normalization: SQL Value / JSON text -> canonical JSON tree
+//===--------------------------------------------------------------------===//
+
+double TimestampValueToEpochSeconds(const Value &value) {
+	auto ts = value.DefaultCastAs(LogicalType::TIMESTAMP_TZ);
+	auto micros = ts.GetValue<timestamp_tz_t>().value;
+	return static_cast<double>(micros) / Interval::MICROS_PER_SEC;
+}
+
+JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value);
+
+//! A Value with no shape to guide it (document members): mapped by its SQL type.
+JsonValue GenericValueToJson(const Value &value) {
+	JsonValue result;
+	if (value.IsNull()) {
+		// cJSON null: a default-constructed JsonValue serializes as null once used as a value.
+		return result;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::BOOLEAN:
+		return result.AsBool(BooleanValue::Get(value));
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+		return result.AsInt64(value.GetValue<int64_t>());
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+		return result.AsDouble(value.GetValue<double>());
+	case LogicalTypeId::VARCHAR: {
+		if (value.type().IsJSONType()) {
+			JsonValue parsed(ToAws(StringValue::Get(value)));
+			if (!parsed.WasParseSuccessful()) {
+				throw InvalidInputException("invalid JSON in input: %s", StringValue::Get(value));
+			}
+			return parsed;
+		}
+		return result.AsString(ToAws(StringValue::Get(value)));
+	}
+	case LogicalTypeId::LIST: {
+		auto &children = ListValue::GetChildren(value);
+		Aws::Utils::Array<JsonValue> array(children.size());
+		for (idx_t i = 0; i < children.size(); i++) {
+			array[i] = GenericValueToJson(children[i]);
+		}
+		return result.AsArray(array);
+	}
+	case LogicalTypeId::STRUCT: {
+		auto &children = StructValue::GetChildren(value);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result.WithObject(ToAws(StructType::GetChildName(value.type(), i).GetIdentifierName()),
+			                  GenericValueToJson(children[i]));
+		}
+		return result;
+	}
+	case LogicalTypeId::MAP: {
+		for (auto &entry : MapValue::GetChildren(value)) {
+			auto &kv = StructValue::GetChildren(entry);
+			result.WithObject(ToAws(kv[0].ToString()), GenericValueToJson(kv[1]));
+		}
+		return result;
+	}
+	default:
+		return result.AsString(ToAws(value.ToString()));
+	}
+}
+
+JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_name, JsonView json);
+
+JsonValue StructValueToJson(const AwsServiceModel &model, const AwsShape &shape, const Value &value) {
+	JsonValue result;
+	// An empty object must serialize as {}, not null.
+	result.AsObject(JsonValue());
+	vector<std::pair<string, Value>> entries;
+	if (value.type().id() == LogicalTypeId::STRUCT) {
+		auto &children = StructValue::GetChildren(value);
+		for (idx_t i = 0; i < children.size(); i++) {
+			entries.emplace_back(StructType::GetChildName(value.type(), i).GetIdentifierName(), children[i]);
+		}
+	} else if (value.type().id() == LogicalTypeId::MAP) {
+		for (auto &entry : MapValue::GetChildren(value)) {
+			auto &kv = StructValue::GetChildren(entry);
+			if (kv[0].IsNull()) {
+				continue;
+			}
+			entries.emplace_back(kv[0].ToString(), kv[1]);
+		}
+	} else if (value.type().id() == LogicalTypeId::VARCHAR) {
+		JsonValue parsed(ToAws(StringValue::Get(value)));
+		if (!parsed.WasParseSuccessful()) {
+			throw InvalidInputException("inputs for '%s' must be a STRUCT or a JSON object; failed to parse JSON: %s",
+			                            shape.name, FromAws(parsed.GetErrorMessage()));
+		}
+		return JsonToCanonicalJson(model, shape.name, parsed.View());
+	} else {
+		throw InvalidInputException("expected a STRUCT, MAP or JSON object for '%s', got %s", shape.name,
+		                            value.type().ToString());
+	}
+
+	set<string> provided;
+	idx_t set_members = 0;
+	for (auto &entry : entries) {
+		if (entry.second.IsNull()) {
+			continue;
+		}
+		auto &member = FindMember(shape, entry.first);
+		result.WithObject(ToAws(member.name), ValueToJson(model, member.shape, entry.second));
+		provided.insert(member.name);
+		set_members++;
+	}
+	for (auto &member : shape.members) {
+		if (member.required && !provided.count(member.name)) {
+			throw InvalidInputException("required input member '%s' of '%s' is missing", member.name, shape.name);
+		}
+	}
+	if (shape.is_union && set_members != 1) {
+		throw InvalidInputException("'%s' is a union: exactly one of its members must be set, got %llu", shape.name,
+		                            set_members);
+	}
+	return result;
+}
+
+JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value) {
+	auto &shape = model.RequireShape(shape_name);
+	JsonValue result;
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE:
+		return StructValueToJson(model, shape, value);
+	case AwsShapeType::LIST: {
+		if (value.type().id() != LogicalTypeId::LIST) {
+			throw InvalidInputException("expected a LIST for '%s', got %s", shape.name, value.type().ToString());
+		}
+		auto &children = ListValue::GetChildren(value);
+		Aws::Utils::Array<JsonValue> array(children.size());
+		for (idx_t i = 0; i < children.size(); i++) {
+			array[i] = ValueToJson(model, shape.list_member_shape, children[i]);
+		}
+		return result.AsArray(array);
+	}
+	case AwsShapeType::MAP: {
+		result.AsObject(JsonValue());
+		if (value.type().id() == LogicalTypeId::MAP) {
+			for (auto &entry : MapValue::GetChildren(value)) {
+				auto &kv = StructValue::GetChildren(entry);
+				if (kv[0].IsNull() || kv[1].IsNull()) {
+					continue;
+				}
+				result.WithObject(ToAws(kv[0].ToString()), ValueToJson(model, shape.map_value_shape, kv[1]));
+			}
+		} else if (value.type().id() == LogicalTypeId::STRUCT) {
+			auto &children = StructValue::GetChildren(value);
+			for (idx_t i = 0; i < children.size(); i++) {
+				if (children[i].IsNull()) {
+					continue;
+				}
+				result.WithObject(ToAws(StructType::GetChildName(value.type(), i).GetIdentifierName()),
+				                  ValueToJson(model, shape.map_value_shape, children[i]));
+			}
+		} else {
+			throw InvalidInputException("expected a MAP for '%s', got %s", shape.name, value.type().ToString());
+		}
+		return result;
+	}
+	case AwsShapeType::STRING:
+	case AwsShapeType::CHARACTER: {
+		auto text = value.type().id() == LogicalTypeId::VARCHAR ? StringValue::Get(value) : value.ToString();
+		ValidateEnum(shape, text);
+		return result.AsString(ToAws(text));
+	}
+	case AwsShapeType::INTEGER:
+	case AwsShapeType::SHORT:
+	case AwsShapeType::BYTE:
+		return result.AsInteger(value.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>());
+	case AwsShapeType::LONG:
+		return result.AsInt64(value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
+	case AwsShapeType::FLOAT:
+	case AwsShapeType::DOUBLE:
+	case AwsShapeType::BIG_DECIMAL:
+		return result.AsDouble(value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
+	case AwsShapeType::BOOLEAN:
+		return result.AsBool(value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>());
+	case AwsShapeType::BLOB: {
+		if (value.type().id() == LogicalTypeId::BLOB) {
+			auto &bytes = StringValue::Get(value);
+			return result.AsString(ToAws(Blob::ToBase64(string_t(bytes))));
+		}
+		// A VARCHAR is taken as already base64-encoded, matching --cli-input-json.
+		return result.AsString(ToAws(StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR))));
+	}
+	case AwsShapeType::TIMESTAMP:
+		return result.AsDouble(TimestampValueToEpochSeconds(value));
+	case AwsShapeType::DOCUMENT:
+		return GenericValueToJson(value);
+	default:
+		throw NotImplementedException("input shape type of '%s' is not supported yet", shape.name);
+	}
+}
+
+//! The --cli-input-json path: same validation, with JSON nodes as the source.
+JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_name, JsonView json) {
+	auto &shape = model.RequireShape(shape_name);
+	JsonValue result;
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		if (!json.IsObject()) {
+			throw InvalidInputException("expected a JSON object for '%s'", shape.name);
+		}
+		result.AsObject(JsonValue());
+		set<string> provided;
+		idx_t set_members = 0;
+		for (const auto &entry : json.GetAllObjects()) {
+			if (entry.second.IsNull()) {
+				continue;
+			}
+			auto &member = FindMember(shape, FromAws(entry.first));
+			result.WithObject(ToAws(member.name), JsonToCanonicalJson(model, member.shape, entry.second));
+			provided.insert(member.name);
+			set_members++;
+		}
+		for (auto &member : shape.members) {
+			if (member.required && !provided.count(member.name)) {
+				throw InvalidInputException("required input member '%s' of '%s' is missing", member.name, shape.name);
+			}
+		}
+		if (shape.is_union && set_members != 1) {
+			throw InvalidInputException("'%s' is a union: exactly one of its members must be set, got %llu", shape.name,
+			                            set_members);
+		}
+		return result;
+	}
+	case AwsShapeType::LIST: {
+		if (!json.IsListType()) {
+			throw InvalidInputException("expected a JSON array for '%s'", shape.name);
+		}
+		auto source = json.AsArray();
+		Aws::Utils::Array<JsonValue> array(source.GetLength());
+		for (size_t i = 0; i < source.GetLength(); i++) {
+			array[i] = JsonToCanonicalJson(model, shape.list_member_shape, source[i]);
+		}
+		return result.AsArray(array);
+	}
+	case AwsShapeType::MAP: {
+		if (!json.IsObject()) {
+			throw InvalidInputException("expected a JSON object for '%s'", shape.name);
+		}
+		result.AsObject(JsonValue());
+		for (const auto &entry : json.GetAllObjects()) {
+			result.WithObject(entry.first, JsonToCanonicalJson(model, shape.map_value_shape, entry.second));
+		}
+		return result;
+	}
+	case AwsShapeType::STRING:
+	case AwsShapeType::CHARACTER: {
+		if (!json.IsString()) {
+			throw InvalidInputException("expected a JSON string for '%s'", shape.name);
+		}
+		auto text = FromAws(json.AsString());
+		ValidateEnum(shape, text);
+		return result.AsString(ToAws(text));
+	}
+	case AwsShapeType::INTEGER:
+	case AwsShapeType::SHORT:
+	case AwsShapeType::BYTE:
+		if (!json.IsIntegerType()) {
+			throw InvalidInputException("expected a JSON integer for '%s'", shape.name);
+		}
+		return result.AsInteger(json.AsInteger());
+	case AwsShapeType::LONG:
+		if (!json.IsIntegerType()) {
+			throw InvalidInputException("expected a JSON integer for '%s'", shape.name);
+		}
+		return result.AsInt64(json.AsInt64());
+	case AwsShapeType::FLOAT:
+	case AwsShapeType::DOUBLE:
+	case AwsShapeType::BIG_DECIMAL:
+		if (!json.IsIntegerType() && !json.IsFloatingPointType()) {
+			throw InvalidInputException("expected a JSON number for '%s'", shape.name);
+		}
+		return result.AsDouble(json.AsDouble());
+	case AwsShapeType::BOOLEAN:
+		if (!json.IsBool()) {
+			throw InvalidInputException("expected a JSON boolean for '%s'", shape.name);
+		}
+		return result.AsBool(json.AsBool());
+	case AwsShapeType::BLOB:
+		if (!json.IsString()) {
+			throw InvalidInputException("expected a base64 JSON string for '%s'", shape.name);
+		}
+		return result.AsString(json.AsString());
+	case AwsShapeType::TIMESTAMP: {
+		if (json.IsIntegerType() || json.IsFloatingPointType()) {
+			return result.AsDouble(json.AsDouble());
+		}
+		if (json.IsString()) {
+			return result.AsDouble(TimestampValueToEpochSeconds(Value(FromAws(json.AsString()))));
+		}
+		throw InvalidInputException("expected a timestamp (number or string) for '%s'", shape.name);
+	}
+	case AwsShapeType::DOCUMENT:
+		return json.Materialize();
+	default:
+		throw NotImplementedException("input shape type of '%s' is not supported yet", shape.name);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Request serialization
+//===--------------------------------------------------------------------===//
+
+string JsonScalarToText(JsonView node, const AwsShape &shape, const char *where) {
+	if (node.IsString()) {
+		return FromAws(node.AsString());
+	}
+	if (node.IsBool()) {
+		return node.AsBool() ? "true" : "false";
+	}
+	if (shape.type == AwsShapeType::TIMESTAMP) {
+		Aws::Utils::DateTime dt(node.AsDouble());
+		return FromAws(dt.ToGmtString(StringUtil::CIEquals(where, "header") ? Aws::Utils::DateFormat::RFC822
+		                                                                    : Aws::Utils::DateFormat::ISO_8601));
+	}
+	if (node.IsIntegerType()) {
+		return std::to_string(node.AsInt64());
+	}
+	if (node.IsFloatingPointType()) {
+		return FromAws(JsonValue().AsDouble(node.AsDouble()).View().WriteCompact());
+	}
+	throw InvalidInputException("cannot serialize member '%s' into the request %s", shape.name, where);
+}
+
+//! How a path part is added to the URI, mirroring what the SDK's generated clients do: literal
+//! template text via AddPathSegments, a {label} value via AddPathSegment (one segment, inner '/'
+//! percent-encoded), a greedy {label+} value via AddPathSegments ('/' kept as separators).
+enum class PathPartKind : uint8_t { LITERAL, SEGMENT, GREEDY };
+
+struct UnsignedRequest {
+	string method;
+	vector<pair<PathPartKind, string>> path_parts;
+	vector<pair<string, string>> query;
+	vector<pair<string, string>> headers;
+	string body;
+	bool has_body = false;
+};
+
+//! Split a requestUri template into literal parts and {label} / {label+} placeholder values.
+void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs, set<string> &consumed,
+                      const AwsServiceModel &model, vector<pair<PathPartKind, string>> &parts) {
+	string literal;
+	idx_t i = 0;
+	while (i < uri_template.size()) {
+		char c = uri_template[i];
+		if (c != '{') {
+			literal += c;
+			i++;
+			continue;
+		}
+		if (!literal.empty()) {
+			parts.emplace_back(PathPartKind::LITERAL, literal);
+			literal.clear();
+		}
+		auto end = uri_template.find('}', i);
+		if (end == string::npos) {
+			throw InternalException("malformed requestUri template '%s'", uri_template);
+		}
+		auto label = uri_template.substr(i + 1, end - i - 1);
+		bool greedy = !label.empty() && label.back() == '+';
+		if (greedy) {
+			label.pop_back();
+		}
+		// The label refers to a member by its locationName.
+		const AwsMember *member = nullptr;
+		for (auto &candidate : input_shape.members) {
+			if (candidate.location == "uri" && candidate.location_name == label) {
+				member = &candidate;
+				break;
+			}
+		}
+		if (!member) {
+			throw InternalException("requestUri label '%s' has no matching uri member", label);
+		}
+		if (!inputs.KeyExists(ToAws(member->name)) || inputs.GetObject(ToAws(member->name)).IsNull()) {
+			throw InvalidInputException("input member '%s' is required: it fills the '{%s}' part of the request path",
+			                            member->name, label);
+		}
+		auto text = JsonScalarToText(inputs.GetObject(ToAws(member->name)), model.RequireShape(member->shape), "uri");
+		if (text.empty()) {
+			throw InvalidInputException("input member '%s' must not be empty: it fills the '{%s}' part of the "
+			                            "request path",
+			                            member->name, label);
+		}
+		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::SEGMENT, text);
+		consumed.insert(member->name);
+		i = end + 1;
+	}
+	if (!literal.empty()) {
+		parts.emplace_back(PathPartKind::LITERAL, literal);
+	}
+}
+
+UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	UnsignedRequest request;
+	request.method = operation.http_method;
+
+	// The template's static part may carry literal query parameters ("/path?list-type=2").
+	auto uri_template = operation.request_uri;
+	string static_query;
+	auto question = uri_template.find('?');
+	if (question != string::npos) {
+		static_query = uri_template.substr(question + 1);
+		uri_template = uri_template.substr(0, question);
+	}
+
+	set<string> consumed;
+	const AwsShape *input_shape = nullptr;
+	if (!operation.input_shape.empty()) {
+		input_shape = &model.RequireShape(operation.input_shape);
+	}
+
+	if (input_shape) {
+		ExpandRequestUri(uri_template, *input_shape, inputs, consumed, model, request.path_parts);
+	} else {
+		request.path_parts.emplace_back(PathPartKind::LITERAL, uri_template);
+	}
+	if (!static_query.empty()) {
+		for (auto &kv : StringUtil::Split(static_query, '&')) {
+			auto eq = kv.find('=');
+			if (eq == string::npos) {
+				request.query.emplace_back(kv, "");
+			} else {
+				request.query.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+			}
+		}
+	}
+
+	JsonValue body;
+	bool body_has_members = false;
+	bool shape_has_body_members = false;
+
+	if (input_shape) {
+		for (auto &member : input_shape->members) {
+			auto key = ToAws(member.name);
+			bool present = inputs.KeyExists(key) && !inputs.GetObject(key).IsNull();
+			auto &member_shape = model.RequireShape(member.shape);
+			if (member.location == "uri") {
+				continue; // consumed by the template
+			}
+			if (member.location == "querystring") {
+				if (!present) {
+					continue;
+				}
+				auto node = inputs.GetObject(key);
+				if (node.IsListType()) {
+					auto array = node.AsArray();
+					for (size_t i = 0; i < array.GetLength(); i++) {
+						request.query.emplace_back(member.location_name,
+						                           JsonScalarToText(array[i],
+						                                            model.RequireShape(member_shape.list_member_shape),
+						                                            "querystring"));
+					}
+				} else if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
+					for (const auto &entry : node.GetAllObjects()) {
+						request.query.emplace_back(FromAws(entry.first),
+						                           JsonScalarToText(entry.second,
+						                                            model.RequireShape(member_shape.map_value_shape),
+						                                            "querystring"));
+					}
+				} else {
+					request.query.emplace_back(member.location_name,
+					                           JsonScalarToText(node, member_shape, "querystring"));
+				}
+				continue;
+			}
+			if (member.location == "header") {
+				if (present) {
+					request.headers.emplace_back(member.location_name,
+					                             JsonScalarToText(inputs.GetObject(key), member_shape, "header"));
+				}
+				continue;
+			}
+			if (member.location == "headers") {
+				if (present && inputs.GetObject(key).IsObject()) {
+					for (const auto &entry : inputs.GetObject(key).GetAllObjects()) {
+						request.headers.emplace_back(member.location_name + FromAws(entry.first),
+						                             FromAws(entry.second.AsString()));
+					}
+				}
+				continue;
+			}
+			if (member.location == "statusCode") {
+				continue;
+			}
+			// A body member.
+			if (!input_shape->payload.empty() && member.name != input_shape->payload) {
+				// With an explicit payload member, other location-less members do not exist on the
+				// wire; the C2J models do not produce this combination.
+				continue;
+			}
+			shape_has_body_members = true;
+			if (!present) {
+				continue;
+			}
+			if (!input_shape->payload.empty()) {
+				// The payload member is the whole body.
+				auto node = inputs.GetObject(key);
+				if (member_shape.type == AwsShapeType::BLOB || member_shape.type == AwsShapeType::STRING) {
+					request.body = FromAws(node.AsString());
+					if (member_shape.type == AwsShapeType::BLOB) {
+						request.body = Blob::FromBase64(string_t(request.body));
+					}
+				} else {
+					request.body = FromAws(node.Materialize().View().WriteCompact());
+				}
+				request.has_body = true;
+			} else {
+				body.WithObject(key, inputs.GetObject(key).Materialize());
+				body_has_members = true;
+			}
+		}
+	}
+
+	if (body_has_members) {
+		request.body = FromAws(body.View().WriteCompact());
+		request.has_body = true;
+	} else if (!request.has_body && shape_has_body_members && input_shape->payload.empty() &&
+	           (request.method == "POST" || request.method == "PUT" || request.method == "PATCH")) {
+		// The operation models a JSON body; an empty one is sent as {}, as the SDK does.
+		request.body = "{}";
+		request.has_body = true;
+	}
+	// The SDK's rest-json clients send Content-Type on every request, body or not.
+	request.headers.emplace_back("content-type", "application/json");
+	return request;
+}
+
+UnsignedRequest BuildJsonRpcRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	UnsignedRequest request;
+	request.method = operation.http_method.empty() ? "POST" : operation.http_method;
+	request.path_parts.emplace_back(PathPartKind::LITERAL, operation.request_uri.empty() ? "/" : operation.request_uri);
+	auto json_version = model.json_version.empty() ? "1.1" : model.json_version;
+	request.headers.emplace_back("content-type", "application/x-amz-json-" + json_version);
+	request.headers.emplace_back("x-amz-target", model.target_prefix + "." + operation.name);
+	if (operation.input_shape.empty()) {
+		request.body = "{}";
+	} else {
+		request.body = FromAws(inputs.WriteCompact());
+	}
+	request.has_body = true;
+	return request;
+}
+
+UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	if (model.protocol == "json") {
+		return BuildJsonRpcRequest(model, operation, inputs);
+	}
+	if (model.protocol == "rest-json") {
+		return BuildRestJsonRequest(model, operation, inputs);
+	}
+	throw NotImplementedException(
+	    "protocol '%s' (service '%s') is not supported yet: aws_sdk_call interprets 'json' and 'rest-json'",
+	    model.protocol, model.service_name);
+}
+
+Aws::Http::HttpMethod ParseHttpMethod(const string &method) {
+	if (method == "GET") {
+		return Aws::Http::HttpMethod::HTTP_GET;
+	}
+	if (method == "POST") {
+		return Aws::Http::HttpMethod::HTTP_POST;
+	}
+	if (method == "PUT") {
+		return Aws::Http::HttpMethod::HTTP_PUT;
+	}
+	if (method == "DELETE") {
+		return Aws::Http::HttpMethod::HTTP_DELETE;
+	}
+	if (method == "HEAD") {
+		return Aws::Http::HttpMethod::HTTP_HEAD;
+	}
+	if (method == "PATCH") {
+		return Aws::Http::HttpMethod::HTTP_PATCH;
+	}
+	throw NotImplementedException("HTTP method '%s' is not supported by aws_sdk_call", method);
+}
+
+} // namespace
+
+//===--------------------------------------------------------------------===//
+// Public: option parsing
+//===--------------------------------------------------------------------===//
+
+static int64_t ParseDurationMs(const string &text, const char *what) {
+	idx_t pos = 0;
+	while (pos < text.size() && (StringUtil::CharacterIsDigit(text[pos]) || text[pos] == '.')) {
+		pos++;
+	}
+	if (pos == 0) {
+		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
+	}
+	double number = std::stod(text.substr(0, pos));
+	auto unit = StringUtil::Lower(StringUtil::Replace(text.substr(pos), " ", ""));
+	if (unit == "ms") {
+		return static_cast<int64_t>(number);
+	}
+	if (unit.empty() || unit == "s") {
+		return static_cast<int64_t>(number * 1000);
+	}
+	if (unit == "m" || unit == "min") {
+		return static_cast<int64_t>(number * 60 * 1000);
+	}
+	throw InvalidInputException("invalid %s '%s': unknown unit '%s'", what, text, unit);
+}
+
+AwsSdkCallOptions ParseAwsSdkCallOptions(const Value &options) {
+	AwsSdkCallOptions result;
+	if (options.IsNull()) {
+		return result;
+	}
+	vector<std::pair<string, Value>> entries;
+	if (options.type().id() == LogicalTypeId::STRUCT) {
+		auto &children = StructValue::GetChildren(options);
+		for (idx_t i = 0; i < children.size(); i++) {
+			entries.emplace_back(StructType::GetChildName(options.type(), i).GetIdentifierName(), children[i]);
+		}
+	} else if (options.type().id() == LogicalTypeId::MAP) {
+		for (auto &entry : MapValue::GetChildren(options)) {
+			auto &kv = StructValue::GetChildren(entry);
+			if (!kv[0].IsNull()) {
+				entries.emplace_back(kv[0].ToString(), kv[1]);
+			}
+		}
+	} else {
+		throw InvalidInputException("aws_sdk_call: options must be a STRUCT, e.g. options := {region: 'us-east-1'}");
+	}
+
+	for (auto &entry : entries) {
+		auto key = StringUtil::Lower(entry.first);
+		auto &value = entry.second;
+		if (value.IsNull()) {
+			continue;
+		}
+		if (key == "region") {
+			result.region = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "endpoint") {
+			result.endpoint = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "secret") {
+			result.secret = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "models_path") {
+			result.models_path = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "retry") {
+			if (value.type().IsNumeric()) {
+				result.retries = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+				if (result.retries < 0) {
+					throw InvalidInputException("aws_sdk_call: options.retry must not be negative");
+				}
+			} else {
+				result.retry_budget_ms = ParseDurationMs(StringValue::Get(value), "options.retry");
+			}
+		} else if (key == "timeout") {
+			if (value.type().IsNumeric()) {
+				result.timeout_seconds =
+				    NumericCast<idx_t>(value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
+			} else {
+				auto ms = ParseDurationMs(StringValue::Get(value), "options.timeout");
+				result.timeout_seconds = NumericCast<idx_t>((ms + 999) / 1000);
+			}
+		} else if (key == "paginate") {
+			result.paginate = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "dry_run") {
+			result.dry_run = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "on_error") {
+			auto mode = StringUtil::Lower(StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR)));
+			if (mode == "raise") {
+				result.raise_on_error = true;
+			} else if (mode == "status") {
+				result.raise_on_error = false;
+			} else {
+				throw InvalidInputException("aws_sdk_call: options.on_error must be 'status' or 'raise', got '%s'",
+				                            mode);
+			}
+		} else {
+			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
+			                            "retry, timeout, paginate, on_error, dry_run, models_path",
+			                            entry.first);
+		}
+	}
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Public: op resolution, input normalization
+//===--------------------------------------------------------------------===//
+
+AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string &models_path_option) {
+	auto trimmed = StringUtil::Replace(op, "\t", " ");
+	StringUtil::Trim(trimmed);
+	auto space = trimmed.find(' ');
+	if (space == string::npos) {
+		throw InvalidInputException("aws_sdk_call: op must be '<service> <operation>' in CLI vocabulary, e.g. "
+		                            "'s3tables list-table-buckets', got '%s'",
+		                            op);
+	}
+	auto service = trimmed.substr(0, space);
+	auto op_name = trimmed.substr(space + 1);
+	StringUtil::Trim(op_name);
+
+	auto models_path = models_path_option;
+	if (models_path.empty()) {
+		Value setting;
+		if (context.TryGetCurrentSetting("aws_sdk_models_path", setting) && !setting.IsNull()) {
+			models_path = StringValue::Get(setting);
+		}
+	}
+
+	AwsSdkOp result;
+	result.model = LoadAwsServiceModel(context, service, models_path);
+	result.operation = &result.model->RequireOperation(op_name);
+	return result;
+}
+
+Aws::Utils::Json::JsonValue NormalizeAwsSdkInputs(const AwsServiceModel &model, const AwsOperation &operation,
+                                                  const Value &inputs) {
+	if (operation.input_shape.empty()) {
+		if (!inputs.IsNull()) {
+			throw InvalidInputException("operation %s takes no input", operation.name);
+		}
+		JsonValue empty;
+		empty.AsObject(JsonValue());
+		return empty;
+	}
+	auto &shape = model.RequireShape(operation.input_shape);
+	if (inputs.IsNull()) {
+		// Check required members even when inputs were omitted entirely.
+		for (auto &member : shape.members) {
+			if (member.required) {
+				throw InvalidInputException("required input member '%s' of '%s' is missing", member.name, shape.name);
+			}
+		}
+		JsonValue empty;
+		empty.AsObject(JsonValue());
+		return empty;
+	}
+	return StructValueToJson(model, shape, inputs);
+}
+
+//===--------------------------------------------------------------------===//
+// Public: types
+//===--------------------------------------------------------------------===//
+
+static LogicalType ShapeToTypeInternal(const AwsServiceModel &model, const string &shape_name, set<string> &path) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		if (path.count(shape_name)) {
+			// A recursive shape cannot become a finite STRUCT type; degrade to JSON there.
+			return LogicalType::JSON();
+		}
+		if (shape.members.empty()) {
+			return LogicalType::JSON();
+		}
+		path.insert(shape_name);
+		child_list_t<LogicalType> children;
+		for (auto &member : shape.members) {
+			children.emplace_back(member.name, ShapeToTypeInternal(model, member.shape, path));
+		}
+		path.erase(shape_name);
+		if (shape.is_union) {
+			return LogicalType::UNION(std::move(children));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	case AwsShapeType::LIST:
+		if (path.count(shape_name)) {
+			return LogicalType::JSON();
+		}
+		path.insert(shape_name);
+		{
+			auto child = ShapeToTypeInternal(model, shape.list_member_shape, path);
+			path.erase(shape_name);
+			return LogicalType::LIST(std::move(child));
+		}
+	case AwsShapeType::MAP:
+		if (path.count(shape_name)) {
+			return LogicalType::JSON();
+		}
+		path.insert(shape_name);
+		{
+			auto child = ShapeToTypeInternal(model, shape.map_value_shape, path);
+			path.erase(shape_name);
+			return LogicalType::MAP(LogicalType::VARCHAR, std::move(child));
+		}
+	case AwsShapeType::STRING:
+	case AwsShapeType::CHARACTER:
+		return LogicalType::VARCHAR;
+	case AwsShapeType::INTEGER:
+	case AwsShapeType::SHORT:
+	case AwsShapeType::BYTE:
+		return LogicalType::INTEGER;
+	case AwsShapeType::LONG:
+		return LogicalType::BIGINT;
+	case AwsShapeType::FLOAT:
+		return LogicalType::FLOAT;
+	case AwsShapeType::DOUBLE:
+	case AwsShapeType::BIG_DECIMAL:
+		return LogicalType::DOUBLE;
+	case AwsShapeType::BOOLEAN:
+		return LogicalType::BOOLEAN;
+	case AwsShapeType::BLOB:
+		return LogicalType::BLOB;
+	case AwsShapeType::TIMESTAMP:
+		return LogicalType::TIMESTAMP_TZ;
+	case AwsShapeType::DOCUMENT:
+	default:
+		return LogicalType::JSON();
+	}
+}
+
+LogicalType AwsShapeToLogicalType(const AwsServiceModel &model, const string &shape_name) {
+	set<string> path;
+	return ShapeToTypeInternal(model, shape_name, path);
+}
+
+LogicalType AwsCallStatusType() {
+	return LogicalType::STRUCT({{"ok", LogicalType::BOOLEAN},
+	                            {"http_status", LogicalType::INTEGER},
+	                            {"code", LogicalType::VARCHAR},
+	                            {"message", LogicalType::VARCHAR},
+	                            {"request_id", LogicalType::VARCHAR},
+	                            {"attempts", LogicalType::INTEGER},
+	                            {"elapsed", LogicalType::INTERVAL}});
+}
+
+LogicalType AwsCallRequestType() {
+	return LogicalType::STRUCT({{"method", LogicalType::VARCHAR},
+	                            {"url", LogicalType::VARCHAR},
+	                            {"headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
+	                            {"body", LogicalType::VARCHAR}});
+}
+
+//===--------------------------------------------------------------------===//
+// Public: signing and execution
+//===--------------------------------------------------------------------===//
+
+AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+                                       const string &region, const string &endpoint_url,
+                                       const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
+	auto unsigned_request = BuildUnsignedRequest(model, operation, inputs);
+
+	// The URI is assembled through the same AddPathSegment(s) API the SDK's generated clients
+	// use, so segment encoding (inner '/' of an ARN -> %2F, ':' kept) matches theirs exactly.
+	// An endpoint override may carry a base path (http://localhost:9000/base); the URI parser
+	// has already turned it into leading segments the operation path appends after.
+	Aws::Http::URI uri(ToAws(endpoint_url));
+	for (auto &part : unsigned_request.path_parts) {
+		switch (part.first) {
+		case PathPartKind::LITERAL:
+		case PathPartKind::GREEDY:
+			uri.AddPathSegments(ToAws(part.second));
+			break;
+		case PathPartKind::SEGMENT:
+			uri.AddPathSegment(ToAws(part.second));
+			break;
+		}
+	}
+	for (auto &param : unsigned_request.query) {
+		uri.AddQueryStringParameter(param.first.c_str(), param.second.c_str());
+	}
+
+	auto request = Aws::MakeShared<Aws::Http::Standard::StandardHttpRequest>("aws_sdk_call", uri,
+	                                                                         ParseHttpMethod(unsigned_request.method));
+	auto host = FromAws(uri.GetAuthority());
+	if (uri.GetPort() != 80 && uri.GetPort() != 443) {
+		host += ":" + std::to_string(uri.GetPort());
+	}
+	request->SetHeaderValue(Aws::Http::HOST_HEADER, ToAws(host));
+	for (auto &header : unsigned_request.headers) {
+		request->SetHeaderValue(ToAws(header.first), ToAws(header.second));
+	}
+	if (unsigned_request.has_body) {
+		auto stream = Aws::MakeShared<Aws::StringStream>("aws_sdk_call");
+		*stream << unsigned_request.body;
+		request->AddContentBody(stream);
+		request->SetContentLength(Aws::Utils::StringUtils::to_string(unsigned_request.body.size()));
+	}
+
+	Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region));
+	if (!signer.SignRequest(*request)) {
+		throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
+		                  operation.name);
+	}
+
+	AwsSdkSignedRequest result;
+	result.method = unsigned_request.method;
+	result.url = FromAws(request->GetUri().GetURIString(true));
+	for (const auto &header : request->GetHeaders()) {
+		result.headers.emplace_back(FromAws(header.first), FromAws(header.second));
+	}
+	result.body = unsigned_request.body;
+	return result;
+}
+
+static string HeaderOrEmpty(const case_insensitive_map_t<string> &headers, const string &name) {
+	auto it = headers.find(name);
+	return it == headers.end() ? string() : it->second;
+}
+
+//! The error code, from the places the json/rest-json protocols put it.
+static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsSdkCallResult &result) {
+	auto code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
+	JsonValue body(ToAws(response.body));
+	JsonView view;
+	bool has_body = !response.body.empty() && body.WasParseSuccessful();
+	if (has_body) {
+		view = body.View();
+	}
+	if (code.empty() && has_body) {
+		if (view.ValueExists("__type")) {
+			code = FromAws(view.GetString("__type"));
+		} else if (view.ValueExists("code")) {
+			code = FromAws(view.GetString("code"));
+		} else if (view.ValueExists("Code")) {
+			code = FromAws(view.GetString("Code"));
+		}
+	}
+	// "namespace#ErrorCode:extra" -> "ErrorCode"
+	auto hash = code.find('#');
+	if (hash != string::npos) {
+		code = code.substr(hash + 1);
+	}
+	auto colon = code.find(':');
+	if (colon != string::npos) {
+		code = code.substr(0, colon);
+	}
+	result.error_code = code;
+	if (has_body) {
+		if (view.ValueExists("message")) {
+			result.error_message = FromAws(view.GetString("message"));
+		} else if (view.ValueExists("Message")) {
+			result.error_message = FromAws(view.GetString("Message"));
+		} else if (view.ValueExists("errorMessage")) {
+			result.error_message = FromAws(view.GetString("errorMessage"));
+		}
+	}
+	result.request_id = HeaderOrEmpty(response.headers, "x-amzn-requestid");
+	if (result.request_id.empty()) {
+		result.request_id = HeaderOrEmpty(response.headers, "x-amz-request-id");
+	}
+	if (result.request_id.empty()) {
+		result.request_id = HeaderOrEmpty(response.headers, "x-amzn-request-id");
+	}
+}
+
+static bool IsRetryable(const AwsRawHttpResponse &response, const string &error_code) {
+	if (!response.request_made) {
+		return true;
+	}
+	switch (response.status) {
+	case 429:
+	case 500:
+	case 502:
+	case 503:
+	case 504:
+		return true;
+	default:
+		break;
+	}
+	static const char *retryable_codes[] = {
+	    "Throttling",           "ThrottlingException",       "TooManyRequestsException",
+	    "RequestThrottled",     "RequestThrottledException", "SlowDown",
+	    "RequestLimitExceeded", "PriorRequestNotComplete"};
+	for (auto code : retryable_codes) {
+		if (error_code == code) {
+			return true;
+		}
+	}
+	return false;
+}
+
+AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel &model, const AwsOperation &operation,
+                                   JsonView inputs, const AwsSdkCallOptions &options, const string &region,
+                                   const string &endpoint_url,
+                                   const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	AwsSdkCallResult result;
+	auto start = std::chrono::steady_clock::now();
+	auto elapsed_ms = [&]() {
+		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+	};
+
+	AwsRawHttpResponse response;
+	idx_t attempt = 0;
+	while (true) {
+		attempt++;
+		// Re-sign every attempt: X-Amz-Date must be fresh if retries back off for a while.
+		auto signed_request = BuildAwsSdkRequest(model, operation, inputs, region, endpoint_url, credentials);
+		response = PerformAwsHttpRequest(db, signed_request.method, signed_request.url, signed_request.headers,
+		                                 signed_request.body, options.timeout_seconds);
+		if (response.request_made && response.status < 300) {
+			break;
+		}
+		result.error_code.clear();
+		result.error_message.clear();
+		ParseErrorInfo(response, result);
+		if (!IsRetryable(response, result.error_code)) {
+			break;
+		}
+		bool budget_based = options.retry_budget_ms > 0;
+		auto backoff_ms = MinValue<int64_t>(100 * (int64_t(1) << MinValue<idx_t>(attempt - 1, 4)), 1600);
+		if (budget_based) {
+			if (elapsed_ms() + backoff_ms >= options.retry_budget_ms) {
+				break;
+			}
+		} else if (attempt >= options.MaxAttempts()) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+	}
+
+	result.attempts = NumericCast<int32_t>(attempt);
+	result.elapsed_micros =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+	result.response_headers = response.headers;
+
+	if (!response.request_made) {
+		result.ok = false;
+		result.http_status = -1;
+		result.error_code = "TransportError";
+		result.error_message = response.error;
+		return result;
+	}
+	result.http_status = response.status;
+	if (response.status >= 300) {
+		result.ok = false;
+		ParseErrorInfo(response, result);
+		if (result.error_code.empty()) {
+			result.error_code = "HTTP" + std::to_string(response.status);
+		}
+		return result;
+	}
+
+	result.ok = true;
+	if (response.body.empty()) {
+		result.body = JsonValue(Aws::String("{}"));
+	} else {
+		result.body = JsonValue(ToAws(response.body));
+		if (!result.body.WasParseSuccessful()) {
+			result.ok = false;
+			result.error_code = "SerializationError";
+			result.error_message =
+			    "could not parse the response body as JSON: " + FromAws(result.body.GetErrorMessage());
+		}
+	}
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Public: result values
+//===--------------------------------------------------------------------===//
+
+Value AwsCallStatusValue(const AwsSdkCallResult &result) {
+	child_list_t<Value> children;
+	children.emplace_back("ok", Value::BOOLEAN(result.ok));
+	children.emplace_back("http_status",
+	                      result.http_status < 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(result.http_status));
+	children.emplace_back("code", result.error_code.empty() ? Value(LogicalType::VARCHAR) : Value(result.error_code));
+	children.emplace_back("message",
+	                      result.error_message.empty() ? Value(LogicalType::VARCHAR) : Value(result.error_message));
+	children.emplace_back("request_id",
+	                      result.request_id.empty() ? Value(LogicalType::VARCHAR) : Value(result.request_id));
+	children.emplace_back("attempts", Value::INTEGER(result.attempts));
+	children.emplace_back("elapsed", Value::INTERVAL(0, 0, result.elapsed_micros));
+	return Value::STRUCT(std::move(children));
+}
+
+Value AwsCallRequestValue(const AwsSdkSignedRequest &request) {
+	vector<Value> keys;
+	vector<Value> values;
+	for (auto &header : request.headers) {
+		keys.emplace_back(header.first);
+		values.emplace_back(header.second);
+	}
+	child_list_t<Value> children;
+	children.emplace_back("method", Value(request.method));
+	children.emplace_back("url", Value(request.url));
+	children.emplace_back("headers",
+	                      Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)));
+	children.emplace_back("body", Value(request.body));
+	return Value::STRUCT(std::move(children));
+}
+
+string AwsJsonToString(JsonView json) {
+	return FromAws(json.WriteCompact());
+}
+
+Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, const LogicalType &type, JsonView json,
+                     bool present) {
+	if (!present || json.IsNull()) {
+		return Value(type);
+	}
+	auto &shape = model.RequireShape(shape_name);
+	if (type.IsJSONType()) {
+		return Value(AwsJsonToString(json)).DefaultCastAs(type);
+	}
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		if (!json.IsObject()) {
+			return Value(type);
+		}
+		if (shape.is_union) {
+			D_ASSERT(type.id() == LogicalTypeId::UNION);
+			child_list_t<LogicalType> members;
+			for (idx_t i = 0; i < UnionType::GetMemberCount(type); i++) {
+				members.emplace_back(UnionType::GetMemberName(type, i), UnionType::GetMemberType(type, i));
+			}
+			for (idx_t i = 0; i < shape.members.size(); i++) {
+				auto key = ToAws(shape.members[i].name);
+				if (json.KeyExists(key) && !json.GetObject(key).IsNull()) {
+					auto member_value =
+					    AwsJsonToValue(model, shape.members[i].shape, members[i].second, json.GetObject(key), true);
+					return Value::UNION(std::move(members), NumericCast<uint8_t>(i), std::move(member_value));
+				}
+			}
+			return Value(type);
+		}
+		D_ASSERT(type.id() == LogicalTypeId::STRUCT);
+		vector<Value> children;
+		for (idx_t i = 0; i < shape.members.size(); i++) {
+			auto key = ToAws(shape.members[i].name);
+			bool member_present = json.KeyExists(key);
+			children.push_back(AwsJsonToValue(model, shape.members[i].shape, StructType::GetChildType(type, i),
+			                                  member_present ? json.GetObject(key) : JsonView(), member_present));
+		}
+		return Value::STRUCT(type, std::move(children));
+	}
+	case AwsShapeType::LIST: {
+		if (!json.IsListType()) {
+			return Value(type);
+		}
+		auto child_type = ListType::GetChildType(type);
+		auto array = json.AsArray();
+		vector<Value> children;
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			children.push_back(AwsJsonToValue(model, shape.list_member_shape, child_type, array[i], true));
+		}
+		return Value::LIST(child_type, std::move(children));
+	}
+	case AwsShapeType::MAP: {
+		if (!json.IsObject()) {
+			return Value(type);
+		}
+		auto value_type = MapType::ValueType(type);
+		vector<Value> keys;
+		vector<Value> values;
+		for (const auto &entry : json.GetAllObjects()) {
+			keys.emplace_back(FromAws(entry.first));
+			values.push_back(AwsJsonToValue(model, shape.map_value_shape, value_type, entry.second, true));
+		}
+		return Value::MAP(LogicalType::VARCHAR, value_type, std::move(keys), std::move(values));
+	}
+	case AwsShapeType::STRING:
+	case AwsShapeType::CHARACTER:
+		return Value(json.IsString() ? FromAws(json.AsString()) : AwsJsonToString(json));
+	case AwsShapeType::INTEGER:
+	case AwsShapeType::SHORT:
+	case AwsShapeType::BYTE:
+		return Value::INTEGER(json.AsInteger());
+	case AwsShapeType::LONG:
+		return Value::BIGINT(json.AsInt64());
+	case AwsShapeType::FLOAT:
+		return Value::FLOAT(static_cast<float>(json.AsDouble()));
+	case AwsShapeType::DOUBLE:
+	case AwsShapeType::BIG_DECIMAL:
+		return Value::DOUBLE(json.AsDouble());
+	case AwsShapeType::BOOLEAN:
+		return Value::BOOLEAN(json.AsBool());
+	case AwsShapeType::BLOB: {
+		if (!json.IsString()) {
+			return Value(type);
+		}
+		auto bytes = Blob::FromBase64(string_t(FromAws(json.AsString())));
+		return Value::BLOB_RAW(bytes);
+	}
+	case AwsShapeType::TIMESTAMP: {
+		if (json.IsString()) {
+			auto text = FromAws(json.AsString());
+			auto ts = Value(text).DefaultCastAs(LogicalType::TIMESTAMP_TZ);
+			return ts;
+		}
+		auto epoch_seconds = json.AsDouble();
+		auto micros = static_cast<int64_t>(epoch_seconds * Interval::MICROS_PER_SEC);
+		return Value::TIMESTAMPTZ(timestamp_tz_t(micros));
+	}
+	default:
+		return Value(type);
+	}
+}
+
+void ThrowAwsSdkCallError(const string &op_label, const AwsSdkCallResult &result) {
+	auto message = StringUtil::Format("aws_sdk_call '%s' failed: %s - %s (HTTP %d%s)", op_label, result.error_code,
+	                                  result.error_message, result.http_status,
+	                                  result.request_id.empty() ? "" : ", request id " + result.request_id);
+	if (StringUtil::Contains(result.error_code, "Throttl") || result.http_status == 429) {
+		throw IOException("%s after %d attempts", message, result.attempts);
+	}
+	if (StringUtil::Contains(result.error_code, "AccessDenied") ||
+	    StringUtil::Contains(result.error_code, "Forbidden") || result.http_status == 403) {
+		throw PermissionException(message);
+	}
+	if (StringUtil::Contains(result.error_code, "NotFound") || result.http_status == 404) {
+		throw InvalidInputException(message);
+	}
+	throw IOException(message);
+}
+
+//===--------------------------------------------------------------------===//
+// Public: helpers
+//===--------------------------------------------------------------------===//
+
+static void WriteCanonical(JsonView node, string &out) {
+	if (node.IsObject() && !node.IsListType()) {
+		out += '{';
+		bool first = true;
+		for (const auto &entry : node.GetAllObjects()) { // Aws::Map iterates sorted
+			if (!first) {
+				out += ',';
+			}
+			first = false;
+			out += FromAws(JsonValue().AsString(entry.first).View().WriteCompact());
+			out += ':';
+			WriteCanonical(entry.second, out);
+		}
+		out += '}';
+		return;
+	}
+	if (node.IsListType()) {
+		out += '[';
+		auto array = node.AsArray();
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			if (i > 0) {
+				out += ',';
+			}
+			WriteCanonical(array[i], out);
+		}
+		out += ']';
+		return;
+	}
+	out += FromAws(node.Materialize().View().WriteCompact());
+}
+
+string AwsCanonicalJson(const string &json_text) {
+	if (json_text.empty()) {
+		return json_text;
+	}
+	JsonValue parsed((Aws::String(json_text.data(), json_text.size())));
+	if (!parsed.WasParseSuccessful()) {
+		return json_text;
+	}
+	string result;
+	WriteCanonical(parsed.View(), result);
+	return result;
+}
+
+string ResolveAwsSdkRegion(ClientContext &context, const AwsSdkCallOptions &options, const string &secret_region) {
+	if (!options.region.empty()) {
+		return options.region;
+	}
+	if (!secret_region.empty()) {
+		return secret_region;
+	}
+	auto resolved = ResolveAwsRegion(context, "", "");
+	if (resolved.empty()) {
+		throw InvalidInputException(
+		    "aws_sdk_call: no region - pass options := {region: '...'} or set s3_region / AWS_REGION");
+	}
+	return resolved;
+}
+
+string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsSdkCallOptions &options, const string &region) {
+	if (!options.endpoint.empty()) {
+		return options.endpoint;
+	}
+	// TODO: interpret endpoint-rule-set-1.json. For s3tables and redshift-serverless the standard
+	// rules reduce to this template (FIPS and dual-stack variants aside, which options.endpoint covers).
+	return "https://" + model.endpoint_prefix + "." + region + "." + AwsDnsSuffixForRegion(region);
+}
+
+} // namespace duckdb

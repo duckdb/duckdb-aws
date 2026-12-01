@@ -1,0 +1,100 @@
+# name: test/sql/env/aws_sdk_call_stub.test
+# description: aws_sdk_call against the local stub server (scripts/aws_sdk_call_test/) —
+# group: [env]
+
+#              the response path: auto-pagination, result unnesting, error rows, VARIANT
+#              output. Deterministic; no AWS account. Start the stub and set the endpoint:
+#              see scripts/aws_sdk_call_test/README.md.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# Pagination is on by default: maxBuckets=1 over 3 buckets follows the tokens to the end
+# and unnests to one row per item, call_status repeated per row.
+query III
+SELECT call_status.ok, call_status.http_status, name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	200	b0
+true	200	b1
+true	200	b2
+
+# paginate := false returns the raw first page: one row, the list member and the token.
+query III
+SELECT call_status.ok, continuationToken, len(tableBuckets)
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+true	1	1
+
+# The caller can drive paging themselves by passing the token back in.
+query II
+SELECT len(tableBuckets), tableBuckets[1].name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1, continuationToken: '1'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+1	b1
+
+# output := 'variant': call_status | output, one VARIANT per unnested item.
+query II
+SELECT call_status.ok, output.name::VARCHAR
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2},
+                  output := 'variant', options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	b0
+true	b1
+true	b2
+
+# A service error is a ROW: ok=false, modelled code, request id, all output columns NULL.
+query IIIII
+SELECT call_status.ok, call_status.http_status, call_status.code, call_status.request_id, name IS NULL
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	404	NotFoundException	req-123	true
+
+# WHERE NOT call_status.ok works as the error filter.
+query I
+SELECT count(*)
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+WHERE NOT call_status.ok;
+----
+1
+
+# on_error := 'raise' turns the same service error back into an exception.
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', on_error: 'raise'});
+----
+NotFoundException
+
+# The scalar form: one page as a tree, status embedded under 'call_status', no auto-pagination.
+query III
+SELECT v.call_status.ok::BOOLEAN, v.tableBuckets[1].name::VARCHAR, v.continuationToken::VARCHAR
+FROM (SELECT aws_sdk_call_variant('s3tables list-table-buckets', {maxBuckets: 2},
+                                  {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}) AS v);
+----
+true	b0	2

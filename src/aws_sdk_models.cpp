@@ -1,0 +1,472 @@
+#include "aws_sdk_models.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/set.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+
+#include <aws/core/utils/json/JsonSerializer.h>
+#include <regex>
+#include <zlib.h>
+
+namespace duckdb {
+
+namespace {
+
+using Aws::Utils::Json::JsonValue;
+using Aws::Utils::Json::JsonView;
+
+string FromAws(const Aws::String &s) {
+	return {s.data(), s.size()};
+}
+
+string Inflate(const BakedAwsBlob &blob) {
+	string result;
+	result.resize(blob.uncompressed_size);
+	uLongf dest_len = blob.uncompressed_size;
+	auto rc = uncompress(reinterpret_cast<Bytef *>(&result[0]), &dest_len, blob.data, blob.compressed_size);
+	if (rc != Z_OK || dest_len != blob.uncompressed_size) {
+		throw InternalException("failed to decompress a baked AWS service model (zlib rc %d)", rc);
+	}
+	return result;
+}
+
+JsonValue ParseJson(const string &text, const char *what) {
+	JsonValue value(Aws::String(text.data(), text.size()));
+	if (!value.WasParseSuccessful()) {
+		throw InvalidInputException("failed to parse %s: %s", what, FromAws(value.GetErrorMessage()));
+	}
+	return value;
+}
+
+AwsShapeType ParseShapeType(const string &type, const string &shape_name) {
+	if (type == "structure") {
+		return AwsShapeType::STRUCTURE;
+	}
+	if (type == "list") {
+		return AwsShapeType::LIST;
+	}
+	if (type == "map") {
+		return AwsShapeType::MAP;
+	}
+	if (type == "string") {
+		return AwsShapeType::STRING;
+	}
+	if (type == "character") {
+		return AwsShapeType::CHARACTER;
+	}
+	if (type == "integer") {
+		return AwsShapeType::INTEGER;
+	}
+	if (type == "long") {
+		return AwsShapeType::LONG;
+	}
+	if (type == "short") {
+		return AwsShapeType::SHORT;
+	}
+	if (type == "byte") {
+		return AwsShapeType::BYTE;
+	}
+	if (type == "float") {
+		return AwsShapeType::FLOAT;
+	}
+	if (type == "double") {
+		return AwsShapeType::DOUBLE;
+	}
+	if (type == "bigdecimal") {
+		return AwsShapeType::BIG_DECIMAL;
+	}
+	if (type == "boolean") {
+		return AwsShapeType::BOOLEAN;
+	}
+	if (type == "blob") {
+		return AwsShapeType::BLOB;
+	}
+	if (type == "timestamp") {
+		return AwsShapeType::TIMESTAMP;
+	}
+	if (type == "document") {
+		return AwsShapeType::DOCUMENT;
+	}
+	throw NotImplementedException("AWS model shape '%s' has unsupported type '%s'", shape_name, type);
+}
+
+AwsShape ParseShape(const string &name, JsonView def) {
+	AwsShape shape;
+	shape.name = name;
+	shape.type = ParseShapeType(FromAws(def.GetString("type")), name);
+	shape.is_union = def.KeyExists("union") && def.GetBool("union");
+	shape.exception = def.KeyExists("exception") && def.GetBool("exception");
+	if (def.KeyExists("error")) {
+		auto error = def.GetObject("error");
+		if (error.KeyExists("code")) {
+			shape.error_code = FromAws(error.GetString("code"));
+		}
+	}
+	if (def.KeyExists("timestampFormat")) {
+		shape.timestamp_format = FromAws(def.GetString("timestampFormat"));
+	}
+	if (def.KeyExists("enum")) {
+		auto values = def.GetArray("enum");
+		for (size_t i = 0; i < values.GetLength(); i++) {
+			shape.enum_values.push_back(FromAws(values[i].AsString()));
+		}
+	}
+	if (def.KeyExists("payload")) {
+		shape.payload = FromAws(def.GetString("payload"));
+	}
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		set<string> required;
+		if (def.KeyExists("required")) {
+			auto names = def.GetArray("required");
+			for (size_t i = 0; i < names.GetLength(); i++) {
+				required.insert(FromAws(names[i].AsString()));
+			}
+		}
+		if (def.KeyExists("members")) {
+			// NOTE: Aws::Map iteration is alphabetical, so the model's member order is not preserved.
+			// Nothing in the interpreter depends on it; JSON bodies are order-insensitive on the wire.
+			for (const auto &entry : def.GetObject("members").GetAllObjects()) {
+				AwsMember member;
+				member.name = FromAws(entry.first);
+				member.shape = FromAws(entry.second.GetString("shape"));
+				if (entry.second.KeyExists("location")) {
+					member.location = FromAws(entry.second.GetString("location"));
+				}
+				member.location_name = entry.second.KeyExists("locationName")
+				                           ? FromAws(entry.second.GetString("locationName"))
+				                           : member.name;
+				member.required = required.count(member.name) > 0;
+				shape.members.push_back(std::move(member));
+			}
+		}
+		break;
+	}
+	case AwsShapeType::LIST:
+		shape.list_member_shape = FromAws(def.GetObject("member").GetString("shape"));
+		break;
+	case AwsShapeType::MAP:
+		shape.map_key_shape = FromAws(def.GetObject("key").GetString("shape"));
+		shape.map_value_shape = FromAws(def.GetObject("value").GetString("shape"));
+		break;
+	default:
+		break;
+	}
+	return shape;
+}
+
+//! True for pagination config values this cut interprets: a plain member name, no JMESPath.
+bool IsPlainToken(JsonView parent, const char *key) {
+	if (!parent.KeyExists(key)) {
+		return false;
+	}
+	auto value = parent.GetObject(key);
+	if (!value.IsString()) {
+		return false;
+	}
+	auto text = FromAws(value.AsString());
+	return !text.empty() && text.find('.') == string::npos && text.find('[') == string::npos &&
+	       text.find("||") == string::npos;
+}
+
+void ParsePaginators(AwsServiceModel &model, const string &text) {
+	auto doc = ParseJson(text, "paginators-1.json");
+	auto view = doc.View();
+	if (!view.KeyExists("pagination")) {
+		return;
+	}
+	for (const auto &entry : view.GetObject("pagination").GetAllObjects()) {
+		AwsPaginator paginator;
+		auto def = entry.second;
+		paginator.supported =
+		    IsPlainToken(def, "input_token") && IsPlainToken(def, "output_token") && IsPlainToken(def, "result_key");
+		if (paginator.supported) {
+			paginator.input_token = FromAws(def.GetString("input_token"));
+			paginator.output_token = FromAws(def.GetString("output_token"));
+			paginator.result_key = FromAws(def.GetString("result_key"));
+			if (def.KeyExists("limit_key")) {
+				paginator.limit_key = FromAws(def.GetString("limit_key"));
+			}
+		}
+		model.paginators[FromAws(entry.first)] = std::move(paginator);
+	}
+}
+
+shared_ptr<const AwsServiceModel> ParseServiceModel(const string &service, const string &service_json,
+                                                    const string &paginators_json) {
+	auto model = make_shared_ptr<AwsServiceModel>();
+	model->service_name = service;
+
+	auto doc = ParseJson(service_json, "service-2.json");
+	auto view = doc.View();
+	auto metadata = view.GetObject("metadata");
+	auto get_meta = [&](const char *key) {
+		return metadata.KeyExists(key) ? FromAws(metadata.GetString(key)) : string();
+	};
+	model->api_version = get_meta("apiVersion");
+	model->protocol = get_meta("protocol");
+	model->json_version = get_meta("jsonVersion");
+	model->target_prefix = get_meta("targetPrefix");
+	model->endpoint_prefix = get_meta("endpointPrefix");
+	model->signing_name = get_meta("signingName");
+	model->service_id = get_meta("serviceId");
+
+	for (const auto &entry : view.GetObject("shapes").GetAllObjects()) {
+		auto name = FromAws(entry.first);
+		model->shapes[name] = ParseShape(name, entry.second);
+	}
+	for (const auto &entry : view.GetObject("operations").GetAllObjects()) {
+		AwsOperation op;
+		op.name = FromAws(entry.first);
+		auto def = entry.second;
+		if (def.KeyExists("http")) {
+			auto http = def.GetObject("http");
+			if (http.KeyExists("method")) {
+				op.http_method = FromAws(http.GetString("method"));
+			}
+			if (http.KeyExists("requestUri")) {
+				op.request_uri = FromAws(http.GetString("requestUri"));
+			}
+		}
+		if (def.KeyExists("input")) {
+			op.input_shape = FromAws(def.GetObject("input").GetString("shape"));
+		}
+		if (def.KeyExists("output")) {
+			op.output_shape = FromAws(def.GetObject("output").GetString("shape"));
+		}
+		model->operations[op.name] = std::move(op);
+	}
+	if (!paginators_json.empty()) {
+		ParsePaginators(*model, paginators_json);
+	}
+	return std::move(model);
+}
+
+//===--------------------------------------------------------------------===//
+// Cache
+//===--------------------------------------------------------------------===//
+
+mutex model_cache_lock;
+unordered_map<string, shared_ptr<const AwsServiceModel>> model_cache;
+
+optional_ptr<const BakedAwsModel> FindBakedModel(const string &service) {
+	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
+		if (StringUtil::CIEquals(BAKED_AWS_MODELS[i].service, service)) {
+			return &BAKED_AWS_MODELS[i];
+		}
+	}
+	return nullptr;
+}
+
+//! The latest api-version directory under <models_path>/<service>, "" when the service has none.
+string LatestApiVersionDir(FileSystem &fs, const string &service_dir) {
+	string latest;
+	fs.ListFiles(service_dir, [&](const string &name, bool is_dir) {
+		if (is_dir && name > latest) {
+			latest = name;
+		}
+	});
+	return latest;
+}
+
+string ReadWholeFile(FileSystem &fs, const string &path) {
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	auto size = NumericCast<idx_t>(handle->GetFileSize());
+	string result;
+	result.resize(size);
+	handle->Read(&result[0], size, 0);
+	return result;
+}
+
+vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_path) {
+	vector<string> result;
+	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
+		result.push_back(BAKED_AWS_MODELS[i].service);
+	}
+	if (fs && !models_path.empty() && fs->DirectoryExists(models_path)) {
+		fs->ListFiles(models_path, [&](const string &name, bool is_dir) {
+			if (is_dir) {
+				result.push_back(name);
+			}
+		});
+	}
+	return result;
+}
+
+} // namespace
+
+//===--------------------------------------------------------------------===//
+// AwsServiceModel
+//===--------------------------------------------------------------------===//
+
+string AwsOperationToKebab(const string &name) {
+	// Mirrors botocore's xform_name ('ListTableBuckets' -> 'list-table-buckets',
+	// 'CreateDBCluster' -> 'create-db-cluster').
+	auto is_upper = [](char c) {
+		return c >= 'A' && c <= 'Z';
+	};
+	auto is_lower = [](char c) {
+		return c >= 'a' && c <= 'z';
+	};
+	string result;
+	for (idx_t i = 0; i < name.size(); i++) {
+		char c = name[i];
+		if (is_upper(c) && i > 0) {
+			char prev = name[i - 1];
+			bool next_is_lower = i + 1 < name.size() && is_lower(name[i + 1]);
+			if (!is_upper(prev) || next_is_lower) {
+				if (prev != '-') {
+					result += '-';
+				}
+			}
+		}
+		result += StringUtil::CharacterToLower(c);
+	}
+	return result;
+}
+
+const AwsOperation &AwsServiceModel::RequireOperation(const string &op_name) const {
+	// Accept the model's PascalCase name directly (case-insensitively) ...
+	auto direct = operations.find(op_name);
+	if (direct != operations.end()) {
+		return direct->second;
+	}
+	// ... and the CLI's kebab-case form.
+	auto lowered = StringUtil::Lower(op_name);
+	for (const auto &entry : operations) {
+		if (AwsOperationToKebab(entry.second.name) == lowered) {
+			return entry.second;
+		}
+	}
+	vector<string> candidates;
+	for (const auto &entry : operations) {
+		candidates.push_back(AwsOperationToKebab(entry.second.name));
+	}
+	throw InvalidInputException("unknown operation '%s' for AWS service '%s'%s", op_name, service_name,
+	                            StringUtil::CandidatesErrorMessage(candidates, lowered, "Did you mean"));
+}
+
+const AwsShape &AwsServiceModel::RequireShape(const string &shape_name) const {
+	auto it = shapes.find(shape_name);
+	if (it == shapes.end()) {
+		throw InternalException("AWS service model '%s' references undefined shape '%s'", service_name, shape_name);
+	}
+	return it->second;
+}
+
+optional_ptr<const AwsPaginator> AwsServiceModel::FindPaginator(const string &operation_name) const {
+	auto it = paginators.find(operation_name);
+	if (it == paginators.end() || !it->second.supported) {
+		return nullptr;
+	}
+	return &it->second;
+}
+
+string AwsServiceModel::SigningName() const {
+	return signing_name.empty() ? endpoint_prefix : signing_name;
+}
+
+//===--------------------------------------------------------------------===//
+// Loading
+//===--------------------------------------------------------------------===//
+
+shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
+                                                      const string &models_path) {
+	auto cache_key =
+	    models_path.empty() ? "baked:" + StringUtil::Lower(service) : models_path + ":" + StringUtil::Lower(service);
+	{
+		lock_guard<mutex> guard(model_cache_lock);
+		auto it = model_cache.find(cache_key);
+		if (it != model_cache.end()) {
+			return it->second;
+		}
+	}
+
+	shared_ptr<const AwsServiceModel> model;
+	auto &fs = FileSystem::GetFileSystem(context);
+
+	// A models_path takes precedence, so a newer model of a baked service can be tried out.
+	if (!models_path.empty()) {
+		auto service_dir = fs.JoinPath(models_path, StringUtil::Lower(service));
+		if (fs.DirectoryExists(service_dir)) {
+			auto version = LatestApiVersionDir(fs, service_dir);
+			if (!version.empty()) {
+				auto version_dir = fs.JoinPath(service_dir, version);
+				auto service_json = ReadWholeFile(fs, fs.JoinPath(version_dir, "service-2.json"));
+				string paginators_json;
+				auto paginators_path = fs.JoinPath(version_dir, "paginators-1.json");
+				if (fs.FileExists(paginators_path)) {
+					paginators_json = ReadWholeFile(fs, paginators_path);
+				}
+				model = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+			}
+		}
+	}
+	if (!model) {
+		auto baked = FindBakedModel(service);
+		if (baked) {
+			auto service_json = Inflate(baked->service_model);
+			string paginators_json;
+			if (baked->paginators.data) {
+				paginators_json = Inflate(baked->paginators);
+			}
+			model = ParseServiceModel(baked->service, service_json, paginators_json);
+		}
+	}
+	if (!model) {
+		auto candidates = KnownServices(&fs, models_path);
+		throw InvalidInputException(
+		    "unknown AWS service '%s'%s.\nBuilt-in services: %s. Other services need a botocore 'data' directory, "
+		    "via options.models_path or SET aws_sdk_models_path",
+		    service, StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean"),
+		    StringUtil::Join(KnownServices(nullptr, ""), ", "));
+	}
+
+	lock_guard<mutex> guard(model_cache_lock);
+	model_cache[cache_key] = model;
+	return model;
+}
+
+string AwsDnsSuffixForRegion(const string &region) {
+	// Parsed once; partitions.json is a few KB.
+	static mutex partitions_lock;
+	static bool parsed = false;
+	static vector<std::pair<std::regex, string>> partition_patterns;
+	static unordered_map<string, string> explicit_regions;
+
+	lock_guard<mutex> guard(partitions_lock);
+	if (!parsed) {
+		auto doc = ParseJson(Inflate(BAKED_AWS_PARTITIONS), "partitions.json");
+		auto partitions = doc.View().GetArray("partitions");
+		for (size_t partition_idx = 0; partition_idx < partitions.GetLength(); partition_idx++) {
+			const auto &partition = partitions[partition_idx];
+			auto suffix = FromAws(partition.GetObject("outputs").GetString("dnsSuffix"));
+			if (partition.KeyExists("regions")) {
+				for (const auto &entry : partition.GetObject("regions").GetAllObjects()) {
+					explicit_regions[FromAws(entry.first)] = suffix;
+				}
+			}
+			if (partition.KeyExists("regionRegex")) {
+				partition_patterns.emplace_back(std::regex(FromAws(partition.GetString("regionRegex"))), suffix);
+			}
+		}
+		parsed = true;
+	}
+
+	auto it = explicit_regions.find(region);
+	if (it != explicit_regions.end()) {
+		return it->second;
+	}
+	for (const auto &entry : partition_patterns) {
+		if (std::regex_match(region, entry.first)) {
+			return entry.second;
+		}
+	}
+	return "amazonaws.com";
+}
+
+} // namespace duckdb

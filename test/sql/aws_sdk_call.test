@@ -1,0 +1,273 @@
+# name: test/sql/aws_sdk_call.test
+# description: aws_sdk_call, the model-driven AWS call interpreter — offline surface.
+# group: [sql]
+
+#              Serialization parity with the SDK, dry_run requests, bind-time schemas and
+#              validation. No network is touched: dry_run stops after signing, and the
+#              fixtures answer the SDK client from a capturing HTTP client.
+
+# The aws_sdk_* functions are not in core's autoload function table, so they cannot be
+# autoload-resolved; `require aws` must load the freshly built extension itself (the same
+# pattern system_tables.test uses).
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+# this test is offline by construction, an HTTP-looking failure is a real bug.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+#===----------------------------------------------------------------------===#
+# Serializer parity: every control-plane call the extension makes today, built
+# through the typed SDK client AND through the interpreter, must agree.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT count(*) FILTER (match) AS matching, count(*) AS total FROM aws_sdk_serialization_fixtures();
+----
+18	18
+
+query III
+SELECT op, match, diff FROM aws_sdk_serialization_fixtures() WHERE NOT match;
+----
+
+#===----------------------------------------------------------------------===#
+# dry_run: the signed request as a row, nothing sent
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2, prefix: 'x'},
+                  options := {dry_run: true});
+----
+true	true	GET	https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=2&prefix=x	(empty)
+
+# rest-json path templating: the ARN fills {tableBucketARN} as one segment, its inner '/'
+# percent-encoded exactly as the SDK's URI builder does.
+query II
+SELECT call_request.method, call_request.url
+FROM aws_sdk_call('s3tables get-table-metadata-location',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b', namespace: 'ns1', name: 't1'},
+                  options := {dry_run: true});
+----
+GET	https://s3tables.us-east-1.amazonaws.com/tables/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb/ns1/t1/metadata-location
+
+# rest-json body members; the authorization header proves the request was signed.
+query IIII
+SELECT call_request.method, call_request.url, call_request.body,
+       call_request.headers['authorization'] LIKE 'AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/%/us-east-1/s3tables/aws4_request%'
+FROM aws_sdk_call('s3tables create-table-bucket', inputs := {name: 'my-bucket'},
+                  options := {dry_run: true});
+----
+PUT	https://s3tables.us-east-1.amazonaws.com/buckets	{"name":"my-bucket"}	true
+
+# The inputs can also be the CLI's --cli-input-json form.
+query II
+SELECT call_request.method, call_request.url
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := '{"tableBucketARN": "arn:aws:s3tables:us-east-1:123456789012:bucket/b"}',
+                  options := {dry_run: true});
+----
+GET	https://s3tables.us-east-1.amazonaws.com/buckets/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb
+
+# Member names are matched forgivingly: snake_case addresses the model's camelCase.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {max_buckets: 1}, options := {dry_run: true});
+----
+https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=1
+
+# The 'json' protocol: POST /, X-Amz-Target, an x-amz-json content type, members in the body.
+query IIII
+SELECT call_request.method, call_request.headers['x-amz-target'],
+       call_request.headers['content-type'], call_request.body
+FROM aws_sdk_call('redshift-serverless list-workgroups', inputs := {maxResults: 2},
+                  options := {dry_run: true});
+----
+POST	RedshiftServerless.ListWorkgroups	application/x-amz-json-1.1	{"maxResults":2}
+
+# The model's PascalCase operation name is accepted too.
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('redshift-serverless ListWorkgroups', options := {dry_run: true});
+----
+RedshiftServerless.ListWorkgroups
+
+# options.endpoint overrides the resolved endpoint.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, endpoint: 'http://localhost:9000'});
+----
+http://localhost:9000/buckets
+
+# The scalar form supports dry_run as well, with the request under 'call_request'.
+query II
+SELECT aws_sdk_call_variant('s3tables list-table-buckets', {maxBuckets: 1}, {dry_run: true}).call_status.ok::BOOLEAN,
+       aws_sdk_call_variant('s3tables list-table-buckets', {maxBuckets: 1}, {dry_run: true}).call_request.method::VARCHAR;
+----
+true	GET
+
+#===----------------------------------------------------------------------===#
+# Bind-time schemas
+#===----------------------------------------------------------------------===#
+
+# A paginated operation unnests its result_key: the item's fields become the columns,
+# call_status always first.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets'));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+arn	VARCHAR
+createdAt	TIMESTAMP WITH TIME ZONE
+name	VARCHAR
+ownerAccountId	VARCHAR
+tableBucketId	VARCHAR
+type	VARCHAR
+
+# paginate := false keeps the raw page: the list member and the continuation token as columns.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets', options := {paginate: false}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+continuationToken	VARCHAR
+tableBuckets	STRUCT(arn VARCHAR, createdAt TIMESTAMP WITH TIME ZONE, "name" VARCHAR, ownerAccountId VARCHAR, tableBucketId VARCHAR, "type" VARCHAR)[]
+
+# output := 'variant' always has exactly call_status | output.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('redshift-serverless list-workgroups', output := 'variant'));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+output	VARIANT
+
+# A non-paginated operation: one column per output member, model-typed.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('s3tables get-table-metadata-location',
+    inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b', namespace: 'n', name: 't'}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+metadataLocation	VARCHAR
+versionToken	VARCHAR
+warehouseLocation	VARCHAR
+
+#===----------------------------------------------------------------------===#
+# models_path: any botocore data directory makes its services callable.
+# glue GetSystemTable's output has a 'Status' member — the collision the call_ prefix
+# exists for: call_status and Status are distinct columns.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('glue get-system-table',
+    inputs := {SystemTableType: 'ALL'},
+    options := {models_path: 'test/data/aws_models'}))
+WHERE column_name IN ('call_status', 'Status');
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+Status	VARCHAR
+
+query III
+SELECT call_request.method, call_request.headers['x-amz-target'], call_request.body
+FROM aws_sdk_call('glue get-system-table', inputs := {SystemTableType: 'ALL'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+POST	AWSGlue.GetSystemTable	{"SystemTableType":"ALL"}
+
+# The aws_sdk_models_path setting is the session-wide form of options.models_path.
+statement ok
+SET GLOBAL aws_sdk_models_path='test/data/aws_models';
+
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('glue get-system-table', inputs := {SystemTableType: 'ALL'}, options := {dry_run: true});
+----
+AWSGlue.GetSystemTable
+
+statement ok
+RESET GLOBAL aws_sdk_models_path;
+
+#===----------------------------------------------------------------------===#
+# Programmer errors are exceptions, with candidates
+#===----------------------------------------------------------------------===#
+
+statement error
+FROM aws_sdk_call('nosuchservice list-things', options := {dry_run: true});
+----
+unknown AWS service 'nosuchservice'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-bucket', options := {dry_run: true});
+----
+list-table-buckets
+
+statement error
+FROM aws_sdk_call('s3tables', options := {dry_run: true});
+----
+op must be '<service> <operation>'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBucket: 1}, options := {dry_run: true});
+----
+maxBuckets
+
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket', options := {dry_run: true});
+----
+required input member 'tableBucketARN'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {type: 'bogus'}, options := {dry_run: true});
+----
+expected one of: customer, aws
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', output := 'tree', options := {dry_run: true});
+----
+output must be 'columns' or 'variant'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, on_error: 'ignore'});
+----
+on_error must be 'status' or 'raise'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, regio: 'us-east-1'});
+----
+unknown option 'regio'
+
+#===----------------------------------------------------------------------===#
+# Transport failures are rows too (on_error='status' is the default)
+#===----------------------------------------------------------------------===#
+
+# Nothing listens on port 9; the row carries the failure, output columns stay NULL.
+query IIII
+SELECT call_status.ok, call_status.http_status IS NULL, call_status.code, name IS NULL
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: 'http://127.0.0.1:9', retry: 0, timeout: 2});
+----
+false	true	TransportError	true
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: 'http://127.0.0.1:9', retry: 0, timeout: 2, on_error: 'raise'});
+----
+TransportError
+
+# The scalar form embeds the failure under call_status instead of throwing.
+query I
+SELECT aws_sdk_call_variant('s3tables list-table-buckets', NULL,
+                            {endpoint: 'http://127.0.0.1:9', retry: 0, timeout: 2}).call_status.ok::BOOLEAN;
+----
+false
