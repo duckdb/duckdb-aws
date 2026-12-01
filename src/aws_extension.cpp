@@ -100,22 +100,20 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "a built-in service overrides its baked model - including for the typed functions "
 	                        "when aws_use_model_interpreter is on, which logs a warning.",
 	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
-	// Routes the typed s3tables_* functions and the Redshift Serverless lookups through the
-	// model-driven interpreter (AwsSdkCall) instead of the aws-sdk-cpp clients. Default off:
-	// the SDK path stays the default until the interpreter has carried these calls for a
-	// while; docs/aws_sdk_call_replacements.md maps every SDK call to its replacement.
+	// DEPRECATED, kept so existing `SET aws_use_model_interpreter = ...` statements do not
+	// error: since round 4 the model-driven interpreter is the ONLY call path (the aws-sdk-cpp
+	// service clients are no longer linked), so the setting has no effect. Candidate for
+	// removal after a deprecation cycle.
 	DBConfig::GetConfig(loader.GetDatabaseInstance())
 	    .AddExtensionOption("aws_use_model_interpreter",
-	                        "Make the typed AWS functions (s3tables_*, the Redshift Serverless lookups) perform "
-	                        "their service calls through the model-driven interpreter behind aws_sdk_call "
-	                        "instead of the AWS SDK's generated clients. The requests are identical "
-	                        "(aws_sdk_serialization_fixtures proves it); default false while the SDK remains "
-	                        "the primary path. The typed functions then resolve their service model like "
-	                        "aws_sdk_call: an aws_sdk_models_path containing the service overrides the baked "
-	                        "model, with a logged warning.",
-	                        LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
+	                        "DEPRECATED and ignored: the typed AWS functions always perform their service "
+	                        "calls through the model-driven interpreter behind aws_sdk_call (the AWS SDK's "
+	                        "generated service clients are no longer linked). The typed functions resolve "
+	                        "their service model like aws_sdk_call: an aws_sdk_models_path containing the "
+	                        "service overrides the baked model, with a logged warning.",
+	                        LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
-	RegisterAwsSdkSerializationFixtures(loader);
+	RegisterAwsSdkCallApiTests(loader);
 	RegisterAwsXmlTests(loader);
 }
 

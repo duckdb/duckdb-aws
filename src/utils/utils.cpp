@@ -46,14 +46,6 @@ string RegionFromProfile(const string &profile_name) {
 
 } // namespace
 
-bool UseModelInterpreter(DatabaseInstance &db) {
-	Value value;
-	if (db.TryGetCurrentSetting("aws_use_model_interpreter", value) && !value.IsNull()) {
-		return BooleanValue::Get(value);
-	}
-	return false;
-}
-
 void WarnOnUserModelOverride(ClientContext &context, const AwsServiceModel &model) {
 	if (model.source_path.empty()) {
 		return;

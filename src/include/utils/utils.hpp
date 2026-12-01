@@ -33,11 +33,6 @@ const vector<string> &AwsSecretTypes();
 //! Whether a secret of this type can be used to authenticate an AWS API call.
 bool IsAwsSecretType(const string &type);
 
-//! The aws_use_model_interpreter setting: route the typed functions' service calls through the
-//! model-driven interpreter (AwsSdkCall) instead of the aws-sdk-cpp clients. GLOBAL-scoped and
-//! read off the DatabaseInstance, since recipe callbacks run on their own connections.
-bool UseModelInterpreter(DatabaseInstance &db);
-
 class AwsServiceModel;
 //! Typed functions resolve their service model like aws_sdk_call does, so an
 //! aws_sdk_models_path that contains the same service overrides the baked model for them too.

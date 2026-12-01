@@ -32,29 +32,71 @@ CREATE SECRET fixture_secret (
 );
 
 #===----------------------------------------------------------------------===#
-# Serializer parity: every control-plane call the extension makes today, built
-# through the typed SDK client AND through the interpreter, must agree.
-#===----------------------------------------------------------------------===#
-
-query II
-SELECT count(*) FILTER (match) AS matching, count(*) AS total FROM aws_sdk_serialization_fixtures();
-----
-43	43
-
-query III
-SELECT op, match, diff FROM aws_sdk_serialization_fixtures() WHERE NOT match;
-----
-
-#===----------------------------------------------------------------------===#
 # dry_run: the signed request as a row, nothing sent
+#
+# Serializer parity with the AWS SDK's generated clients was proven in round 4 by
+# aws_sdk_serialization_fixtures(), which built all 43 control-plane operations through
+# BOTH the typed SDK clients (requests captured) and the interpreter and compared the
+# signed requests; the fixtures left with the SDK service libraries they compared
+# against. The dry_run cases below pin that proven serialization per protocol.
 #
 # Every case that asserts a full URL pins options.endpoint: endpoint resolution honors
 # AWS_ENDPOINT_URL_<SERVICE-ID> / AWS_ENDPOINT_URL (options.endpoint beats both, the
 # model's default endpoint comes last), so an unpinned assertion would change with the
 # ambient environment — e.g. the stub-harness env of scripts/aws_sdk_call_test/README.md.
-# Default-endpoint construction itself is covered by the fixtures above, which compare
-# against the SDK's own resolution under the same environment.
 #===----------------------------------------------------------------------===#
+
+# The query protocol: Action/Version + C2J list flattening in a form-encoded POST body.
+query IIII
+SELECT call_status.ok, call_request.method, call_request.url, call_request.body
+FROM aws_sdk_call('cloudformation create-stack',
+                  inputs := {StackName: 'stk', TemplateBody: 'AWSTemplateFormatVersion: 2010-09-09',
+                             Parameters: [{ParameterKey: 'k1', ParameterValue: 'v 1'}],
+                             Tags: [{Key: 'created-by', Value: 'duckdb-aws'}]},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://cloudformation.us-east-1.amazonaws.com'});
+----
+true	POST	https://cloudformation.us-east-1.amazonaws.com	Action=CreateStack&Parameters.member.1.ParameterKey=k1&Parameters.member.1.ParameterValue=v%201&StackName=stk&Tags.member.1.Key=created-by&Tags.member.1.Value=duckdb-aws&TemplateBody=AWSTemplateFormatVersion%3A%202010-09-09&Version=2010-05-15
+
+# The query protocol signs the form body and carries its content type.
+query II
+SELECT lower(call_request.headers['content-type']),
+       starts_with(call_request.headers['authorization'], 'AWS4-HMAC-SHA256')
+FROM aws_sdk_call('rds describe-db-instances', inputs := {DBInstanceIdentifier: 'db1'},
+                  options := {dry_run: true, region: 'eu-central-1', endpoint: 'https://rds.eu-central-1.amazonaws.com'});
+----
+application/x-www-form-urlencoded	true
+
+# rest-xml: the XML payload body (xmlNamespace, model-order members, wrapped TagSet list),
+# S3's always-present content type, the bare '?tagging' subresource key, the
+# crc64nvme request checksum of checksum-required operations, and virtual-host
+# addressing on the model's default endpoint.
+query IIII
+SELECT call_request.method, call_request.url, call_request.body, call_request.headers['x-amz-checksum-crc64nvme']
+FROM aws_sdk_call('s3 put-bucket-tagging',
+                  inputs := {Bucket: 'my-bucket', Tagging: {TagSet: [{Key: 'team', Value: 'data'}]}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+PUT	https://my-bucket.s3.us-east-1.amazonaws.com?tagging	<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>	oeojE6gV+GA=
+
+# rest-xml flattened request lists: Delete.Objects serializes as repeated <Object> elements.
+query II
+SELECT call_request.method, call_request.body
+FROM aws_sdk_call('s3 delete-objects',
+                  inputs := {Bucket: 'my-bucket', Delete: {Objects: [{Key: 'a'}, {Key: 'b', VersionId: 'v2'}], Quiet: true}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+POST	<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a</Key></Object><Object><Key>b</Key><VersionId>v2</VersionId></Object><Quiet>true</Quiet></Delete>
+
+# A dotted bucket name cannot ride the TLS wildcard, so it stays path-style; an endpoint
+# override is always path-style (what lets the stub harness serve S3 calls).
+query II
+SELECT call_request.url,
+       (SELECT call_request.url FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'plainbucket'},
+                                                  options := {dry_run: true, region: 'us-east-1', endpoint: 'http://127.0.0.1:18931'}))
+FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'dotted.bucket.name'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://s3.us-east-1.amazonaws.com/dotted.bucket.name	http://127.0.0.1:18931/plainbucket
 
 query IIIII
 SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body

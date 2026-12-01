@@ -51,9 +51,6 @@ static constexpr const char *NETWORK_VIA_DUCKDB_SETTING = "aws_network_calls_via
 //! factory can tell which DatabaseInstance an AWS client is being built for.
 static thread_local weak_ptr<DatabaseInstance> bound_instance;
 
-//! Set by AwsRequestCaptureScope: when non-null, SDK HTTP requests on this thread are
-//! captured here and answered with a fabricated response instead of being sent.
-static thread_local AwsCapturedRequest *capture_sink = nullptr;
 namespace {
 extern mutex fallback_db_mutex;
 extern weak_ptr<DatabaseInstance> fallback_db;
@@ -342,31 +339,6 @@ private:
 	weak_ptr<DatabaseInstance> db;
 };
 
-//! Records the request into the thread's capture sink and fabricates a 200 '{}' response.
-//! Serves AwsRequestCaptureScope; never touches the network.
-class CapturingHttpClient : public Aws::Http::HttpClient {
-public:
-	std::shared_ptr<Aws::Http::HttpResponse>
-	MakeRequest(const std::shared_ptr<Aws::Http::HttpRequest> &request, Aws::Utils::RateLimits::RateLimiterInterface *,
-	            Aws::Utils::RateLimits::RateLimiterInterface *) const override {
-		auto response = Aws::MakeShared<Aws::Http::Standard::StandardHttpResponse>("DuckDBAwsHttp", request);
-		if (capture_sink) {
-			capture_sink->captured = true;
-			capture_sink->method = Aws::Http::HttpMethodMapper::GetNameForHttpMethod(request->GetMethod());
-			capture_sink->url = request->GetUri().GetURIString(true).c_str();
-			capture_sink->headers.clear();
-			for (const auto &header : request->GetHeaders()) {
-				capture_sink->headers.emplace_back(header.first.c_str(), header.second.c_str());
-			}
-			capture_sink->body = ReadRequestBody(request);
-		}
-		response->SetResponseCode(Aws::Http::HttpResponseCode::OK);
-		response->AddHeader("content-type", "application/json");
-		response->GetResponseBody() << "{}";
-		return response;
-	}
-};
-
 class DuckDBAwsHttpClientFactory : public Aws::Http::HttpClientFactory {
 public:
 	DuckDBAwsHttpClientFactory() = default;
@@ -398,9 +370,6 @@ public:
 
 	std::shared_ptr<Aws::Http::HttpClient>
 	CreateHttpClient(const Aws::Client::ClientConfiguration &config) const override {
-		if (capture_sink) {
-			return Aws::MakeShared<CapturingHttpClient>("DuckDBAwsHttp");
-		}
 		auto resolved = ResolveInstance();
 #if AWS_HTTP_SDK_FALLBACK
 		auto db_instance = resolved.lock();
@@ -468,14 +437,6 @@ void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {
 	std::call_once(installed, [] {
 		Aws::Http::SetHttpClientFactory(Aws::MakeShared<DuckDBAwsHttpClientFactory>("DuckDBAwsHttp"));
 	});
-}
-
-AwsRequestCaptureScope::AwsRequestCaptureScope() : previous(capture_sink) {
-	capture_sink = &captured;
-}
-
-AwsRequestCaptureScope::~AwsRequestCaptureScope() {
-	capture_sink = previous;
 }
 
 AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url_p,

@@ -86,7 +86,8 @@ FROM aws_sdk_call('s3tables get-table-bucket',
 ----
 NotFoundException
 
-# ---- the typed functions both ways (aws_use_model_interpreter), live ----
+# ---- the typed functions, live (aws_use_model_interpreter is a deprecated no-op; the
+# interpreter is the only path since round 4) ----
 
 statement ok
 CREATE TABLE live_sdk_buckets AS FROM s3tables_table_buckets('{AWS_S3TABLES_REGION}');

@@ -70,18 +70,11 @@ build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
 # Weirdly we need to manually do this; otherwise, linking against
 # ${AWSSDK_LINK_LIBRARIES} fails for some reason
 find_package(ZLIB REQUIRED)
-find_package(
-  AWSSDK REQUIRED
-  COMPONENTS core
-             sso
-             sts
-             identity-management
-             rds
-             redshift
-             redshift-serverless
-             cloudformation
-             s3tables
-             s3)
+# Only the auth surface remains: credential providers
+# (sso/sts/identity-management) and core (SigV4 signer, JSON/URI/DateTime
+# utilities). Every service call goes through the model-driven interpreter
+# (docs/aws_sdk_call_replacements.md).
+find_package(AWSSDK REQUIRED COMPONENTS core sso sts identity-management)
 
 # Build static lib
 target_include_directories(${EXTENSION_NAME}

@@ -67,33 +67,4 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
                                          const vector<pair<string, string>> &headers, const string &body,
                                          idx_t timeout_seconds);
 
-//! A copy of an SDK-built HTTP request, captured instead of sent.
-struct AwsCapturedRequest {
-	bool captured = false;
-	string method;
-	string url;
-	vector<pair<string, string>> headers;
-	string body;
-};
-
-//! While in scope, AWS SDK HTTP requests made on this thread are captured into Captured() and
-//! answered with a fabricated 200 '{}' response instead of touching the network. The SDK client
-//! must be CONSTRUCTED inside the scope, since clients bind their HTTP client at construction.
-//! Test support for aws_sdk_call's serializer-parity fixtures.
-class AwsRequestCaptureScope {
-public:
-	AwsRequestCaptureScope();
-	~AwsRequestCaptureScope();
-	AwsRequestCaptureScope(const AwsRequestCaptureScope &) = delete;
-	AwsRequestCaptureScope &operator=(const AwsRequestCaptureScope &) = delete;
-
-	AwsCapturedRequest &Captured() {
-		return captured;
-	}
-
-private:
-	AwsCapturedRequest captured;
-	AwsCapturedRequest *previous;
-};
-
 } // namespace duckdb

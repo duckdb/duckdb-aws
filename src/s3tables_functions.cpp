@@ -13,38 +13,9 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
-#include <aws/core/utils/DateTime.h>
-#include <aws/s3tables/S3TablesClient.h>
-#include <aws/s3tables/model/CreateTableBucketRequest.h>
-#include <aws/s3tables/model/DeleteNamespaceRequest.h>
-#include <aws/s3tables/model/DeleteTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/DeleteTableBucketRequest.h>
-#include <aws/s3tables/model/DeleteTableRequest.h>
-#include <aws/s3tables/model/GetTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/GetTableBucketRequest.h>
-#include <aws/s3tables/model/GetTableMetadataLocationRequest.h>
-#include <aws/s3tables/model/ListNamespacesRequest.h>
-#include <aws/s3tables/model/ListTableBucketsRequest.h>
-#include <aws/s3tables/model/ListTablesRequest.h>
-#include <aws/s3tables/model/ListTagsForResourceRequest.h>
-#include <aws/s3tables/model/PutTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/TableBucketType.h>
-#include <aws/s3tables/model/TagResourceRequest.h>
-#include <aws/s3tables/model/TableType.h>
-
 namespace duckdb {
 
 namespace {
-
-//! See the identically-named helper in cloudformation_functions.cpp: copying by range is exact
-//! whether or not the SDK was built with USE_AWS_MEMORY_MANAGEMENT.
-string FromAws(const Aws::String &s) {
-	return {s.data(), s.size()};
-}
-
-string IsoTime(const Aws::Utils::DateTime &dt) {
-	return FromAws(dt.ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-}
 
 //===--------------------------------------------------------------------===//
 // Shared plumbing
@@ -107,42 +78,20 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> ResolveProvider(ClientContext
 	return CredentialsProviderFromSecret(entry->secret->Cast<KeyValueSecret>(), "S3Tables");
 }
 
-Aws::S3Tables::S3TablesClient MakeClient(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                         const string &region) {
-	auto cfg = BuildClientConfigWithCa();
-	cfg.region = region.c_str();
-	return Aws::S3Tables::S3TablesClient(provider, cfg);
-}
-
 //===--------------------------------------------------------------------===//
-// The two call paths (aws_use_model_interpreter)
+// The call path: the model-driven interpreter (AwsSdkCall)
 //
-// Every function here performs its service calls through an S3TablesCaller: with the
-// aws_use_model_interpreter setting on it carries the call through the model-driven
-// interpreter (AwsSdkCall, same signed requests - proven by aws_sdk_serialization_fixtures),
-// otherwise through the aws-sdk-cpp client, built lazily. docs/aws_sdk_call_replacements.md
-// maps every SDK call site to its interpreter form.
+// Every function here performs its service calls through an S3TablesCaller (same
+// signed requests as the aws-sdk-cpp client used to send - proven by the round-4
+// serialization fixtures); docs/aws_sdk_call_replacements.md maps every call site.
 //===--------------------------------------------------------------------===//
 
 struct S3TablesCaller {
 	DatabaseInstance &db;
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
 	string region;
-	//! Set = the interpreter path; the ops come from this model.
+	//! The ops come from this model.
 	shared_ptr<const AwsServiceModel> model;
-	//! SDK path only, built on first use.
-	unique_ptr<Aws::S3Tables::S3TablesClient> sdk_client;
-
-	bool Interpreted() const {
-		return model != nullptr;
-	}
-
-	Aws::S3Tables::S3TablesClient &Client() {
-		if (!sdk_client) {
-			sdk_client = make_uniq<Aws::S3Tables::S3TablesClient>(MakeClient(provider, region));
-		}
-		return *sdk_client;
-	}
 
 	//! One interpreter call, pagination followed; the status is the caller's to judge.
 	AwsCallResult TryCall(const char *operation, const Value &inputs) {
@@ -153,7 +102,7 @@ struct S3TablesCaller {
 		return AwsSdkCall::Execute(db, op, inputs, options, provider, region);
 	}
 
-	//! Same, failing with the typed functions' uniform error (the ThrowAwsError shape).
+	//! Same, failing with the typed functions' uniform error shape.
 	AwsCallResult Call(const char *operation, const Value &inputs) {
 		auto result = TryCall(operation, inputs);
 		if (!result.status.ok) {
@@ -164,7 +113,9 @@ struct S3TablesCaller {
 	}
 };
 
-//! The interpreter-path twin of JoinNamespace: a LIST(VARCHAR) Value joined with '.'.
+//! S3 Tables namespaces are a list in the API but single-level in the service today. Joining with
+//! '.' keeps one VARCHAR column that reads like the schema name it becomes once attached, and is
+//! what every other API here wants back as the `namespace` argument.
 string JoinNamespaceValue(const Value &list) {
 	if (list.IsNull()) {
 		return string();
@@ -182,22 +133,12 @@ Value ArnInput(const string &bucket_arn) {
 
 S3TablesCaller MakeCaller(ClientContext &context, const string &secret_name, const string &region) {
 	S3TablesCaller caller {DatabaseInstance::GetDatabase(context), ResolveProvider(context, secret_name), region,
-	                       nullptr, nullptr};
-	if (UseModelInterpreter(caller.db)) {
-		// Any op resolves the whole service model; individual ops come off it per call. The
-		// resolution honors aws_sdk_models_path like aws_sdk_call does - loudly, not silently.
-		caller.model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
-		WarnOnUserModelOverride(context, *caller.model);
-	}
+	                       nullptr};
+	// Any op resolves the whole service model; individual ops come off it per call. The
+	// resolution honors aws_sdk_models_path like aws_sdk_call does - loudly, not silently.
+	caller.model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
+	WarnOnUserModelOverride(context, *caller.model);
 	return caller;
-}
-
-//! Uniform "the AWS call failed" error. The exception name is kept because it is what distinguishes
-//! the cases callers act on (NotFoundException vs AccessDeniedException vs ConflictException).
-template <class OUTCOME>
-[[noreturn]] void ThrowAwsError(const char *call, const OUTCOME &outcome) {
-	const auto &err = outcome.GetError();
-	throw IOException("S3 Tables %s failed: %s - %s", call, FromAws(err.GetExceptionName()), FromAws(err.GetMessage()));
 }
 
 //! Read the optional `secret` named parameter shared by every function here.
@@ -217,17 +158,6 @@ bool BoolParam(TableFunctionBindInput &input, const char *key, bool default_valu
 		}
 	}
 	return default_value;
-}
-
-//! S3 Tables namespaces are a list in the API but single-level in the service today. Joining with
-//! '.' keeps one VARCHAR column that reads like the schema name it becomes once attached, and is
-//! what every other API here wants back as the `namespace` argument.
-string JoinNamespace(const Aws::Vector<Aws::String> &parts) {
-	vector<string> converted;
-	for (auto &p : parts) {
-		converted.push_back(FromAws(p));
-	}
-	return StringUtil::Join(converted, ".");
 }
 
 //===--------------------------------------------------------------------===//
@@ -257,55 +187,25 @@ void ListRegionTableBuckets(DatabaseInstance &db, const std::shared_ptr<Aws::Aut
 	// Scheduler threads do not inherit the caller's AwsInstanceBinding, so bind here; see the same in
 	// DescribeRegionStacks.
 	AwsInstanceBinding aws_binding(db);
-	S3TablesCaller caller {db, provider, region, std::move(model), nullptr};
-	if (caller.Interpreted()) {
-		auto result = caller.Call("ListTableBuckets", Value());
-		for (auto &page : result.pages) {
-			auto buckets = StructFieldByName(page, "tableBuckets");
-			if (buckets.IsNull()) {
-				continue;
-			}
-			for (auto &bucket : ListValue::GetChildren(buckets)) {
-				TableBucketRow row;
-				row.region = region;
-				row.arn = StructFieldString(bucket, "arn");
-				row.name = StructFieldString(bucket, "name");
-				row.owner_account_id = StructFieldString(bucket, "ownerAccountId");
-				row.table_bucket_id = StructFieldString(bucket, "tableBucketId");
-				row.type = StructFieldString(bucket, "type");
-				row.created_at = StructFieldIsoTime(bucket, "createdAt");
-				out.push_back(std::move(row));
-			}
+	S3TablesCaller caller {db, provider, region, std::move(model)};
+	auto result = caller.Call("ListTableBuckets", Value());
+	for (auto &page : result.pages) {
+		auto buckets = StructFieldByName(page, "tableBuckets");
+		if (buckets.IsNull()) {
+			continue;
 		}
-		return;
-	}
-	auto client = caller.Client();
-
-	Aws::String token;
-	do {
-		Aws::S3Tables::Model::ListTableBucketsRequest req;
-		if (!token.empty()) {
-			req.SetContinuationToken(token);
-		}
-		auto outcome = client.ListTableBuckets(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("ListTableBuckets", outcome);
-		}
-		const auto &res = outcome.GetResult();
-		for (const auto &bucket : res.GetTableBuckets()) {
+		for (auto &bucket : ListValue::GetChildren(buckets)) {
 			TableBucketRow row;
 			row.region = region;
-			row.arn = FromAws(bucket.GetArn());
-			row.name = FromAws(bucket.GetName());
-			row.owner_account_id = FromAws(bucket.GetOwnerAccountId());
-			row.table_bucket_id = FromAws(bucket.GetTableBucketId());
-			row.type =
-			    FromAws(Aws::S3Tables::Model::TableBucketTypeMapper::GetNameForTableBucketType(bucket.GetType()));
-			row.created_at = IsoTime(bucket.GetCreatedAt());
+			row.arn = StructFieldString(bucket, "arn");
+			row.name = StructFieldString(bucket, "name");
+			row.owner_account_id = StructFieldString(bucket, "ownerAccountId");
+			row.table_bucket_id = StructFieldString(bucket, "tableBucketId");
+			row.type = StructFieldString(bucket, "type");
+			row.created_at = StructFieldIsoTime(bucket, "createdAt");
 			out.push_back(std::move(row));
 		}
-		token = res.GetContinuationToken();
-	} while (!token.empty());
+	}
 }
 
 //! One region's listing as a scheduler task. It catches its own error instead of calling PushError,
@@ -420,11 +320,8 @@ void TableBucketsFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 		auto provider = ResolveProvider(context, data.secret_name);
 		// Resolved once (region-independent); passed into the per-region tasks, which have no
 		// ClientContext of their own to resolve through.
-		shared_ptr<const AwsServiceModel> model;
-		if (UseModelInterpreter(db)) {
-			model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
-			WarnOnUserModelOverride(context, *model);
-		}
+		auto model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
+		WarnOnUserModelOverride(context, *model);
 		if (data.throw_on_region_error) {
 			ListRegionTableBuckets(db, provider, model, data.regions[0], state.rows);
 		} else {
@@ -479,49 +376,22 @@ struct NamespaceRow {
 };
 
 void ListAllNamespaces(S3TablesCaller &caller, const string &bucket_arn, vector<NamespaceRow> &out) {
-	if (caller.Interpreted()) {
-		auto result = caller.Call("ListNamespaces", ArnInput(bucket_arn));
-		for (auto &page : result.pages) {
-			auto namespaces = StructFieldByName(page, "namespaces");
-			if (namespaces.IsNull()) {
-				continue;
-			}
-			for (auto &ns : ListValue::GetChildren(namespaces)) {
-				NamespaceRow row;
-				row.namespace_name = JoinNamespaceValue(StructFieldByName(ns, "namespace"));
-				row.namespace_id = StructFieldString(ns, "namespaceId");
-				row.created_at = StructFieldIsoTime(ns, "createdAt");
-				row.created_by = StructFieldString(ns, "createdBy");
-				row.owner_account_id = StructFieldString(ns, "ownerAccountId");
-				out.push_back(std::move(row));
-			}
+	auto result = caller.Call("ListNamespaces", ArnInput(bucket_arn));
+	for (auto &page : result.pages) {
+		auto namespaces = StructFieldByName(page, "namespaces");
+		if (namespaces.IsNull()) {
+			continue;
 		}
-		return;
-	}
-	auto &client = caller.Client();
-	Aws::String token;
-	do {
-		Aws::S3Tables::Model::ListNamespacesRequest req;
-		req.SetTableBucketARN(bucket_arn.c_str());
-		if (!token.empty()) {
-			req.SetContinuationToken(token);
-		}
-		auto outcome = client.ListNamespaces(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("ListNamespaces", outcome);
-		}
-		const auto &res = outcome.GetResult();
-		for (const auto &ns : res.GetNamespaces()) {
+		for (auto &ns : ListValue::GetChildren(namespaces)) {
 			NamespaceRow row;
-			row.namespace_name = JoinNamespace(ns.GetNamespace());
-			row.namespace_id = FromAws(ns.GetNamespaceId());
-			row.created_at = IsoTime(ns.GetCreatedAt());
-			row.created_by = FromAws(ns.GetCreatedBy());
-			row.owner_account_id = FromAws(ns.GetOwnerAccountId());
+			row.namespace_name = JoinNamespaceValue(StructFieldByName(ns, "namespace"));
+			row.namespace_id = StructFieldString(ns, "namespaceId");
+			row.created_at = StructFieldIsoTime(ns, "createdAt");
+			row.created_by = StructFieldString(ns, "createdBy");
+			row.owner_account_id = StructFieldString(ns, "ownerAccountId");
 			out.push_back(std::move(row));
 		}
-		token = res.GetContinuationToken();
-	} while (!token.empty());
+	}
 }
 
 struct ArnBindData : public TableFunctionData {
@@ -606,57 +476,26 @@ struct TableRow {
 };
 
 void ListNamespaceTables(S3TablesCaller &caller, const string &bucket_arn, const string &ns, vector<TableRow> &out) {
-	if (caller.Interpreted()) {
-		auto result =
-		    caller.Call("ListTables", Value::STRUCT({{"tableBucketARN", Value(bucket_arn)}, {"namespace", Value(ns)}}));
-		for (auto &page : result.pages) {
-			auto tables = StructFieldByName(page, "tables");
-			if (tables.IsNull()) {
-				continue;
-			}
-			for (auto &table : ListValue::GetChildren(tables)) {
-				TableRow row;
-				row.namespace_name = JoinNamespaceValue(StructFieldByName(table, "namespace"));
-				row.name = StructFieldString(table, "name");
-				row.type = StructFieldString(table, "type");
-				row.table_arn = StructFieldString(table, "tableARN");
-				row.created_at = StructFieldIsoTime(table, "createdAt");
-				row.modified_at = StructFieldIsoTime(table, "modifiedAt");
-				row.managed_by_service = StructFieldString(table, "managedByService");
-				row.namespace_id = StructFieldString(table, "namespaceId");
-				out.push_back(std::move(row));
-			}
+	auto result =
+	    caller.Call("ListTables", Value::STRUCT({{"tableBucketARN", Value(bucket_arn)}, {"namespace", Value(ns)}}));
+	for (auto &page : result.pages) {
+		auto tables = StructFieldByName(page, "tables");
+		if (tables.IsNull()) {
+			continue;
 		}
-		return;
-	}
-	auto &client = caller.Client();
-	Aws::String token;
-	do {
-		Aws::S3Tables::Model::ListTablesRequest req;
-		req.SetTableBucketARN(bucket_arn.c_str());
-		req.SetNamespace(ns.c_str());
-		if (!token.empty()) {
-			req.SetContinuationToken(token);
-		}
-		auto outcome = client.ListTables(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("ListTables", outcome);
-		}
-		const auto &res = outcome.GetResult();
-		for (const auto &table : res.GetTables()) {
+		for (auto &table : ListValue::GetChildren(tables)) {
 			TableRow row;
-			row.namespace_name = JoinNamespace(table.GetNamespace());
-			row.name = FromAws(table.GetName());
-			row.type = FromAws(Aws::S3Tables::Model::TableTypeMapper::GetNameForTableType(table.GetType()));
-			row.table_arn = FromAws(table.GetTableARN());
-			row.created_at = IsoTime(table.GetCreatedAt());
-			row.modified_at = IsoTime(table.GetModifiedAt());
-			row.managed_by_service = FromAws(table.GetManagedByService());
-			row.namespace_id = FromAws(table.GetNamespaceId());
+			row.namespace_name = JoinNamespaceValue(StructFieldByName(table, "namespace"));
+			row.name = StructFieldString(table, "name");
+			row.type = StructFieldString(table, "type");
+			row.table_arn = StructFieldString(table, "tableARN");
+			row.created_at = StructFieldIsoTime(table, "createdAt");
+			row.modified_at = StructFieldIsoTime(table, "modifiedAt");
+			row.managed_by_service = StructFieldString(table, "managedByService");
+			row.namespace_id = StructFieldString(table, "namespaceId");
 			out.push_back(std::move(row));
 		}
-		token = res.GetContinuationToken();
-	} while (!token.empty());
+	}
 }
 
 //! Every table in the bucket, or just one namespace's when `ns_filter` is set.
@@ -850,42 +689,25 @@ void CreateBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 	auto caller = MakeCaller(context, data.secret_name, data.region);
 	// Provenance, so a bucket can say what made it long after this instance is gone — the
 	// external-resource manager's own view of "managed" is in-memory and dies with the process.
-	// Caller-supplied tags win, so a recipe can stamp its own resource-type tag. (std::map on
-	// both paths: the SDK request holds an Aws::Map with the same override rule.)
+	// Caller-supplied tags win, so a recipe can stamp its own resource-type tag.
 	std::map<string, string> tags;
 	tags["created-by"] = "duckdb";
 	tags["duckdb-version"] = DuckDB::LibraryVersion();
 	for (auto &tag : data.tags) {
 		tags[tag.first] = tag.second;
 	}
-	if (caller.Interpreted()) {
-		vector<Value> keys;
-		vector<Value> values;
-		for (auto &tag : tags) {
-			keys.emplace_back(tag.first);
-			values.emplace_back(tag.second);
-		}
-		child_list_t<Value> inputs;
-		inputs.emplace_back("name", Value(data.name));
-		inputs.emplace_back("tags",
-		                    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)));
-		auto result = caller.Call("CreateTableBucket", Value::STRUCT(std::move(inputs)));
-		arn = StructFieldString(result.output, "arn");
-	} else {
-		auto &client = caller.Client();
-		Aws::S3Tables::Model::CreateTableBucketRequest req;
-		req.SetName(data.name.c_str());
-		Aws::Map<Aws::String, Aws::String> sdk_tags;
-		for (auto &tag : tags) {
-			sdk_tags[tag.first.c_str()] = tag.second.c_str();
-		}
-		req.SetTags(sdk_tags);
-		auto outcome = client.CreateTableBucket(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("CreateTableBucket", outcome);
-		}
-		arn = FromAws(outcome.GetResult().GetArn());
+	vector<Value> keys;
+	vector<Value> values;
+	for (auto &tag : tags) {
+		keys.emplace_back(tag.first);
+		values.emplace_back(tag.second);
 	}
+	child_list_t<Value> inputs;
+	inputs.emplace_back("name", Value(data.name));
+	inputs.emplace_back("tags",
+	                    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)));
+	auto result = caller.Call("CreateTableBucket", Value::STRUCT(std::move(inputs)));
+	arn = StructFieldString(result.output, "arn");
 
 	output.data[0].Append(HandleForArn(arn));
 	output.data[1].Append(Value(arn));
@@ -944,35 +766,14 @@ void GetBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChunk 
 		return;
 	}
 	auto caller = MakeCaller(context, data.secret_name, data.arn.region);
-	if (caller.Interpreted()) {
-		auto result = caller.Call("GetTableBucket", ArnInput(data.arn.raw));
-		output.data[0].Append(Value(StructFieldString(result.output, "arn")));
-		output.data[1].Append(Value(StructFieldString(result.output, "name")));
-		output.data[2].Append(Value(data.arn.region));
-		output.data[3].Append(Value(StructFieldString(result.output, "ownerAccountId")));
-		output.data[4].Append(Value(StructFieldString(result.output, "tableBucketId")));
-		output.data[5].Append(Value(StructFieldString(result.output, "type")));
-		output.data[6].Append(Value(StructFieldIsoTime(result.output, "createdAt")));
-		output.CheckCardinality(1);
-		state.done = true;
-		return;
-	}
-	auto &client = caller.Client();
-	Aws::S3Tables::Model::GetTableBucketRequest req;
-	req.SetTableBucketARN(data.arn.raw.c_str());
-	auto outcome = client.GetTableBucket(req);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("GetTableBucket", outcome);
-	}
-	const auto &res = outcome.GetResult();
-	output.data[0].Append(Value(FromAws(res.GetArn())));
-	output.data[1].Append(Value(FromAws(res.GetName())));
+	auto result = caller.Call("GetTableBucket", ArnInput(data.arn.raw));
+	output.data[0].Append(Value(StructFieldString(result.output, "arn")));
+	output.data[1].Append(Value(StructFieldString(result.output, "name")));
 	output.data[2].Append(Value(data.arn.region));
-	output.data[3].Append(Value(FromAws(res.GetOwnerAccountId())));
-	output.data[4].Append(Value(FromAws(res.GetTableBucketId())));
-	output.data[5].Append(
-	    Value(FromAws(Aws::S3Tables::Model::TableBucketTypeMapper::GetNameForTableBucketType(res.GetType()))));
-	output.data[6].Append(Value(IsoTime(res.GetCreatedAt())));
+	output.data[3].Append(Value(StructFieldString(result.output, "ownerAccountId")));
+	output.data[4].Append(Value(StructFieldString(result.output, "tableBucketId")));
+	output.data[5].Append(Value(StructFieldString(result.output, "type")));
+	output.data[6].Append(Value(StructFieldIsoTime(result.output, "createdAt")));
 	output.CheckCardinality(1);
 	state.done = true;
 }
@@ -1028,28 +829,12 @@ void MetadataLocationFun(ClientContext &context, TableFunctionInput &data_p, Dat
 	string metadata_location;
 	string warehouse_location;
 	string version_token;
-	if (caller.Interpreted()) {
-		auto result = caller.Call("GetTableMetadataLocation", Value::STRUCT({{"tableBucketARN", Value(data.arn.raw)},
-		                                                                     {"namespace", Value(data.namespace_name)},
-		                                                                     {"name", Value(data.name)}}));
-		metadata_location = StructFieldString(result.output, "metadataLocation");
-		warehouse_location = StructFieldString(result.output, "warehouseLocation");
-		version_token = StructFieldString(result.output, "versionToken");
-	} else {
-		auto &client = caller.Client();
-		Aws::S3Tables::Model::GetTableMetadataLocationRequest req;
-		req.SetTableBucketARN(data.arn.raw.c_str());
-		req.SetNamespace(data.namespace_name.c_str());
-		req.SetName(data.name.c_str());
-		auto outcome = client.GetTableMetadataLocation(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("GetTableMetadataLocation", outcome);
-		}
-		const auto &res = outcome.GetResult();
-		metadata_location = FromAws(res.GetMetadataLocation());
-		warehouse_location = FromAws(res.GetWarehouseLocation());
-		version_token = FromAws(res.GetVersionToken());
-	}
+	auto result = caller.Call("GetTableMetadataLocation", Value::STRUCT({{"tableBucketARN", Value(data.arn.raw)},
+	                                                                     {"namespace", Value(data.namespace_name)},
+	                                                                     {"name", Value(data.name)}}));
+	metadata_location = StructFieldString(result.output, "metadataLocation");
+	warehouse_location = StructFieldString(result.output, "warehouseLocation");
+	version_token = StructFieldString(result.output, "versionToken");
 	output.data[0].Append(metadata_location.empty() ? Value() : Value(metadata_location));
 	output.data[1].Append(Value(warehouse_location));
 	output.data[2].Append(Value(version_token));
@@ -1097,26 +882,12 @@ void TagsFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outp
 
 	if (!state.ran) {
 		auto caller = MakeCaller(context, data.secret_name, data.arn.region);
-		if (caller.Interpreted()) {
-			auto result = caller.Call("ListTagsForResource", Value::STRUCT({{"resourceArn", Value(data.arn.raw)}}));
-			auto tags = StructFieldByName(result.output, "tags");
-			if (!tags.IsNull()) {
-				for (auto &entry : MapValue::GetChildren(tags)) {
-					auto &kv = StructValue::GetChildren(entry);
-					state.rows.emplace_back(StringValue::Get(kv[0]),
-					                        kv[1].IsNull() ? string() : StringValue::Get(kv[1]));
-				}
-			}
-		} else {
-			auto &client = caller.Client();
-			Aws::S3Tables::Model::ListTagsForResourceRequest req;
-			req.SetResourceArn(data.arn.raw.c_str());
-			auto outcome = client.ListTagsForResource(req);
-			if (!outcome.IsSuccess()) {
-				ThrowAwsError("ListTagsForResource", outcome);
-			}
-			for (const auto &tag : outcome.GetResult().GetTags()) {
-				state.rows.emplace_back(FromAws(tag.first), FromAws(tag.second));
+		auto result = caller.Call("ListTagsForResource", Value::STRUCT({{"resourceArn", Value(data.arn.raw)}}));
+		auto tags = StructFieldByName(result.output, "tags");
+		if (!tags.IsNull()) {
+			for (auto &entry : MapValue::GetChildren(tags)) {
+				auto &kv = StructValue::GetChildren(entry);
+				state.rows.emplace_back(StringValue::Get(kv[0]), kv[1].IsNull() ? string() : StringValue::Get(kv[1]));
 			}
 		}
 		state.ran = true;
@@ -1192,40 +963,20 @@ string SealPolicy(const TableBucketArn &arn) {
 //! True when the bucket has no resource policy (so ours can be installed without clobbering one).
 //! A NotFoundException is the "no policy" answer, not an error.
 bool HasBucketPolicy(S3TablesCaller &caller, const string &bucket_arn) {
-	if (caller.Interpreted()) {
-		auto result = caller.TryCall("GetTableBucketPolicy", ArnInput(bucket_arn));
-		if (result.status.ok) {
-			return true;
-		}
-		if (StringUtil::Contains(result.status.error_code, "NotFound")) {
-			return false;
-		}
-		throw IOException("S3 Tables GetTableBucketPolicy failed: %s - %s", result.status.error_code,
-		                  result.status.error_message);
-	}
-	auto &client = caller.Client();
-	Aws::S3Tables::Model::GetTableBucketPolicyRequest req;
-	req.SetTableBucketARN(bucket_arn.c_str());
-	auto outcome = client.GetTableBucketPolicy(req);
-	if (outcome.IsSuccess()) {
+	auto result = caller.TryCall("GetTableBucketPolicy", ArnInput(bucket_arn));
+	if (result.status.ok) {
 		return true;
 	}
-	auto name = FromAws(outcome.GetError().GetExceptionName());
-	if (StringUtil::Contains(name, "NotFound")) {
+	if (StringUtil::Contains(result.status.error_code, "NotFound")) {
 		return false;
 	}
-	ThrowAwsError("GetTableBucketPolicy", outcome);
+	throw IOException("S3 Tables GetTableBucketPolicy failed: %s - %s", result.status.error_code,
+	                  result.status.error_message);
 }
 
 //! Best-effort removal of our own teardown seal, so a surviving bucket is left as found.
 void UnsealBucket(S3TablesCaller &caller, const string &bucket_arn) {
-	if (caller.Interpreted()) {
-		caller.TryCall("DeleteTableBucketPolicy", ArnInput(bucket_arn));
-		return;
-	}
-	Aws::S3Tables::Model::DeleteTableBucketPolicyRequest unseal;
-	unseal.SetTableBucketARN(bucket_arn.c_str());
-	caller.Client().DeleteTableBucketPolicy(unseal);
+	caller.TryCall("DeleteTableBucketPolicy", ArnInput(bucket_arn));
 }
 
 struct DeleteBucketBindData : public TableFunctionData {
@@ -1286,34 +1037,13 @@ void EmptyTableBucket(S3TablesCaller &caller, const TableBucketArn &arn, idx_t &
 		vector<TableRow> tables;
 		ListNamespaceTables(caller, arn.raw, ns.namespace_name, tables);
 		for (auto &table : tables) {
-			if (caller.Interpreted()) {
-				caller.Call("DeleteTable", Value::STRUCT({{"tableBucketARN", Value(arn.raw)},
-				                                          {"namespace", Value(ns.namespace_name)},
-				                                          {"name", Value(table.name)}}));
-			} else {
-				Aws::S3Tables::Model::DeleteTableRequest req;
-				req.SetTableBucketARN(arn.raw.c_str());
-				req.SetNamespace(ns.namespace_name.c_str());
-				req.SetName(table.name.c_str());
-				auto outcome = caller.Client().DeleteTable(req);
-				if (!outcome.IsSuccess()) {
-					ThrowAwsError("DeleteTable", outcome);
-				}
-			}
+			caller.Call("DeleteTable", Value::STRUCT({{"tableBucketARN", Value(arn.raw)},
+			                                          {"namespace", Value(ns.namespace_name)},
+			                                          {"name", Value(table.name)}}));
 			deleted_tables++;
 		}
-		if (caller.Interpreted()) {
-			caller.Call("DeleteNamespace",
-			            Value::STRUCT({{"tableBucketARN", Value(arn.raw)}, {"namespace", Value(ns.namespace_name)}}));
-		} else {
-			Aws::S3Tables::Model::DeleteNamespaceRequest req;
-			req.SetTableBucketARN(arn.raw.c_str());
-			req.SetNamespace(ns.namespace_name.c_str());
-			auto outcome = caller.Client().DeleteNamespace(req);
-			if (!outcome.IsSuccess()) {
-				ThrowAwsError("DeleteNamespace", outcome);
-			}
-		}
+		caller.Call("DeleteNamespace",
+		            Value::STRUCT({{"tableBucketARN", Value(arn.raw)}, {"namespace", Value(ns.namespace_name)}}));
 		deleted_namespaces++;
 	}
 }
@@ -1361,28 +1091,17 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 			if (HasBucketPolicy(caller, data.arn.raw)) {
 				warning = "table bucket already has a resource policy, so it was not sealed: a concurrent writer "
 				          "could add a table while it is being emptied";
-			} else if (caller.Interpreted()) {
+			} else {
 				auto result = caller.TryCall("PutTableBucketPolicy",
 				                             Value::STRUCT({{"tableBucketARN", Value(data.arn.raw)},
 				                                            {"resourcePolicy", Value(SealPolicy(data.arn))}}));
 				if (result.status.ok) {
 					sealed = true;
 				} else {
-					warning =
-					    "could not seal the table bucket (" + result.status.error_code + "): emptying it unsealed";
-				}
-			} else {
-				Aws::S3Tables::Model::PutTableBucketPolicyRequest req;
-				req.SetTableBucketARN(data.arn.raw.c_str());
-				req.SetResourcePolicy(SealPolicy(data.arn).c_str());
-				auto outcome = caller.Client().PutTableBucketPolicy(req);
-				if (outcome.IsSuccess()) {
-					sealed = true;
-				} else {
 					// The seal is an optimisation, not a correctness requirement: without it the
 					// cascade still empties the bucket, it just races a concurrent writer.
-					warning = "could not seal the table bucket (" + FromAws(outcome.GetError().GetExceptionName()) +
-					          "): emptying it unsealed";
+					warning =
+					    "could not seal the table bucket (" + result.status.error_code + "): emptying it unsealed";
 				}
 			}
 		}
@@ -1397,25 +1116,13 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 		}
 	}
 
-	if (caller.Interpreted()) {
-		auto result = caller.TryCall("DeleteTableBucket", ArnInput(data.arn.raw));
-		if (!result.status.ok) {
-			if (sealed) {
-				UnsealBucket(caller, data.arn.raw);
-			}
-			throw IOException("S3 Tables DeleteTableBucket failed: %s - %s", result.status.error_code,
-			                  result.status.error_message);
+	auto result = caller.TryCall("DeleteTableBucket", ArnInput(data.arn.raw));
+	if (!result.status.ok) {
+		if (sealed) {
+			UnsealBucket(caller, data.arn.raw);
 		}
-	} else {
-		Aws::S3Tables::Model::DeleteTableBucketRequest req;
-		req.SetTableBucketARN(data.arn.raw.c_str());
-		auto outcome = caller.Client().DeleteTableBucket(req);
-		if (!outcome.IsSuccess()) {
-			if (sealed) {
-				UnsealBucket(caller, data.arn.raw);
-			}
-			ThrowAwsError("DeleteTableBucket", outcome);
-		}
+		throw IOException("S3 Tables DeleteTableBucket failed: %s - %s", result.status.error_code,
+		                  result.status.error_message);
 	}
 
 	output.data[0].Append(Value("deleted"));

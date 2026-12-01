@@ -8,33 +8,15 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/database.hpp"
 
-#include <aws/redshift-serverless/RedshiftServerlessClient.h>
-#include <aws/redshift-serverless/model/GetCredentialsRequest.h>
-#include <aws/redshift-serverless/model/GetNamespaceRequest.h>
-#include <aws/redshift-serverless/model/ListNamespacesRequest.h>
-#include <aws/redshift-serverless/model/ListWorkgroupsRequest.h>
-
 namespace duckdb {
 
 namespace {
 
-using RedshiftServerlessClient = Aws::RedshiftServerless::RedshiftServerlessClient;
-using Namespace = Aws::RedshiftServerless::Model::Namespace;
-using Workgroup = Aws::RedshiftServerless::Model::Workgroup;
-
-RedshiftServerlessClient MakeClient(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                    const string &region) {
-	Aws::Client::ClientConfiguration config = BuildClientConfigWithCa();
-	config.region = region;
-	return RedshiftServerlessClient(provider, config);
-}
-
 //===--------------------------------------------------------------------===//
-// The two call paths (aws_use_model_interpreter)
+// The call path: the model-driven interpreter (AwsSdkCall)
 //
-// With the setting on, every lookup here goes through the model-driven interpreter
-// (AwsSdkCall; same signed requests, proven by aws_sdk_serialization_fixtures) instead of
-// the aws-sdk-cpp client. The SDK path and its exact error messages stay as they were.
+// Every lookup here goes through the interpreter (same signed requests as the
+// aws-sdk-cpp client used to send - proven by the round-4 serialization fixtures);
 // docs/aws_sdk_call_replacements.md maps each call site.
 //===--------------------------------------------------------------------===//
 
@@ -59,12 +41,7 @@ struct ServerlessCaller {
 	DatabaseInstance &db;
 	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
 	string region;
-	//! Set = the interpreter path.
 	shared_ptr<const AwsServiceModel> model;
-
-	bool Interpreted() const {
-		return model != nullptr;
-	}
 
 	//! One interpreter call, pagination followed; each site composes its own error from the status.
 	AwsCallResult TryCall(const char *operation, const Value &inputs) const {
@@ -79,10 +56,8 @@ struct ServerlessCaller {
 ServerlessCaller MakeCaller(ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
                             const string &region) {
 	ServerlessCaller caller {DatabaseInstance::GetDatabase(context), provider, region, nullptr};
-	if (UseModelInterpreter(caller.db)) {
-		caller.model = AwsSdkCall::Resolve(context, "redshift-serverless list-workgroups").model;
-		WarnOnUserModelOverride(context, *caller.model);
-	}
+	caller.model = AwsSdkCall::Resolve(context, "redshift-serverless list-workgroups").model;
+	WarnOnUserModelOverride(context, *caller.model);
 	return caller;
 }
 
@@ -92,15 +67,6 @@ NamespaceInfo NamespaceFromValue(const Value &ns) {
 	info.arn = StructFieldString(ns, "namespaceArn");
 	info.id = StructFieldString(ns, "namespaceId");
 	info.db_name = StructFieldString(ns, "dbName");
-	return info;
-}
-
-NamespaceInfo NamespaceFromSdk(const Namespace &ns) {
-	NamespaceInfo info;
-	info.name = string(ns.GetNamespaceName().c_str());
-	info.arn = string(ns.GetNamespaceArn().c_str());
-	info.id = string(ns.GetNamespaceId().c_str());
-	info.db_name = string(ns.GetDbName().c_str());
 	return info;
 }
 
@@ -114,17 +80,6 @@ WorkgroupInfo WorkgroupFromValue(const Value &wg) {
 	info.endpoint_address = StructFieldString(endpoint, "address");
 	auto port = StructFieldByName(endpoint, "port");
 	info.endpoint_port = port.IsNull() ? 0 : port.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>();
-	return info;
-}
-
-WorkgroupInfo WorkgroupFromSdk(const Workgroup &wg) {
-	WorkgroupInfo info;
-	info.name = string(wg.GetWorkgroupName().c_str());
-	info.arn = string(wg.GetWorkgroupArn().c_str());
-	info.id = string(wg.GetWorkgroupId().c_str());
-	info.namespace_name = string(wg.GetNamespaceName().c_str());
-	info.endpoint_address = string(wg.GetEndpoint().GetAddress().c_str());
-	info.endpoint_port = wg.GetEndpoint().GetPort();
 	return info;
 }
 
@@ -149,39 +104,19 @@ void RequireOwnedBy(const string &account_id, const string &resource_arn, const 
 //! Every namespace the account has in the region, on either path.
 vector<NamespaceInfo> ListAllNamespaces(const ServerlessCaller &caller, const char *error_context) {
 	vector<NamespaceInfo> result;
-	if (caller.Interpreted()) {
-		auto call = caller.TryCall("ListNamespaces", Value());
-		if (!call.status.ok) {
-			throw InvalidConfigurationException("ListNamespaces failed while resolving %s: %s", error_context,
-			                                    call.status.error_message);
-		}
-		for (auto &page : call.pages) {
-			auto namespaces = StructFieldByName(page, "namespaces");
-			if (namespaces.IsNull()) {
-				continue;
-			}
-			for (auto &ns : ListValue::GetChildren(namespaces)) {
-				result.push_back(NamespaceFromValue(ns));
-			}
-		}
-		return result;
+	auto call = caller.TryCall("ListNamespaces", Value());
+	if (!call.status.ok) {
+		throw InvalidConfigurationException("ListNamespaces failed while resolving %s: %s", error_context,
+		                                    call.status.error_message);
 	}
-	auto client = MakeClient(caller.provider, caller.region);
-	Aws::RedshiftServerless::Model::ListNamespacesRequest request;
-	while (true) {
-		auto outcome = client.ListNamespaces(request);
-		if (!outcome.IsSuccess()) {
-			throw InvalidConfigurationException("ListNamespaces failed while resolving %s: %s", error_context,
-			                                    string(outcome.GetError().GetMessage().c_str()));
+	for (auto &page : call.pages) {
+		auto namespaces = StructFieldByName(page, "namespaces");
+		if (namespaces.IsNull()) {
+			continue;
 		}
-		for (const auto &namespace_info : outcome.GetResult().GetNamespaces()) {
-			result.push_back(NamespaceFromSdk(namespace_info));
+		for (auto &ns : ListValue::GetChildren(namespaces)) {
+			result.push_back(NamespaceFromValue(ns));
 		}
-		auto next_token = outcome.GetResult().GetNextToken();
-		if (next_token.empty()) {
-			break;
-		}
-		request.SetNextToken(next_token);
 	}
 	return result;
 }
@@ -189,39 +124,19 @@ vector<NamespaceInfo> ListAllNamespaces(const ServerlessCaller &caller, const ch
 //! Every workgroup the account has in the region, on either path.
 vector<WorkgroupInfo> ListAllWorkgroups(const ServerlessCaller &caller, const char *error_context) {
 	vector<WorkgroupInfo> result;
-	if (caller.Interpreted()) {
-		auto call = caller.TryCall("ListWorkgroups", Value());
-		if (!call.status.ok) {
-			throw InvalidConfigurationException("ListWorkgroups failed while resolving %s: %s", error_context,
-			                                    call.status.error_message);
-		}
-		for (auto &page : call.pages) {
-			auto workgroups = StructFieldByName(page, "workgroups");
-			if (workgroups.IsNull()) {
-				continue;
-			}
-			for (auto &wg : ListValue::GetChildren(workgroups)) {
-				result.push_back(WorkgroupFromValue(wg));
-			}
-		}
-		return result;
+	auto call = caller.TryCall("ListWorkgroups", Value());
+	if (!call.status.ok) {
+		throw InvalidConfigurationException("ListWorkgroups failed while resolving %s: %s", error_context,
+		                                    call.status.error_message);
 	}
-	auto client = MakeClient(caller.provider, caller.region);
-	Aws::RedshiftServerless::Model::ListWorkgroupsRequest request;
-	while (true) {
-		auto outcome = client.ListWorkgroups(request);
-		if (!outcome.IsSuccess()) {
-			throw InvalidConfigurationException("ListWorkgroups failed while resolving %s: %s", error_context,
-			                                    string(outcome.GetError().GetMessage().c_str()));
+	for (auto &page : call.pages) {
+		auto workgroups = StructFieldByName(page, "workgroups");
+		if (workgroups.IsNull()) {
+			continue;
 		}
-		for (const auto &workgroup : outcome.GetResult().GetWorkgroups()) {
-			result.push_back(WorkgroupFromSdk(workgroup));
+		for (auto &wg : ListValue::GetChildren(workgroups)) {
+			result.push_back(WorkgroupFromValue(wg));
 		}
-		auto next_token = outcome.GetResult().GetNextToken();
-		if (next_token.empty()) {
-			break;
-		}
-		request.SetNextToken(next_token);
 	}
 	return result;
 }
@@ -241,25 +156,13 @@ NamespaceInfo FindNamespaceById(const ServerlessCaller &caller, const string &ac
 }
 
 NamespaceInfo GetNamespaceByName(const ServerlessCaller &caller, const string &namespace_name) {
-	if (caller.Interpreted()) {
-		auto call = caller.TryCall("GetNamespace", Value::STRUCT({{"namespaceName", Value(namespace_name)}}));
-		if (!call.status.ok) {
-			throw InvalidConfigurationException(
-			    "GetNamespace failed for Redshift Serverless namespace '%s' in region '%s': %s", namespace_name,
-			    caller.region, call.status.error_message);
-		}
-		return NamespaceFromValue(StructFieldByName(call.output, "namespace"));
-	}
-	auto client = MakeClient(caller.provider, caller.region);
-	Aws::RedshiftServerless::Model::GetNamespaceRequest request;
-	request.SetNamespaceName(namespace_name.c_str());
-	auto outcome = client.GetNamespace(request);
-	if (!outcome.IsSuccess()) {
+	auto call = caller.TryCall("GetNamespace", Value::STRUCT({{"namespaceName", Value(namespace_name)}}));
+	if (!call.status.ok) {
 		throw InvalidConfigurationException(
 		    "GetNamespace failed for Redshift Serverless namespace '%s' in region '%s': %s", namespace_name,
-		    caller.region, string(outcome.GetError().GetMessage().c_str()));
+		    caller.region, call.status.error_message);
 	}
-	return NamespaceFromSdk(outcome.GetResult().GetNamespace());
+	return NamespaceFromValue(StructFieldByName(call.output, "namespace"));
 }
 
 WorkgroupInfo FindWorkgroupById(const ServerlessCaller &caller, const string &account_id, const string &resource_id) {
@@ -323,48 +226,23 @@ RedshiftIamCredentials RedshiftServerless::GetCredentials(
     ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
     const string &workgroup_name, const string &db_name, const string &region, int duration_seconds) {
 	auto caller = MakeCaller(context, provider, region);
-	if (caller.Interpreted()) {
-		child_list_t<Value> inputs;
-		inputs.emplace_back("workgroupName", Value(workgroup_name));
-		if (!db_name.empty()) {
-			inputs.emplace_back("dbName", Value(db_name));
-		}
-		if (duration_seconds > 0) {
-			inputs.emplace_back("durationSeconds", Value::INTEGER(duration_seconds));
-		}
-		auto call = caller.TryCall("GetCredentials", Value::STRUCT(std::move(inputs)));
-		if (!call.status.ok) {
-			throw InvalidConfigurationException("GetCredentials failed for Redshift Serverless workgroup '%s': %s",
-			                                    workgroup_name, call.status.error_message);
-		}
-		RedshiftIamCredentials credentials;
-		credentials.db_user = StructFieldString(call.output, "dbUser");
-		credentials.db_password = StructFieldString(call.output, "dbPassword");
-		credentials.expiration = StructFieldIsoTime(call.output, "expiration");
-		return credentials;
-	}
-
-	auto client = MakeClient(provider, region);
-	Aws::RedshiftServerless::Model::GetCredentialsRequest request;
-	request.SetWorkgroupName(workgroup_name.c_str());
+	child_list_t<Value> inputs;
+	inputs.emplace_back("workgroupName", Value(workgroup_name));
 	if (!db_name.empty()) {
-		request.SetDbName(db_name.c_str());
+		inputs.emplace_back("dbName", Value(db_name));
 	}
 	if (duration_seconds > 0) {
-		request.SetDurationSeconds(duration_seconds);
+		inputs.emplace_back("durationSeconds", Value::INTEGER(duration_seconds));
 	}
-
-	auto outcome = client.GetCredentials(request);
-	if (!outcome.IsSuccess()) {
+	auto call = caller.TryCall("GetCredentials", Value::STRUCT(std::move(inputs)));
+	if (!call.status.ok) {
 		throw InvalidConfigurationException("GetCredentials failed for Redshift Serverless workgroup '%s': %s",
-		                                    workgroup_name, string(outcome.GetError().GetMessage().c_str()));
+		                                    workgroup_name, call.status.error_message);
 	}
-
-	const auto &result = outcome.GetResult();
 	RedshiftIamCredentials credentials;
-	credentials.db_user = string(result.GetDbUser().c_str());
-	credentials.db_password = string(result.GetDbPassword().c_str());
-	credentials.expiration = string(result.GetExpiration().ToGmtString(Aws::Utils::DateFormat::ISO_8601).c_str());
+	credentials.db_user = StructFieldString(call.output, "dbUser");
+	credentials.db_password = StructFieldString(call.output, "dbPassword");
+	credentials.expiration = StructFieldIsoTime(call.output, "expiration");
 	return credentials;
 }
 
