@@ -1,6 +1,6 @@
 #include "aws_sdk_call_functions.hpp"
 
-#include "aws_http_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "aws_sdk_interpreter.hpp"
 #include "utils/utils.hpp"
 
@@ -39,7 +39,7 @@ struct AwsSdkCallBindData : public TableFunctionData {
 	AwsSdkOp op;
 	//! The validated input tree, serialized (JsonValue is not copy-cheap; the text is)
 	string inputs_json;
-	AwsSdkCallOptions options;
+	AwsCallOptions options;
 	bool variant_mode = false;
 	//! Set when the operation has a supported paginator and options.paginate is on
 	optional_ptr<const AwsPaginator> paginator;
@@ -77,12 +77,13 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	auto inputs_value = NamedParam(input, "inputs");
 	result->inputs_json = FromAws(NormalizeAwsSdkInputs(model, operation, inputs_value).View().WriteCompact());
 
-	auto output_value = NamedParam(input, "output");
+	auto output_value = NamedParam(input, "output_format");
 	string output_mode = "columns";
 	if (!output_value.IsNull()) {
 		output_mode = StringUtil::Lower(StringValue::Get(output_value));
 		if (output_mode != "columns" && output_mode != "variant") {
-			throw InvalidInputException("aws_sdk_call: output must be 'columns' or 'variant', got '%s'", output_mode);
+			throw InvalidInputException("aws_sdk_call: output_format must be 'columns' or 'variant', got '%s'",
+			                            output_mode);
 		}
 	}
 	result->variant_mode = output_mode == "variant";
@@ -176,161 +177,138 @@ unique_ptr<GlobalTableFunctionState> AwsSdkCallInit(ClientContext &, TableFuncti
 }
 
 //! The JSON object the variant/status tree embeds as 'call_status'.
-JsonValue CallStatusJson(const AwsSdkCallResult &result) {
-	JsonValue status;
-	status.WithBool("ok", result.ok);
-	if (result.http_status >= 0) {
-		status.WithInteger("http_status", result.http_status);
+JsonValue CallStatusJson(const AwsCallStatus &status) {
+	JsonValue json;
+	json.WithBool("ok", status.ok);
+	if (status.http_status >= 0) {
+		json.WithInteger("http_status", status.http_status);
 	}
-	if (!result.error_code.empty()) {
-		status.WithString("code", ToAws(result.error_code));
+	if (!status.error_code.empty()) {
+		json.WithString("code", ToAws(status.error_code));
 	}
-	if (!result.error_message.empty()) {
-		status.WithString("message", ToAws(result.error_message));
+	if (!status.error_message.empty()) {
+		json.WithString("message", ToAws(status.error_message));
 	}
-	if (!result.request_id.empty()) {
-		status.WithString("request_id", ToAws(result.request_id));
+	if (!status.request_id.empty()) {
+		json.WithString("request_id", ToAws(status.request_id));
 	}
-	status.WithInteger("attempts", result.attempts);
-	status.WithDouble("elapsed_ms", static_cast<double>(result.elapsed_micros) / 1000.0);
-	return status;
-}
-
-std::shared_ptr<Aws::Auth::AWSCredentialsProvider> ResolveProvider(ClientContext &context, const string &secret_name,
-                                                                   string &secret_region) {
-	auto entry = FindAwsSecret(context, secret_name);
-	auto &secret = entry->secret->Cast<KeyValueSecret>();
-	secret_region = GetSecretString(secret, "region");
-	return CredentialsProviderFromSecret(secret, "aws_sdk_call");
+	json.WithInteger("attempts", status.attempts);
+	json.WithDouble("elapsed_ms", static_cast<double>(status.elapsed_micros) / 1000.0);
+	return json;
 }
 
 void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSdkCallState &state) {
 	auto &model = *data.op.model;
 	auto &operation = *data.op.operation;
-	auto op_label = model.service_name + " " + AwsOperationToKebab(operation.name);
 
-	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
-	string secret_region;
-	auto provider = ResolveProvider(context, data.options.secret, secret_region);
-	auto region = ResolveAwsSdkRegion(context, data.options, secret_region);
-	auto endpoint = ResolveAwsSdkEndpoint(model, data.options, region);
+	// The bind step already decided whether this call paginates (options.paginate AND a
+	// supported paginator whose result_key the schema could unnest); mirror that decision.
+	auto options = data.options;
+	options.paginate = data.paginator != nullptr;
+	// Inputs were validated and canonicalized at bind time; replay the canonical JSON.
+	auto inputs = operation.input_shape.empty() ? Value() : Value(data.inputs_json);
 
-	JsonValue inputs(ToAws(data.inputs_json));
+	auto result = AwsSdkCall::Execute(context, data.op, inputs, options);
 
 	if (data.options.dry_run) {
-		auto request = BuildAwsSdkRequest(model, operation, inputs.View(), region, endpoint, provider);
-		AwsSdkCallResult status;
-		status.ok = true;
-		status.http_status = -1; // NULL in the row: nothing was sent
 		vector<Value> row;
-		row.push_back(AwsCallStatusValue(status));
-		row.push_back(AwsCallRequestValue(request));
+		row.push_back(result.status.ToValue());
+		row.push_back(AwsCallRequestValue(result.request));
 		state.rows.push_back(std::move(row));
 		return;
 	}
 
-	optional_ptr<const AwsShape> output_shape;
-	if (!operation.output_shape.empty()) {
-		output_shape = &model.RequireShape(operation.output_shape);
+	// The result_key member's position in the output shape, for unnesting typed pages.
+	idx_t result_key_col = DConstants::INVALID_INDEX;
+	if (data.paginator) {
+		auto &output_shape = model.RequireShape(operation.output_shape);
+		for (idx_t i = 0; i < output_shape.members.size(); i++) {
+			if (output_shape.members[i].name == data.paginator->result_key) {
+				result_key_col = i;
+				break;
+			}
+		}
 	}
 
-	string previous_token;
-	for (idx_t page = 0; page < MAX_PAGES; page++) {
-		auto result =
-		    ExecuteAwsSdkCall(context, model, operation, inputs.View(), data.options, region, endpoint, provider);
-		if (!result.ok) {
-			if (data.options.raise_on_error) {
-				ThrowAwsSdkCallError(op_label, result);
-			}
-			// A service error is a row, not an exception: call_status tells the story, the
-			// output columns are NULL. A failing page ends a paginated scan the same way.
-			vector<Value> row;
-			row.push_back(AwsCallStatusValue(result));
-			if (data.variant_mode) {
-				row.emplace_back(Value(LogicalType::VARCHAR));
-			} else {
-				for (auto &type : data.output_types) {
-					row.emplace_back(Value(type));
-				}
-			}
-			state.rows.push_back(std::move(row));
-			return;
-		}
-
-		auto status_value = AwsCallStatusValue(result);
-		auto body = result.body.View();
+	for (idx_t page = 0; page < result.pages.size(); page++) {
+		auto status_value = result.page_status[page].ToValue();
 
 		if (data.paginator && (data.unnest || data.variant_mode)) {
 			// One row per item of the result_key list; call_status repeated per row.
-			auto result_key = ToAws(data.paginator->result_key);
-			if (body.KeyExists(result_key) && body.GetObject(result_key).IsListType()) {
-				auto items = body.GetObject(result_key).AsArray();
+			if (data.variant_mode) {
+				// From the raw page JSON, so fields the model does not know survive.
+				JsonValue body(ToAws(result.pages_json[page]));
+				auto result_key = ToAws(data.paginator->result_key);
+				auto view = body.View();
+				if (!view.KeyExists(result_key) || !view.GetObject(result_key).IsListType()) {
+					continue;
+				}
+				auto items = view.GetObject(result_key).AsArray();
 				for (size_t i = 0; i < items.GetLength(); i++) {
 					vector<Value> row;
 					row.push_back(status_value);
-					if (data.variant_mode) {
-						row.emplace_back(AwsJsonToString(items[i]));
-					} else if (!data.item_shape.empty()) {
-						row.push_back(AwsJsonToValue(model, data.item_shape, data.output_types[0], items[i], true));
-					} else {
-						for (idx_t col = 0; col < data.output_members.size(); col++) {
-							auto &member = data.output_members[col];
-							auto key = ToAws(member.name);
-							bool present = items[i].KeyExists(key);
-							row.push_back(AwsJsonToValue(model, member.shape, data.output_types[col],
-							                             present ? items[i].GetObject(key) : JsonView(), present));
-						}
-					}
+					row.emplace_back(AwsJsonToString(items[i]));
 					state.rows.push_back(std::move(row));
 				}
+				continue;
 			}
-		} else {
-			// One row per page (and without a paginator, exactly one page).
-			vector<Value> row;
-			row.push_back(status_value);
-			if (data.variant_mode) {
-				row.emplace_back(AwsJsonToString(body));
-			} else {
-				for (idx_t col = 0; col < data.output_members.size(); col++) {
-					auto &member = data.output_members[col];
-					Value value;
-					if (member.location == "header") {
-						auto it = result.response_headers.find(member.location_name);
-						value = it == result.response_headers.end()
-						            ? Value(data.output_types[col])
-						            : Value(it->second).DefaultCastAs(data.output_types[col]);
-					} else {
-						auto key = ToAws(member.name);
-						bool present = body.KeyExists(key);
-						value = AwsJsonToValue(model, member.shape, data.output_types[col],
-						                       present ? body.GetObject(key) : JsonView(), present);
+			// Columns mode: the typed page Value carries the result_key list.
+			if (result_key_col == DConstants::INVALID_INDEX || result.pages[page].IsNull()) {
+				continue;
+			}
+			auto &list_value = StructValue::GetChildren(result.pages[page])[result_key_col];
+			if (list_value.IsNull()) {
+				continue;
+			}
+			for (auto &item : ListValue::GetChildren(list_value)) {
+				vector<Value> row;
+				row.push_back(status_value);
+				if (!data.item_shape.empty()) {
+					// A list of scalars: the item is the single column.
+					row.push_back(item);
+				} else if (item.IsNull()) {
+					for (auto &type : data.output_types) {
+						row.emplace_back(Value(type));
 					}
-					row.push_back(std::move(value));
+				} else {
+					for (auto &child : StructValue::GetChildren(item)) {
+						row.push_back(child);
+					}
 				}
+				state.rows.push_back(std::move(row));
 			}
-			state.rows.push_back(std::move(row));
+			continue;
 		}
 
-		// Follow the continuation token to the end, unless pagination is off (or not modelled).
-		if (!data.paginator) {
-			return;
+		// One row per page (and without a paginator, exactly one page).
+		vector<Value> row;
+		row.push_back(status_value);
+		if (data.variant_mode) {
+			row.emplace_back(result.pages_json[page]);
+		} else if (!data.output_members.empty()) {
+			// The typed page STRUCT's children are exactly the bound output columns, in order.
+			for (auto &child : StructValue::GetChildren(result.pages[page])) {
+				row.push_back(child);
+			}
 		}
-		auto output_token = ToAws(data.paginator->output_token);
-		if (!body.KeyExists(output_token) || body.GetObject(output_token).IsNull()) {
-			return;
-		}
-		auto token_node = body.GetObject(output_token);
-		if (!token_node.IsString()) {
-			return;
-		}
-		auto token = FromAws(token_node.AsString());
-		if (token.empty() || token == previous_token) {
-			return;
-		}
-		previous_token = token;
-		inputs.WithString(ToAws(data.paginator->input_token), ToAws(token));
+		state.rows.push_back(std::move(row));
 	}
-	throw IOException("aws_sdk_call '%s': pagination did not terminate within %llu pages", op_label, MAX_PAGES);
+
+	if (!result.status.ok) {
+		// A service error is a row, not an exception (Execute already threw for on_error =
+		// 'raise'): call_status tells the story, the output columns are NULL. A failing page
+		// ends a paginated scan the same way, after the rows of the pages that succeeded.
+		vector<Value> row;
+		row.push_back(result.status.ToValue());
+		if (data.variant_mode) {
+			row.emplace_back(Value(LogicalType::VARCHAR));
+		} else {
+			for (auto &type : data.output_types) {
+				row.emplace_back(Value(type));
+			}
+		}
+		state.rows.push_back(std::move(row));
+	}
 }
 
 void AwsSdkCallExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -380,8 +358,6 @@ void AwsSdkCallExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 
 void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
-
 	auto count = args.size();
 	Vector json_vec(LogicalType::JSON(), count);
 
@@ -395,45 +371,29 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		}
 
 		auto options = ParseAwsSdkCallOptions(options_value);
-		auto op = ResolveAwsSdkOp(context, StringValue::Get(op_value), options.models_path);
-		auto &model = *op.model;
-		auto &operation = *op.operation;
-		auto inputs = NormalizeAwsSdkInputs(model, operation, inputs_value);
-
-		string secret_region;
-		auto provider = ResolveProvider(context, options.secret, secret_region);
-		auto region = ResolveAwsSdkRegion(context, options, secret_region);
-		auto endpoint = ResolveAwsSdkEndpoint(model, options, region);
+		// The scalar form makes ONE call: no auto-pagination (callers drive tokens themselves).
+		options.paginate = false;
+		auto call = AwsSdkCall::Execute(context, StringValue::Get(op_value), inputs_value, options);
 
 		JsonValue tree;
 		if (options.dry_run) {
-			auto request = BuildAwsSdkRequest(model, operation, inputs.View(), region, endpoint, provider);
-			AwsSdkCallResult status;
-			status.ok = true;
-			status.http_status = -1;
-			tree.WithObject("call_status", CallStatusJson(status));
+			tree.WithObject("call_status", CallStatusJson(call.status));
 			JsonValue request_json;
-			request_json.WithString("method", ToAws(request.method));
-			request_json.WithString("url", ToAws(request.url));
+			request_json.WithString("method", ToAws(call.request.method));
+			request_json.WithString("url", ToAws(call.request.url));
 			JsonValue headers_json;
 			headers_json.AsObject(JsonValue());
-			for (auto &header : request.headers) {
+			for (auto &header : call.request.headers) {
 				headers_json.WithString(ToAws(header.first), ToAws(header.second));
 			}
 			request_json.WithObject("headers", headers_json);
-			request_json.WithString("body", ToAws(request.body));
+			request_json.WithString("body", ToAws(call.request.body));
 			tree.WithObject("call_request", request_json);
 		} else {
-			// The scalar form makes ONE call: no auto-pagination (callers drive tokens themselves).
-			auto call_result =
-			    ExecuteAwsSdkCall(context, model, operation, inputs.View(), options, region, endpoint, provider);
-			if (!call_result.ok && options.raise_on_error) {
-				ThrowAwsSdkCallError(StringValue::Get(op_value), call_result);
+			if (call.status.ok) {
+				tree = JsonValue(ToAws(call.pages_json.empty() ? string("{}") : call.pages_json[0]));
 			}
-			if (call_result.ok) {
-				tree = call_result.body;
-			}
-			tree.WithObject("call_status", CallStatusJson(call_result));
+			tree.WithObject("call_status", CallStatusJson(call.status));
 		}
 		json_vec.SetValue(i, Value(FromAws(tree.View().WriteCompact())).DefaultCastAs(LogicalType::JSON()));
 	}
@@ -450,14 +410,15 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	FunctionSignature call_signature;
 	call_signature.AddPositionalOnly("op", LogicalType::VARCHAR);
 	call_signature.AddKeywordOnly("inputs", LogicalType::ANY, Value());
-	call_signature.AddKeywordOnly("output", LogicalType::VARCHAR, Value());
+	call_signature.AddKeywordOnly("output_format", LogicalType::VARCHAR, Value());
 	call_signature.AddKeywordOnly("options", LogicalType::ANY, Value());
 	TableFunction call_fn("aws_sdk_call", std::move(call_signature), AwsSdkCallExec, AwsSdkCallBind, AwsSdkCallInit);
 	loader.RegisterFunction(Documented(
 	    std::move(call_fn),
 	    "Calls any operation of an AWS 'json' or 'rest-json' protocol service, driven by the service's model: "
 	    "`op` is '<service> <operation>' in CLI vocabulary, `inputs` the operation's input as a STRUCT (or a "
-	    "--cli-input-json string), `output` 'columns' (default, model-typed columns) or 'variant', and `options` "
+	    "--cli-input-json string), `output_format` 'columns' (default, model-typed columns) or 'variant', and "
+	    "`options` "
 	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, on_error, dry_run, models_path). "
 	    "The synthetic call_status column always comes first; service errors become rows, not exceptions. "
 	    "Operations with a modelled paginator are followed to the end and unnested to one row per item unless "

@@ -61,12 +61,12 @@ SELECT (SELECT count(*) FROM aws_sdk_call('s3tables list-namespaces',
 ----
 true
 
-# output := 'variant': call_status | output, with the response under output.
+# output_format := 'variant': call_status | output, with the response under output.
 query II
 SELECT call_status.ok, output.arn IS NOT NULL
 FROM aws_sdk_call('s3tables get-table-bucket',
                   inputs := {tableBucketARN: '{AWS_S3TABLES_TABLE_BUCKET_ARN}'},
-                  output := 'variant');
+                  output_format := 'variant');
 ----
 true	true
 

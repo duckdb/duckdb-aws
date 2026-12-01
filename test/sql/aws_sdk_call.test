@@ -146,9 +146,9 @@ call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHA
 continuationToken	VARCHAR
 tableBuckets	STRUCT(arn VARCHAR, createdAt TIMESTAMP WITH TIME ZONE, "name" VARCHAR, ownerAccountId VARCHAR, tableBucketId VARCHAR, "type" VARCHAR)[]
 
-# output := 'variant' always has exactly call_status | output.
+# output_format := 'variant' always has exactly call_status | output.
 query II
-SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('redshift-serverless list-workgroups', output := 'variant'));
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('redshift-serverless list-workgroups', output_format := 'variant'));
 ----
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
 output	VARIANT
@@ -233,9 +233,9 @@ FROM aws_sdk_call('s3tables list-table-buckets', inputs := {type: 'bogus'}, opti
 expected one of: customer, aws
 
 statement error
-FROM aws_sdk_call('s3tables list-table-buckets', output := 'tree', options := {dry_run: true});
+FROM aws_sdk_call('s3tables list-table-buckets', output_format := 'tree', options := {dry_run: true});
 ----
-output must be 'columns' or 'variant'
+output_format must be 'columns' or 'variant'
 
 statement error
 FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, on_error: 'ignore'});
@@ -306,3 +306,16 @@ SELECT aws_sdk_call_variant('s3tables list-table-buckets', NULL,
                             {endpoint: 'http://127.0.0.1:9', retry: 0, timeout: 2}).call_status.ok::BOOLEAN;
 ----
 false
+
+#===----------------------------------------------------------------------===#
+# The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
+#===----------------------------------------------------------------------===#
+
+query III
+SELECT test, pass, detail FROM aws_sdk_call_api_tests() WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 9 FROM aws_sdk_call_api_tests();
+----
+true

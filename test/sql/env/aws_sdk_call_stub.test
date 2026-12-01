@@ -54,11 +54,11 @@ FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1, conti
 ----
 1	b1
 
-# output := 'variant': call_status | output, one VARIANT per unnested item.
+# output_format := 'variant': call_status | output, one VARIANT per unnested item.
 query II
 SELECT call_status.ok, output.name::VARCHAR
 FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2},
-                  output := 'variant', options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+                  output_format := 'variant', options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 true	b0
 true	b1
@@ -152,3 +152,13 @@ FROM (SELECT aws_sdk_call_variant('redshift-serverless get-credentials', {workgr
                                   {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}) AS v);
 ----
 true	2	true	IAM:stub
+
+# The C++ API's execute/pagination/retry cases, against the stub.
+query III
+SELECT test, pass, detail FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}') WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 13 FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}');
+----
+true

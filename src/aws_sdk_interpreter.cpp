@@ -723,8 +723,8 @@ static int64_t ParseDurationMs(const string &text, const char *what) {
 	throw InvalidInputException("invalid %s '%s': unknown unit '%s'", what, text, unit);
 }
 
-AwsSdkCallOptions ParseAwsSdkCallOptions(const Value &options) {
-	AwsSdkCallOptions result;
+AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
+	AwsCallOptions result;
 	if (options.IsNull()) {
 		return result;
 	}
@@ -1028,7 +1028,7 @@ static string RequestIdFromHeaders(const case_insensitive_map_t<string> &headers
 }
 
 //! The error code, from the places the json/rest-json protocols put it.
-static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsSdkCallResult &result) {
+static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsCallStatus &status) {
 	auto code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
 	JsonValue body(ToAws(response.body));
 	JsonView view;
@@ -1054,17 +1054,17 @@ static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsSdkCallResult 
 	if (colon != string::npos) {
 		code = code.substr(0, colon);
 	}
-	result.error_code = code;
+	status.error_code = code;
 	if (has_body) {
 		if (view.ValueExists("message")) {
-			result.error_message = FromAws(view.GetString("message"));
+			status.error_message = FromAws(view.GetString("message"));
 		} else if (view.ValueExists("Message")) {
-			result.error_message = FromAws(view.GetString("Message"));
+			status.error_message = FromAws(view.GetString("Message"));
 		} else if (view.ValueExists("errorMessage")) {
-			result.error_message = FromAws(view.GetString("errorMessage"));
+			status.error_message = FromAws(view.GetString("errorMessage"));
 		}
 	}
-	result.request_id = RequestIdFromHeaders(response.headers);
+	status.request_id = RequestIdFromHeaders(response.headers);
 }
 
 static bool IsRetryable(const AwsRawHttpResponse &response, const string &error_code) {
@@ -1093,12 +1093,12 @@ static bool IsRetryable(const AwsRawHttpResponse &response, const string &error_
 	return false;
 }
 
-AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel &model, const AwsOperation &operation,
-                                   JsonView inputs, const AwsSdkCallOptions &options, const string &region,
+AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &model, const AwsOperation &operation,
+                                   JsonView inputs, const AwsCallOptions &options, const string &region,
                                    const string &endpoint_url,
                                    const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
-	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsSdkCallResult result;
+	auto &status = result.status;
 	auto start = std::chrono::steady_clock::now();
 	auto elapsed_ms = [&]() {
 		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
@@ -1115,15 +1115,15 @@ AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel
 		if (response.request_made && response.status < 300) {
 			// A success after failed attempts must not keep reporting the failed attempt: the row
 			// is this response's story, so the error fields reset and request_id is the winner's.
-			result.error_code.clear();
-			result.error_message.clear();
-			result.request_id = RequestIdFromHeaders(response.headers);
+			status.error_code.clear();
+			status.error_message.clear();
+			status.request_id = RequestIdFromHeaders(response.headers);
 			break;
 		}
-		result.error_code.clear();
-		result.error_message.clear();
-		ParseErrorInfo(response, result);
-		if (!IsRetryable(response, result.error_code)) {
+		status.error_code.clear();
+		status.error_message.clear();
+		ParseErrorInfo(response, status);
+		if (!IsRetryable(response, status.error_code)) {
 			break;
 		}
 		bool budget_based = options.retry_budget_ms > 0;
@@ -1138,37 +1138,37 @@ AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel
 		std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
 	}
 
-	result.attempts = NumericCast<int32_t>(attempt);
-	result.elapsed_micros =
+	status.attempts = NumericCast<int32_t>(attempt);
+	status.elapsed_micros =
 	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
 	result.response_headers = response.headers;
 
 	if (!response.request_made) {
-		result.ok = false;
-		result.http_status = -1;
-		result.error_code = "TransportError";
-		result.error_message = response.error;
+		status.ok = false;
+		status.http_status = -1;
+		status.error_code = "TransportError";
+		status.error_message = response.error;
 		return result;
 	}
-	result.http_status = response.status;
+	status.http_status = response.status;
 	if (response.status >= 300) {
-		result.ok = false;
-		ParseErrorInfo(response, result);
-		if (result.error_code.empty()) {
-			result.error_code = "HTTP" + std::to_string(response.status);
+		status.ok = false;
+		ParseErrorInfo(response, status);
+		if (status.error_code.empty()) {
+			status.error_code = "HTTP" + std::to_string(response.status);
 		}
 		return result;
 	}
 
-	result.ok = true;
+	status.ok = true;
 	if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
 	} else {
 		result.body = JsonValue(ToAws(response.body));
 		if (!result.body.WasParseSuccessful()) {
-			result.ok = false;
-			result.error_code = "SerializationError";
-			result.error_message =
+			status.ok = false;
+			status.error_code = "SerializationError";
+			status.error_message =
 			    "could not parse the response body as JSON: " + FromAws(result.body.GetErrorMessage());
 		}
 	}
@@ -1179,18 +1179,15 @@ AwsSdkCallResult ExecuteAwsSdkCall(ClientContext &context, const AwsServiceModel
 // Public: result values
 //===--------------------------------------------------------------------===//
 
-Value AwsCallStatusValue(const AwsSdkCallResult &result) {
+Value AwsCallStatus::ToValue() const {
 	child_list_t<Value> children;
-	children.emplace_back("ok", Value::BOOLEAN(result.ok));
-	children.emplace_back("http_status",
-	                      result.http_status < 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(result.http_status));
-	children.emplace_back("code", result.error_code.empty() ? Value(LogicalType::VARCHAR) : Value(result.error_code));
-	children.emplace_back("message",
-	                      result.error_message.empty() ? Value(LogicalType::VARCHAR) : Value(result.error_message));
-	children.emplace_back("request_id",
-	                      result.request_id.empty() ? Value(LogicalType::VARCHAR) : Value(result.request_id));
-	children.emplace_back("attempts", Value::INTEGER(result.attempts));
-	children.emplace_back("elapsed", Value::INTERVAL(0, 0, result.elapsed_micros));
+	children.emplace_back("ok", Value::BOOLEAN(ok));
+	children.emplace_back("http_status", http_status < 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(http_status));
+	children.emplace_back("code", error_code.empty() ? Value(LogicalType::VARCHAR) : Value(error_code));
+	children.emplace_back("message", error_message.empty() ? Value(LogicalType::VARCHAR) : Value(error_message));
+	children.emplace_back("request_id", request_id.empty() ? Value(LogicalType::VARCHAR) : Value(request_id));
+	children.emplace_back("attempts", Value::INTEGER(attempts));
+	children.emplace_back("elapsed", Value::INTERVAL(0, 0, elapsed_micros));
 	return Value::STRUCT(std::move(children));
 }
 
@@ -1317,18 +1314,18 @@ Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, con
 	}
 }
 
-void ThrowAwsSdkCallError(const string &op_label, const AwsSdkCallResult &result) {
-	auto message = StringUtil::Format("aws_sdk_call '%s' failed: %s - %s (HTTP %d%s)", op_label, result.error_code,
-	                                  result.error_message, result.http_status,
-	                                  result.request_id.empty() ? "" : ", request id " + result.request_id);
-	if (StringUtil::Contains(result.error_code, "Throttl") || result.http_status == 429) {
-		throw IOException("%s after %d attempts", message, result.attempts);
+void ThrowAwsSdkCallError(const string &op_label, const AwsCallStatus &status) {
+	auto message = StringUtil::Format("aws_sdk_call '%s' failed: %s - %s (HTTP %d%s)", op_label, status.error_code,
+	                                  status.error_message, status.http_status,
+	                                  status.request_id.empty() ? "" : ", request id " + status.request_id);
+	if (StringUtil::Contains(status.error_code, "Throttl") || status.http_status == 429) {
+		throw IOException("%s after %d attempts", message, status.attempts);
 	}
-	if (StringUtil::Contains(result.error_code, "AccessDenied") ||
-	    StringUtil::Contains(result.error_code, "Forbidden") || result.http_status == 403) {
+	if (StringUtil::Contains(status.error_code, "AccessDenied") ||
+	    StringUtil::Contains(status.error_code, "Forbidden") || status.http_status == 403) {
 		throw PermissionException(message);
 	}
-	if (StringUtil::Contains(result.error_code, "NotFound") || result.http_status == 404) {
+	if (StringUtil::Contains(status.error_code, "NotFound") || status.http_status == 404) {
 		throw InvalidInputException(message);
 	}
 	throw IOException(message);
@@ -1382,7 +1379,7 @@ string AwsCanonicalJson(const string &json_text) {
 	return result;
 }
 
-string ResolveAwsSdkRegion(ClientContext &context, const AwsSdkCallOptions &options, const string &secret_region) {
+string ResolveAwsSdkRegion(ClientContext &context, const AwsCallOptions &options, const string &secret_region) {
 	if (!options.region.empty()) {
 		return options.region;
 	}
@@ -1397,7 +1394,7 @@ string ResolveAwsSdkRegion(ClientContext &context, const AwsSdkCallOptions &opti
 	return resolved;
 }
 
-string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsSdkCallOptions &options, const string &region) {
+string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions &options, const string &region) {
 	if (!options.endpoint.empty()) {
 		return options.endpoint;
 	}

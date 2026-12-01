@@ -3,7 +3,7 @@
 namespace duckdb {
 class ExtensionLoader;
 
-//! aws_sdk_call(op, inputs :=, output :=, options :=): a model-driven interpreter for AWS
+//! aws_sdk_call(op, inputs :=, output_format :=, options :=): a model-driven interpreter for AWS
 //! 'json' and 'rest-json' protocol calls, plus the aws_sdk_call_variant scalar form and the
 //! aws_sdk_serialization_fixtures test support function.
 class AwsSdkCallFunctions {

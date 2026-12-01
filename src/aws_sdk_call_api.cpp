@@ -1,0 +1,179 @@
+//! AwsSdkCall (aws_sdk_call.hpp): the model-driven interpreter as a C++ building block.
+//! The SQL functions in aws_sdk_call.cpp are thin wrappers over this.
+
+#include "aws_sdk_call.hpp"
+
+#include "aws_http_client.hpp"
+#include "aws_sdk_interpreter.hpp"
+#include "utils/utils.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+
+namespace duckdb {
+
+namespace {
+
+using Aws::Utils::Json::JsonValue;
+using Aws::Utils::Json::JsonView;
+
+string FromAws(const Aws::String &s) {
+	return {s.data(), s.size()};
+}
+
+Aws::String ToAws(const string &s) {
+	return {s.data(), s.size()};
+}
+
+//! Hard cap on followed pages, to catch a service that echoes the same token forever.
+constexpr idx_t MAX_PAGES = 100000;
+
+//! Credentials for a call: a named `secret` must resolve; unnamed, the single explicit AWS
+//! secret, else the default credential-chain secret. FindAwsSecret throws when that is
+//! ambiguous or finds nothing. The secret's own region comes back as the middle fallback of
+//! ResolveAwsSdkRegion.
+std::shared_ptr<Aws::Auth::AWSCredentialsProvider> ResolveProvider(ClientContext &context, const string &secret_name,
+                                                                   string &secret_region) {
+	auto entry = FindAwsSecret(context, secret_name);
+	auto &secret = entry->secret->Cast<KeyValueSecret>();
+	secret_region = GetSecretString(secret, "region");
+	return CredentialsProviderFromSecret(secret, "aws_sdk_call");
+}
+
+//! One page's modelled output as a Value typed by the output shape: body members from the
+//! response JSON, header-located members from the response headers.
+Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, const LogicalType &type,
+                  const AwsSdkCallResult &call) {
+	D_ASSERT(type.id() == LogicalTypeId::STRUCT);
+	auto body = call.body.View();
+	vector<Value> children;
+	for (idx_t i = 0; i < output_shape.members.size(); i++) {
+		auto &member = output_shape.members[i];
+		auto &child_type = StructType::GetChildType(type, i);
+		if (member.location == "header") {
+			auto it = call.response_headers.find(member.location_name);
+			children.push_back(it == call.response_headers.end() ? Value(child_type)
+			                                                     : Value(it->second).DefaultCastAs(child_type));
+			continue;
+		}
+		auto key = ToAws(member.name);
+		bool present = body.KeyExists(key);
+		children.push_back(
+		    AwsJsonToValue(model, member.shape, child_type, present ? body.GetObject(key) : JsonView(), present));
+	}
+	return Value::STRUCT(type, std::move(children));
+}
+
+} // namespace
+
+AwsSdkOp AwsSdkCall::Resolve(ClientContext &context, const string &op, const string &models_path) {
+	return ResolveAwsSdkOp(context, op, models_path);
+}
+
+AwsCallResult AwsSdkCall::Execute(ClientContext &context, const string &op, const Value &inputs,
+                                  const AwsCallOptions &options) {
+	return Execute(context, Resolve(context, op, options.models_path), inputs, options);
+}
+
+AwsCallResult AwsSdkCall::Execute(ClientContext &context, const AwsSdkOp &op, const Value &inputs,
+                                  const AwsCallOptions &options) {
+	auto &db = DatabaseInstance::GetDatabase(context);
+	// Secret resolution may walk a credential chain whose SDK-internal HTTP must follow this
+	// database's settings; the binding scopes the process-global client factory to it.
+	AwsInstanceBinding aws_binding(db);
+	string secret_region;
+	auto credentials = ResolveProvider(context, options.secret, secret_region);
+	auto region = ResolveAwsSdkRegion(context, options, secret_region);
+	return Execute(db, op, inputs, options, credentials, region);
+}
+
+AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, const Value &inputs,
+                                  const AwsCallOptions &options,
+                                  const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
+                                  const string &region) {
+	D_ASSERT(op.model && op.operation);
+	auto &model = *op.model;
+	auto &operation = *op.operation;
+	AwsInstanceBinding aws_binding(db);
+
+	auto endpoint = ResolveAwsSdkEndpoint(model, options, region);
+	auto inputs_json = NormalizeAwsSdkInputs(model, operation, inputs);
+
+	AwsCallResult result;
+	if (options.dry_run) {
+		result.request = BuildAwsSdkRequest(model, operation, inputs_json.View(), region, endpoint, credentials);
+		result.status.ok = true;
+		result.status.http_status = -1; // nothing was sent
+		return result;
+	}
+
+	optional_ptr<const AwsShape> output_shape;
+	LogicalType output_type;
+	if (!operation.output_shape.empty()) {
+		output_shape = &model.RequireShape(operation.output_shape);
+		output_type = AwsShapeToLogicalType(model, operation.output_shape);
+	}
+
+	auto op_label = model.service_name + " " + AwsOperationToKebab(operation.name);
+	optional_ptr<const AwsPaginator> paginator;
+	if (options.paginate) {
+		paginator = model.FindPaginator(operation.name);
+	}
+
+	string previous_token;
+	for (idx_t page = 0; page < MAX_PAGES; page++) {
+		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, region, endpoint, credentials);
+		result.status = call.status;
+		if (!call.status.ok) {
+			if (options.raise_on_error) {
+				ThrowAwsSdkCallError(op_label, call.status);
+			}
+			// Pages fetched before the failure stay in the result; status tells the story.
+			return result;
+		}
+
+		auto page_json = AwsJsonToString(call.body.View());
+		if (output_shape && output_type.id() == LogicalTypeId::STRUCT) {
+			result.pages.push_back(PageToValue(model, *output_shape, output_type, call));
+		} else if (output_shape) {
+			// An output shape that degraded to JSON (no members): the raw body is the page.
+			result.pages.push_back(Value(page_json).DefaultCastAs(LogicalType::JSON()));
+		} else {
+			// No modelled output (a bare 200/204): the page exists, its value is NULL.
+			result.pages.emplace_back();
+		}
+		result.pages_json.push_back(std::move(page_json));
+		result.page_status.push_back(call.status);
+
+		// Follow the continuation token to the end, unless pagination is off (or not modelled).
+		if (!paginator) {
+			break;
+		}
+		auto body = call.body.View();
+		auto output_token = ToAws(paginator->output_token);
+		if (!body.KeyExists(output_token) || body.GetObject(output_token).IsNull()) {
+			break;
+		}
+		auto token_node = body.GetObject(output_token);
+		if (!token_node.IsString()) {
+			break;
+		}
+		auto token = FromAws(token_node.AsString());
+		if (token.empty() || token == previous_token) {
+			break;
+		}
+		if (page + 1 >= MAX_PAGES) {
+			throw IOException("aws_sdk_call '%s': pagination did not terminate within %llu pages", op_label, MAX_PAGES);
+		}
+		previous_token = token;
+		inputs_json.WithString(ToAws(paginator->input_token), ToAws(token));
+	}
+
+	if (!result.pages.empty()) {
+		result.output = result.pages.front();
+	}
+	return result;
+}
+
+} // namespace duckdb
