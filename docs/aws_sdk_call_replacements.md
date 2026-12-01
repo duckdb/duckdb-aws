@@ -149,3 +149,48 @@ tried out against the typed surface, and it is never silent — the resolution l
 naming the overriding directory. (Note: a raw botocore directory carries no `memberOrder`,
 so rest-xml request bodies fall back to alphabetical member order; S3 accepts that today,
 but the baked models keep the model-file order to be exact.)
+
+## The remaining SDK footprint (round 4, measured on a 16-core aarch64 AL2023 host)
+
+Linked: **aws-sdk-core + sso + sts + identity-management** — nothing else. They serve:
+
+1. **The credential chain** (`src/aws_secret.cpp`): profile/SSO/STS-assume-role/
+   web-identity/process/container/IMDS resolution. This is the bulk of what remains and
+   the real project in dropping the SDK entirely.
+2. **The SigV4 signer** (`Aws::Client::AWSAuthV4Signer`, in core): signs every interpreter
+   request and presigns the RDS connect token. Reimplementable in a few hundred lines
+   (HMAC-SHA256 over the canonical request; DuckDB ships SHA/HMAC primitives).
+3. **Core utilities the interpreter uses**: the cJSON wrapper (`Aws::Utils::Json`),
+   `Aws::Http::URI` (path-segment encoding), `DateTime` (ISO8601/RFC822 formatting),
+   base64 and `StringUtils::URLEncode`. Each individually small.
+
+Dropping the SDK entirely therefore means reimplementing the credential chain (or scoping
+it: static keys + STS assume-role via the interpreter's own query protocol would cover
+most uses — STS itself is a query-protocol service the interpreter could call), plus the
+signer and utility shims. The interpreter has no remaining dependency on any SDK *service*
+library, generated client, or model.
+
+Measured before (round-3 head ccb178d) → after (this round), release builds, clean vcpkg
+(`VCPKG_BINARY_SOURCES=clear`), suite run offline:
+
+| metric | before | after |
+|---|---|---|
+| loadable extension, stripped | 54,819,520 B | 47,545,136 B (−13.3%) |
+| loadable extension, unstripped | 70,046,550 B | 61,031,990 B |
+| `nm \| grep -c _ZN3Aws` | 9,567 | 2,398 (service-client namespaces: 0) |
+| vcpkg `aws-sdk-cpp` build | 44 s, 13 features | 40 s, 8 features |
+| clean `make release` wall | 10m54s | 10m57s (unchanged) |
+| offline test-suite wall | ~2.1 s | ~1.9 s (noise; the control-plane tests are offline) |
+
+The build times are like-for-like: both sides were measured with a truly cold compiler
+cache (this host wraps compilers in ccache; each build ran with a fresh empty `CCACHE_DIR`)
+and `VCPKG_BINARY_SOURCES=clear`. Two notes on reading them: the duckdb vcpkg overlay
+port's *default* features still include s3, dynamodb, kinesis and cognito-identity, so
+vcpkg keeps building (but no longer linking) those; the manifest drop removes
+cloudformation/rds/redshift/redshift-serverless/s3tables from the build. And a cold clean
+build is dominated by compiling duckdb itself, which is why the wall clock does not move —
+on this host the SDK was never the slow part of a clean build; the durable win is the
+binary and the symbol surface, not build time.
+
+(The baked botocore models for six services add ~460 KB of compressed source data; the
+net size win is dominated by the dropped generated clients.)

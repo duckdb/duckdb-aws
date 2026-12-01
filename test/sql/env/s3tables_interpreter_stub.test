@@ -180,3 +180,40 @@ deleted/true
 
 statement ok
 RESET GLOBAL aws_use_model_interpreter;
+
+# ---- the models_path override of a BAKED service is loud (the r3 review's finding) ----
+
+# test/data/aws_models carries a trimmed s3tables model (ListTableBuckets only): with
+# aws_sdk_models_path pointing there, the typed functions resolve THAT model instead of
+# the baked one, and announce it with an aws.ModelInterpreter warning naming the directory.
+
+statement ok
+CALL enable_logging();
+
+statement ok
+SET GLOBAL aws_sdk_models_path='test/data/aws_models';
+
+statement ok
+CREATE TABLE override_buckets AS FROM s3tables_table_buckets('us-east-1');
+
+# The call worked off the override model...
+query I
+SELECT count(*) FROM override_buckets WHERE error IS NULL;
+----
+3
+
+# ... and said so. (WARNING passes the default logging threshold.)
+query II
+SELECT log_level, count(*) > 0
+FROM duckdb_logs
+WHERE message LIKE '%aws.ModelInterpreter%' AND message LIKE '%aws_sdk_models_path%'
+  AND message LIKE '%s3tables%'
+GROUP BY log_level;
+----
+WARNING	true
+
+statement ok
+RESET GLOBAL aws_sdk_models_path;
+
+statement ok
+CALL truncate_duckdb_logs();

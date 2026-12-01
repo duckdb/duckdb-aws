@@ -162,9 +162,10 @@ void ListFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outp
 // Enables a family of system tables: `type` names the resource type the family is the inventory of
 // (see aws_system_table_families), `region` is required and names the one region it is enabled in,
 // and a family may need a scope, `bucket` for S3 Metadata. The handle is the family, its region and
-// scope. Only the S3 Metadata family can be enabled with the AWS SDK this extension links; the Glue
-// catalog export and Athena need PutDataCatalogExportConfiguration and CreateSystemTableConfiguration,
-// which arrived in aws-sdk-cpp after the version the vcpkg port pins.
+// scope. Only the S3 Metadata family can be enabled today; the Glue catalog export and Athena need
+// PutDataCatalogExportConfiguration and CreateSystemTableConfiguration, which the baked glue/athena
+// service models do not carry yet (since round 4 calls go through the model-driven interpreter, so
+// this is a models update away - not an aws-sdk-cpp version bump).
 //===--------------------------------------------------------------------===//
 
 const char *S3_METADATA_FAMILY = "s3-metadata";
@@ -223,9 +224,9 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 			                            "aws_system_table_families() lists the known ones",
 			                            type);
 		}
-		throw NotImplementedException("aws.system-table create: enabling the system tables of '%s' needs an AWS SDK "
-		                              "newer than the one this extension was built with; enable them in the owning "
-		                              "service (see aws_system_table_families()) and they are listed by "
+		throw NotImplementedException("aws.system-table create: enabling the system tables of '%s' needs service "
+		                              "models newer than the ones baked into this extension; enable them in the "
+		                              "owning service (see aws_system_table_families()) and they are listed by "
 		                              "SHOW ALL EXTERNAL RESOURCES",
 		                              type);
 	}

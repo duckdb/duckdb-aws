@@ -98,7 +98,7 @@ REGION is required
 statement error
 CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.glue', REGION 'us-east-1');
 ----
-needs an AWS SDK newer
+needs service models newer
 
 statement error
 CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.nothing', REGION 'us-east-1');

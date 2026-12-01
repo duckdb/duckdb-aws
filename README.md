@@ -539,10 +539,11 @@ SELECT count(*) FROM m.inventory;
 DESTROY EXTERNAL RESOURCE meta;
 ```
 
-Only the S3 Metadata family (`TYPE 'aws.s3.bucket'`) can be enabled with the AWS SDK version this extension links;
-`TYPE 'aws.glue'` and `'aws.athena'` are refused until the vcpkg port moves to aws-sdk-cpp 1.11.924 or later, which
-has `PutDataCatalogExportConfiguration` and `CreateSystemTableConfiguration`. The configuration calls are also
-available directly as the `s3_*_metadata_configuration` functions below.
+Only the S3 Metadata family (`TYPE 'aws.s3.bucket'`) can be enabled today; `TYPE 'aws.glue'` and `'aws.athena'`
+are refused until the baked service models carry `PutDataCatalogExportConfiguration` and
+`CreateSystemTableConfiguration` (service calls go through a model-driven interpreter since round 4, so this is a
+models refresh, not an aws-sdk-cpp upgrade). The configuration calls are also available directly as the
+`s3_*_metadata_configuration` functions below.
 
 ### System table functions
 
