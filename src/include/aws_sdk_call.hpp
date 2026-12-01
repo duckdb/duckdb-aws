@@ -25,10 +25,12 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 
-//! How a call is made - never what is sent (that is `inputs`). SQL's output_format parameter
-//! has no counterpart here: AwsCallResult always carries both forms (typed pages and raw JSON).
+//! How a call is made - never what is sent (that is `inputs`).
 struct AwsCallOptions {
 	string region;
+	//! Endpoint precedence: this field, else the AWS-standard environment overrides
+	//! (AWS_ENDPOINT_URL_<SERVICE-ID>, then AWS_ENDPOINT_URL), else the model's default
+	//! endpoint for the region - see ResolveAwsSdkEndpoint.
 	string endpoint;
 	string secret;
 	string models_path;
@@ -41,6 +43,14 @@ struct AwsCallOptions {
 	bool paginate = true;
 	bool raise_on_error = false;
 	bool dry_run = false;
+	//! Which representation Execute materializes for each page. `typed_pages` fills
+	//! AwsCallResult::pages (and `output`): one Value per page, typed by the operation's output
+	//! shape - what the C++ consumers and SQL's columns mode read. `json_pages` fills
+	//! AwsCallResult::pages_json: the raw response-body text, which preserves fields the model
+	//! does not know - what SQL's variant mode is built from. Each form is built only when its
+	//! flag is set, so a caller never pays for a representation it throws away.
+	bool typed_pages = true;
+	bool json_pages = false;
 
 	static constexpr int64_t DEFAULT_RETRIES = 2;
 
@@ -80,23 +90,27 @@ struct AwsCallStatus {
 };
 
 //! One finished call (or dry_run) through AwsSdkCall::Execute.
+//! TODO: pages are buffered until the call (pagination included) finishes; a streaming
+//! per-page callback entry would let high-volume listings emit rows before the last page.
 struct AwsCallResult {
 	AwsCallStatus status;
 	//! dry_run only: the signed request that would have been sent.
 	AwsSdkSignedRequest request;
-	//! The modelled output of every page fetched, as a Value typed by the operation's output
-	//! shape (header-located response members included); NULL for an operation without a
-	//! modelled output. Exactly one entry for an unpaginated call; one per page when a
-	//! modelled paginator was followed to the end; empty on dry_run and on an error before
-	//! the first page.
+	//! options.typed_pages only: the modelled output of every page fetched, as a Value typed
+	//! by the operation's output shape (header-located response members included); NULL for an
+	//! operation without a modelled output, raw JSON for an output shape whose type is not a
+	//! STRUCT (memberless/recursive degrade to JSON, a union-typed output maps to UNION).
+	//! Exactly one entry for an unpaginated call; one per page when a modelled paginator was
+	//! followed to the end; empty on dry_run and on an error before the first page.
 	vector<Value> pages;
-	//! The same pages as raw response-body JSON text, preserving fields the model does not
-	//! know (what SQL's VARIANT output is built from). Same indexing as `pages`.
+	//! options.json_pages only: the same pages as raw response-body JSON text, preserving
+	//! fields the model does not know (what SQL's VARIANT output is built from). Indexed like
+	//! `pages` when both flags are set.
 	vector<string> pages_json;
-	//! Each page's own status (attempts, elapsed, request id of that page's call). Same
-	//! indexing as `pages`; `status` is the final call's - the failed one on an error.
+	//! Each page's own status (attempts, elapsed, request id of that page's call), always
+	//! built; `status` is the final call's - the failed one on an error.
 	vector<AwsCallStatus> page_status;
-	//! Convenience: the first page, NULL when there is none.
+	//! Convenience (typed_pages only): the first page, NULL when there is none.
 	Value output;
 };
 

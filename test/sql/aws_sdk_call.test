@@ -47,12 +47,19 @@ SELECT op, match, diff FROM aws_sdk_serialization_fixtures() WHERE NOT match;
 
 #===----------------------------------------------------------------------===#
 # dry_run: the signed request as a row, nothing sent
+#
+# Every case that asserts a full URL pins options.endpoint: endpoint resolution honors
+# AWS_ENDPOINT_URL_<SERVICE-ID> / AWS_ENDPOINT_URL (options.endpoint beats both, the
+# model's default endpoint comes last), so an unpinned assertion would change with the
+# ambient environment — e.g. the stub-harness env of scripts/aws_sdk_call_test/README.md.
+# Default-endpoint construction itself is covered by the fixtures above, which compare
+# against the SDK's own resolution under the same environment.
 #===----------------------------------------------------------------------===#
 
 query IIIII
 SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body
 FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2, prefix: 'x'},
-                  options := {dry_run: true});
+                  options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
 true	true	GET	https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=2&prefix=x	(empty)
 
@@ -62,7 +69,7 @@ query II
 SELECT call_request.method, call_request.url
 FROM aws_sdk_call('s3tables get-table-metadata-location',
                   inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b', namespace: 'ns1', name: 't1'},
-                  options := {dry_run: true});
+                  options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
 GET	https://s3tables.us-east-1.amazonaws.com/tables/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb/ns1/t1/metadata-location
 
@@ -71,7 +78,7 @@ query IIII
 SELECT call_request.method, call_request.url, call_request.body,
        call_request.headers['authorization'] LIKE 'AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/%/us-east-1/s3tables/aws4_request%'
 FROM aws_sdk_call('s3tables create-table-bucket', inputs := {name: 'my-bucket'},
-                  options := {dry_run: true});
+                  options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
 PUT	https://s3tables.us-east-1.amazonaws.com/buckets	{"name":"my-bucket"}	true
 
@@ -80,14 +87,15 @@ query II
 SELECT call_request.method, call_request.url
 FROM aws_sdk_call('s3tables get-table-bucket',
                   inputs := '{"tableBucketARN": "arn:aws:s3tables:us-east-1:123456789012:bucket/b"}',
-                  options := {dry_run: true});
+                  options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
 GET	https://s3tables.us-east-1.amazonaws.com/buckets/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb
 
 # Member names are matched forgivingly: snake_case addresses the model's camelCase.
 query I
 SELECT call_request.url
-FROM aws_sdk_call('s3tables list-table-buckets', inputs := {max_buckets: 1}, options := {dry_run: true});
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {max_buckets: 1},
+                  options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
 https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=1
 
@@ -274,11 +282,44 @@ FROM aws_sdk_call('testsvc get-thing-with-body', inputs := {filter: 'x'},
 ----
 sends a request body on HTTP GET
 
+# A union-typed TOP-LEVEL output (no real AWS service models one; testsvc does) cannot
+# become per-member columns — columns mode refuses at bind time and points to variant mode.
+statement error
+FROM aws_sdk_call('testsvc get-union-thing', options := {models_path: 'test/data/aws_models'});
+----
+union shape, which columns mode cannot represent
+
+# ... while variant mode binds it fine (call_status | output, like any other op) ...
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-union-thing',
+    output_format := 'variant', options := {models_path: 'test/data/aws_models'}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+output	VARIANT
+
+# ... and dry_run never reaches the output schema, so it works in columns mode too.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('testsvc get-union-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
+----
+https://testsvc.us-east-1.amazonaws.com/union-thing
+
+# A union NESTED in the output stays a columns-mode UNION column.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-thing-with-union-member',
+    options := {models_path: 'test/data/aws_models'}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+thing	UNION(asNumber INTEGER, asString VARCHAR)
+
 # Without body members present, the same GET operation is fine.
 query II
 SELECT call_request.method, call_request.url
 FROM aws_sdk_call('testsvc get-thing-with-body',
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
 ----
 GET	https://testsvc.us-east-1.amazonaws.com/things
 

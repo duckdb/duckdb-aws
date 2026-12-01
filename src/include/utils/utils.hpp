@@ -38,6 +38,13 @@ bool IsAwsSecretType(const string &type);
 //! read off the DatabaseInstance, since recipe callbacks run on their own connections.
 bool UseModelInterpreter(DatabaseInstance &db);
 
+class AwsServiceModel;
+//! Typed functions resolve their service model like aws_sdk_call does, so an
+//! aws_sdk_models_path that contains the same service overrides the baked model for them too.
+//! That is deliberate (it is how a newer model can be tried out against the typed surface),
+//! but never silent: this logs a warning naming the overriding directory.
+void WarnOnUserModelOverride(ClientContext &context, const AwsServiceModel &model);
+
 //! Readers for the typed page Values AwsSdkCall::Execute returns, used by the typed functions'
 //! interpreter path. Struct child by member name; Value() / "" when the struct is NULL or the
 //! member absent.

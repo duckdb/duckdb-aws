@@ -133,4 +133,13 @@ SET GLOBAL aws_use_model_interpreter = false;  -- default: the aws-sdk-cpp clien
 Both paths honor `AWS_ENDPOINT_URL_<SERVICE>` / `AWS_ENDPOINT_URL` (the SDK natively, the
 interpreter via `ResolveAwsSdkEndpoint`), which is what lets
 `test/sql/env/s3tables_interpreter_stub.test` run the typed functions both ways against the
-local stub with no AWS account.
+local stub with no AWS account. The interpreter's full endpoint precedence is
+`options.endpoint` > `AWS_ENDPOINT_URL_<SERVICE-ID>` > `AWS_ENDPOINT_URL` > the model's
+default endpoint for the region — so offline tests that assert full URLs pin
+`options.endpoint` to stay independent of the ambient environment.
+
+With the switch on, the typed functions resolve their service model exactly like
+`aws_sdk_call` does: an `aws_sdk_models_path` directory that contains the service (e.g. an
+`s3tables/` dir) **overrides the baked model for the typed functions too**. That is how a
+newer model revision can be tried out against the typed surface, and it is never silent — the
+resolution logs a warning naming the overriding directory.

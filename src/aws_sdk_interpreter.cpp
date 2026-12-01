@@ -1394,6 +1394,10 @@ string ResolveAwsSdkRegion(ClientContext &context, const AwsCallOptions &options
 	return resolved;
 }
 
+//! Precedence: options.endpoint > AWS_ENDPOINT_URL_<SERVICE-ID> > AWS_ENDPOINT_URL > the model's
+//! default endpoint for the region. Tests that assert a full URL must pin options.endpoint, or
+//! the ambient environment (e.g. the stub harness env scripts/aws_sdk_call_test/README.md
+//! documents) changes what they assert.
 string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions &options, const string &region) {
 	if (!options.endpoint.empty()) {
 		return options.endpoint;

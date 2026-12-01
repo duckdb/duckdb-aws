@@ -113,6 +113,8 @@ public:
 	string endpoint_prefix;
 	string signing_name;
 	string service_id;
+	//! The models_path directory this model was read from; empty for a baked-in model.
+	string source_path;
 	case_insensitive_map_t<AwsOperation> operations;
 	case_insensitive_map_t<AwsShape> shapes;
 	//! Keyed by operation name

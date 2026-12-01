@@ -110,7 +110,7 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 
 	optional_ptr<const AwsShape> output_shape;
 	LogicalType output_type;
-	if (!operation.output_shape.empty()) {
+	if (options.typed_pages && !operation.output_shape.empty()) {
 		output_shape = &model.RequireShape(operation.output_shape);
 		output_type = AwsShapeToLogicalType(model, operation.output_shape);
 	}
@@ -133,17 +133,21 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			return result;
 		}
 
-		auto page_json = AwsJsonToString(call.body.View());
-		if (output_shape && output_type.id() == LogicalTypeId::STRUCT) {
-			result.pages.push_back(PageToValue(model, *output_shape, output_type, call));
-		} else if (output_shape) {
-			// An output shape that degraded to JSON (no members): the raw body is the page.
-			result.pages.push_back(Value(page_json).DefaultCastAs(LogicalType::JSON()));
-		} else {
-			// No modelled output (a bare 200/204): the page exists, its value is NULL.
-			result.pages.emplace_back();
+		if (options.typed_pages) {
+			if (output_shape && output_type.id() == LogicalTypeId::STRUCT) {
+				result.pages.push_back(PageToValue(model, *output_shape, output_type, call));
+			} else if (output_shape) {
+				// An output shape whose type is not a STRUCT (memberless/recursive degrade to
+				// JSON, a union maps to UNION): the raw body JSON is the page.
+				result.pages.push_back(Value(AwsJsonToString(call.body.View())).DefaultCastAs(LogicalType::JSON()));
+			} else {
+				// No modelled output (a bare 200/204): the page exists, its value is NULL.
+				result.pages.emplace_back();
+			}
 		}
-		result.pages_json.push_back(std::move(page_json));
+		if (options.json_pages) {
+			result.pages_json.push_back(AwsJsonToString(call.body.View()));
+		}
 		result.page_status.push_back(call.status);
 
 		// Follow the continuation token to the end, unless pagination is off (or not modelled).

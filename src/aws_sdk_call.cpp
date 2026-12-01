@@ -114,6 +114,16 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 		return std::move(result);
 	}
 	auto &output_shape = model.RequireShape(operation.output_shape);
+	if (output_shape.is_union) {
+		// Exactly one member of a union is ever set, so one column per member would be a row of
+		// NULLs with a single value - there is no faithful columns shape for it. No real AWS
+		// service models a union OUTPUT today (unions appear nested, which STRUCT columns carry
+		// fine); reachable only through a models_path service, and variant mode handles it.
+		throw InvalidInputException(
+		    "aws_sdk_call: the output of '%s' is a union shape, which columns mode cannot represent; "
+		    "use output_format := 'variant'",
+		    operation.name);
+	}
 
 	if (result->paginator) {
 		// Unnest the result_key member: one row per item.
@@ -205,6 +215,9 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 	// supported paginator whose result_key the schema could unnest); mirror that decision.
 	auto options = data.options;
 	options.paginate = data.paginator != nullptr;
+	// Each output mode consumes exactly one page representation; only that one is built.
+	options.typed_pages = !data.variant_mode;
+	options.json_pages = data.variant_mode;
 	// Inputs were validated and canonicalized at bind time; replay the canonical JSON.
 	auto inputs = operation.input_shape.empty() ? Value() : Value(data.inputs_json);
 
@@ -230,7 +243,8 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 		}
 	}
 
-	for (idx_t page = 0; page < result.pages.size(); page++) {
+	// page_status always carries one entry per fetched page; pages/pages_json only the mode's form.
+	for (idx_t page = 0; page < result.page_status.size(); page++) {
 		auto status_value = result.page_status[page].ToValue();
 
 		if (data.paginator && (data.unnest || data.variant_mode)) {
@@ -373,6 +387,9 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		auto options = ParseAwsSdkCallOptions(options_value);
 		// The scalar form makes ONE call: no auto-pagination (callers drive tokens themselves).
 		options.paginate = false;
+		// Its tree is built from the raw page JSON; the typed form would go unread.
+		options.typed_pages = false;
+		options.json_pages = true;
 		auto call = AwsSdkCall::Execute(context, StringValue::Get(op_value), inputs_value, options);
 
 		JsonValue tree;

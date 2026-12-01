@@ -27,3 +27,10 @@ endpoint env var both paths honor:
     AWS_SDK_CALL_STUB_ENDPOINT=http://127.0.0.1:18931 \
     AWS_ENDPOINT_URL_S3TABLES=http://127.0.0.1:18931 \
         build/reldebug/test/unittest "test/sql/env/s3tables_interpreter_stub.test"
+
+Scope AWS_ENDPOINT_URL_S3TABLES to the stub-test invocations (as above) rather than
+exporting it for a whole suite run: it redirects EVERY s3tables call, including tests that
+deliberately expect a real-AWS failure (e.g. test/sql/s3tables/s3tables_resource.test's
+bogus-credential create). The dry_run URL assertions are immune — they pin
+options.endpoint — but live-error tests are not. AWS_SDK_CALL_STUB_ENDPOINT is only read
+by the stub tests themselves and is safe to export anywhere.

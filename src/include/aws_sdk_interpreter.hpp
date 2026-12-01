@@ -81,7 +81,8 @@ string AwsCanonicalJson(const string &json_text);
 //! Resolve the region for a call: options.region, else the secret's region, else DuckDB/env/profile.
 string ResolveAwsSdkRegion(ClientContext &context, const AwsCallOptions &options, const string &secret_region);
 
-//! The endpoint URL: options.endpoint, else https://<endpointPrefix>.<region>.<partition dnsSuffix>.
+//! The endpoint URL: options.endpoint, else the AWS_ENDPOINT_URL_<SERVICE-ID> / AWS_ENDPOINT_URL
+//! environment overrides, else https://<endpointPrefix>.<region>.<partition dnsSuffix>.
 string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions &options, const string &region);
 
 } // namespace duckdb

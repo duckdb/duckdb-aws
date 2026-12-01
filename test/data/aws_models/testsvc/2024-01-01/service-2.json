@@ -22,6 +22,16 @@
       "http": {"method": "GET", "requestUri": "/things"},
       "input": {"shape": "GetThingWithBodyRequest"},
       "output": {"shape": "ThingResponse"}
+    },
+    "GetUnionThing": {
+      "name": "GetUnionThing",
+      "http": {"method": "GET", "requestUri": "/union-thing"},
+      "output": {"shape": "UnionThing"}
+    },
+    "GetThingWithUnionMember": {
+      "name": "GetThingWithUnionMember",
+      "http": {"method": "GET", "requestUri": "/union-member-thing"},
+      "output": {"shape": "ThingWithUnionResponse"}
     }
   },
   "shapes": {
@@ -45,6 +55,21 @@
         "name": {"shape": "String"}
       }
     },
-    "String": {"type": "string"}
+    "UnionThing": {
+      "type": "structure",
+      "union": true,
+      "members": {
+        "asString": {"shape": "String"},
+        "asNumber": {"shape": "Integer"}
+      }
+    },
+    "ThingWithUnionResponse": {
+      "type": "structure",
+      "members": {
+        "thing": {"shape": "UnionThing"}
+      }
+    },
+    "String": {"type": "string"},
+    "Integer": {"type": "integer"}
   }
 }

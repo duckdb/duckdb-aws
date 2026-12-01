@@ -81,6 +81,7 @@ ServerlessCaller MakeCaller(ClientContext &context, const std::shared_ptr<Aws::A
 	ServerlessCaller caller {DatabaseInstance::GetDatabase(context), provider, region, nullptr};
 	if (UseModelInterpreter(caller.db)) {
 		caller.model = AwsSdkCall::Resolve(context, "redshift-serverless list-workgroups").model;
+		WarnOnUserModelOverride(context, *caller.model);
 	}
 	return caller;
 }

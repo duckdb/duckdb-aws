@@ -184,8 +184,10 @@ S3TablesCaller MakeCaller(ClientContext &context, const string &secret_name, con
 	S3TablesCaller caller {DatabaseInstance::GetDatabase(context), ResolveProvider(context, secret_name), region,
 	                       nullptr, nullptr};
 	if (UseModelInterpreter(caller.db)) {
-		// Any op resolves the whole (baked) service model; individual ops come off it per call.
+		// Any op resolves the whole service model; individual ops come off it per call. The
+		// resolution honors aws_sdk_models_path like aws_sdk_call does - loudly, not silently.
 		caller.model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
+		WarnOnUserModelOverride(context, *caller.model);
 	}
 	return caller;
 }
@@ -421,6 +423,7 @@ void TableBucketsFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 		shared_ptr<const AwsServiceModel> model;
 		if (UseModelInterpreter(db)) {
 			model = AwsSdkCall::Resolve(context, "s3tables list-table-buckets").model;
+			WarnOnUserModelOverride(context, *model);
 		}
 		if (data.throw_on_region_error) {
 			ListRegionTableBuckets(db, provider, model, data.regions[0], state.rows);

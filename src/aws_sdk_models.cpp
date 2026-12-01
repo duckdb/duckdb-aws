@@ -196,8 +196,8 @@ void ParsePaginators(AwsServiceModel &model, const string &text) {
 	}
 }
 
-shared_ptr<const AwsServiceModel> ParseServiceModel(const string &service, const string &service_json,
-                                                    const string &paginators_json) {
+shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const string &service_json,
+                                              const string &paginators_json) {
 	auto model = make_shared_ptr<AwsServiceModel>();
 	model->service_name = service;
 
@@ -402,7 +402,11 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 				if (fs.FileExists(paginators_path)) {
 					paginators_json = ReadWholeFile(fs, paginators_path);
 				}
-				model = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+				auto parsed = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+				// Record where the model came from, so callers can tell (and log) that a
+				// models_path overrode a baked model of the same service.
+				parsed->source_path = models_path;
+				model = std::move(parsed);
 			}
 		}
 	}

@@ -96,7 +96,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    .AddExtensionOption("aws_sdk_models_path",
 	                        "Path to a botocore-style 'data' directory with AWS service models "
 	                        "(<service>/<api-version>/service-2.json). Services found there become callable "
-	                        "through aws_sdk_call in addition to the built-in ones.",
+	                        "through aws_sdk_call in addition to the built-in ones; a directory that contains "
+	                        "a built-in service overrides its baked model - including for the typed functions "
+	                        "when aws_use_model_interpreter is on, which logs a warning.",
 	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
 	// Routes the typed s3tables_* functions and the Redshift Serverless lookups through the
 	// model-driven interpreter (AwsSdkCall) instead of the aws-sdk-cpp clients. Default off:
@@ -108,7 +110,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "their service calls through the model-driven interpreter behind aws_sdk_call "
 	                        "instead of the AWS SDK's generated clients. The requests are identical "
 	                        "(aws_sdk_serialization_fixtures proves it); default false while the SDK remains "
-	                        "the primary path.",
+	                        "the primary path. The typed functions then resolve their service model like "
+	                        "aws_sdk_call: an aws_sdk_models_path containing the service overrides the baked "
+	                        "model, with a logged warning.",
 	                        LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
 	RegisterAwsSdkSerializationFixtures(loader);

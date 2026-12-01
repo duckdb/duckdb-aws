@@ -1,5 +1,6 @@
 #include "utils/utils.hpp"
 #include "aws_default_secret_storage.hpp"
+#include "aws_sdk_models.hpp"
 
 #include "aws_client.hpp"
 
@@ -7,6 +8,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_helper.hpp"
@@ -50,6 +52,16 @@ bool UseModelInterpreter(DatabaseInstance &db) {
 		return BooleanValue::Get(value);
 	}
 	return false;
+}
+
+void WarnOnUserModelOverride(ClientContext &context, const AwsServiceModel &model) {
+	if (model.source_path.empty()) {
+		return;
+	}
+	DUCKDB_LOG_WARNING(context,
+	                   "aws.ModelInterpreter: the typed %s functions are using the service model from "
+	                   "aws_sdk_models_path '%s' instead of the baked-in one",
+	                   model.service_name, model.source_path);
 }
 
 Value StructFieldByName(const Value &strct, const char *name) {

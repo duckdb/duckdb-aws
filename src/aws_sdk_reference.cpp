@@ -441,6 +441,11 @@ string ExpectApiError(FUN &&fun, const string &must_contain) {
 	return StringUtil::Format("expected an error mentioning '%s', got none", must_contain);
 }
 
+//! The offline dry_run cases pin options.endpoint: the resolver otherwise honors the
+//! AWS_ENDPOINT_URL_* environment (by design), which would change the URLs these cases assert
+//! whenever the stub-harness env is exported for the whole run.
+const char *PINNED_S3TABLES_ENDPOINT = "https://s3tables.us-east-1.amazonaws.com";
+
 Value StructChild(const Value &value, const string &child_name) {
 	auto &type = value.type();
 	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
@@ -480,6 +485,7 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		AwsCallOptions options;
 		options.dry_run = true;
 		options.region = "us-east-1";
+		options.endpoint = PINNED_S3TABLES_ENDPOINT;
 		auto result = AwsSdkCall::Execute(context, "s3tables list-table-buckets", maxbuckets_input, options);
 		if (!result.status.ok || result.status.http_status >= 0) {
 			return string("unexpected status");
@@ -518,6 +524,7 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		auto op = AwsSdkCall::Resolve(context, "s3tables list-table-buckets");
 		AwsCallOptions options;
 		options.dry_run = true;
+		options.endpoint = PINNED_S3TABLES_ENDPOINT;
 		auto credentials = Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>(
 		    "aws_sdk_api_tests", "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY");
 		auto result = AwsSdkCall::Execute(DatabaseInstance::GetDatabase(context), op, maxbuckets_input, options,
@@ -552,6 +559,7 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		AwsCallOptions options;
 		options.endpoint = data.endpoint;
 		options.region = "us-east-1";
+		options.json_pages = true; // both representations, to assert their alignment
 		auto result = AwsSdkCall::Execute(context, "s3tables list-table-buckets",
 		                                  Value::STRUCT({{"maxBuckets", Value::INTEGER(1)}}), options);
 		if (!result.status.ok) {
@@ -567,6 +575,25 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		auto buckets = StructChild(result.pages[0], "tableBuckets");
 		auto first_name = StructChild(ListValue::GetChildren(buckets)[0], "name");
 		return first_name == Value("b0") ? string() : "first bucket " + first_name.ToString();
+	});
+	RunApiTest(state, "a json_pages-only execution builds no typed pages", [&] {
+		AwsCallOptions options;
+		options.endpoint = data.endpoint;
+		options.region = "us-east-1";
+		options.typed_pages = false;
+		options.json_pages = true;
+		auto result = AwsSdkCall::Execute(context, "s3tables list-table-buckets",
+		                                  Value::STRUCT({{"maxBuckets", Value::INTEGER(1)}}), options);
+		if (!result.status.ok) {
+			return string("status: ") + result.status.error_code;
+		}
+		if (result.pages_json.size() != 3 || result.page_status.size() != 3) {
+			return StringUtil::Format("json %llu / status %llu", result.pages_json.size(), result.page_status.size());
+		}
+		if (!result.pages.empty() || !result.output.IsNull()) {
+			return string("typed pages were built anyway");
+		}
+		return string();
 	});
 	RunApiTest(state, "an operation without modelled output yields one NULL page", [&] {
 		AwsCallOptions options;
