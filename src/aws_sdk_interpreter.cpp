@@ -1398,6 +1398,20 @@ string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions 
 	if (!options.endpoint.empty()) {
 		return options.endpoint;
 	}
+	// The AWS-standard endpoint override env vars, which the SDK's clients honor too - kept so a
+	// call routed through the interpreter reaches the same endpoint the SDK path would. The
+	// service-specific name comes from the model's serviceId, uppercased, non-alphanumerics to
+	// '_' ("Redshift Serverless" -> AWS_ENDPOINT_URL_REDSHIFT_SERVERLESS).
+	string service_env = "AWS_ENDPOINT_URL_";
+	for (auto c : model.service_id.empty() ? model.service_name : model.service_id) {
+		service_env += StringUtil::CharacterIsAlphaNumeric(c) ? StringUtil::CharacterToUpper(c) : '_';
+	}
+	for (auto env_name : {service_env.c_str(), "AWS_ENDPOINT_URL"}) {
+		auto env = getenv(env_name); // NOLINT(concurrency-mt-unsafe)
+		if (env && *env) {
+			return string(env);
+		}
+	}
 	// TODO: interpret endpoint-rule-set-1.json. For s3tables and redshift-serverless the standard
 	// rules reduce to this template (FIPS and dual-stack variants aside, which options.endpoint covers).
 	return "https://" + model.endpoint_prefix + "." + region + "." + AwsDnsSuffixForRegion(region);

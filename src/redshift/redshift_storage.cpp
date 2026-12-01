@@ -162,7 +162,8 @@ void FillMissingConnectionOptions(RedshiftResolvedConnection &connection, const 
 	connection.db_name = connection.db_name.empty() ? db_name : connection.db_name;
 }
 
-RedshiftResolvedConnection ResolveConnection(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+RedshiftResolvedConnection ResolveConnection(ClientContext &context,
+                                             const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
                                              const RedshiftAttachOptions &attach_options,
                                              const RedshiftAttachTarget &target) {
 	RedshiftResolvedConnection connection;
@@ -174,13 +175,14 @@ RedshiftResolvedConnection ResolveConnection(const std::shared_ptr<Aws::Auth::AW
 	switch (target.type) {
 	case RedshiftTargetType::SERVERLESS_NAMESPACE:
 	case RedshiftTargetType::SERVERLESS_WORKGROUP: {
-		auto resolved_target = RedshiftServerless::ResolveTarget(provider, target.account_id, target.type,
+		auto resolved_target = RedshiftServerless::ResolveTarget(context, provider, target.account_id, target.type,
 		                                                         target.resource_id, target.region);
 		connection.credential_target = resolved_target.credential_target;
 		FillMissingConnectionOptions(connection, resolved_target.endpoint_address, resolved_target.endpoint_port,
 		                             resolved_target.db_name);
-		connection.credentials = RedshiftServerless::GetCredentials(
-		    provider, connection.credential_target, connection.db_name, target.region, attach_options.duration_seconds);
+		connection.credentials =
+		    RedshiftServerless::GetCredentials(context, provider, connection.credential_target, connection.db_name,
+		                                       target.region, attach_options.duration_seconds);
 		return connection;
 	}
 	case RedshiftTargetType::PROVISIONED_NAMESPACE:
@@ -248,7 +250,7 @@ unique_ptr<Catalog> RedshiftAttach(optional_ptr<StorageExtensionInfo> storage_in
 	auto postgres_extension = RequirePostgresStorageExtension(context, "a Redshift cluster");
 
 	auto provider = CredentialsProviderFromSecret(secret, "Redshift");
-	auto connection = ResolveConnection(provider, attach_options, target);
+	auto connection = ResolveConnection(context, provider, attach_options, target);
 	auto cluster_id = connection.credential_target;
 	const auto &host = connection.host;
 	const auto &port = connection.port;
@@ -355,8 +357,8 @@ void Redshift::ResolveArnById(ClientContext &context, const ParsedArn &arn, Atta
 		resolved = Redshift::DescribeCluster(provider, cluster_id, target.region);
 	} else {
 		// ListWorkgroups and GetNamespace for a workgroup; ListNamespaces then ListWorkgroups for a namespace
-		resolved = RedshiftServerless::ResolveTarget(provider, target.account_id, target.type, target.resource_id,
-		                                             target.region);
+		resolved = RedshiftServerless::ResolveTarget(context, provider, target.account_id, target.type,
+		                                             target.resource_id, target.region);
 	}
 
 	// The redshift:// URI the redshift extension takes, pinned to the endpoint found, with the target's own port. It

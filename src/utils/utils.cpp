@@ -11,6 +11,8 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_helper.hpp"
 
+#include <aws/core/utils/DateTime.h>
+
 #include <cstdlib>
 
 namespace duckdb {
@@ -41,6 +43,43 @@ string RegionFromProfile(const string &profile_name) {
 }
 
 } // namespace
+
+bool UseModelInterpreter(DatabaseInstance &db) {
+	Value value;
+	if (db.TryGetCurrentSetting("aws_use_model_interpreter", value) && !value.IsNull()) {
+		return BooleanValue::Get(value);
+	}
+	return false;
+}
+
+Value StructFieldByName(const Value &strct, const char *name) {
+	if (strct.IsNull()) {
+		return Value();
+	}
+	auto &type = strct.type();
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		if (StructType::GetChildName(type, i).GetIdentifierName() == name) {
+			return StructValue::GetChildren(strct)[i];
+		}
+	}
+	return Value();
+}
+
+string StructFieldString(const Value &strct, const char *name) {
+	auto value = StructFieldByName(strct, name);
+	return value.IsNull() ? string() : StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+}
+
+string StructFieldIsoTime(const Value &strct, const char *name) {
+	auto value = StructFieldByName(strct, name);
+	Aws::Utils::DateTime dt;
+	if (!value.IsNull()) {
+		auto micros = value.DefaultCastAs(LogicalType::TIMESTAMP_TZ).GetValue<timestamp_tz_t>().value;
+		dt = Aws::Utils::DateTime(static_cast<int64_t>(micros / 1000));
+	}
+	auto iso = dt.ToGmtString(Aws::Utils::DateFormat::ISO_8601);
+	return {iso.data(), iso.size()};
+}
 
 string ResolveAwsRegion(ClientContext &context, const string &explicit_region, const string &profile_name) {
 	if (!explicit_region.empty()) {

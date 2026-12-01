@@ -85,3 +85,47 @@ FROM aws_sdk_call('s3tables get-table-bucket',
                   options := {on_error: 'raise'});
 ----
 NotFoundException
+
+# ---- the typed functions both ways (aws_use_model_interpreter), live ----
+
+statement ok
+CREATE TABLE live_sdk_buckets AS FROM s3tables_table_buckets('{AWS_S3TABLES_REGION}');
+
+statement ok
+CREATE TABLE live_sdk_ns AS FROM s3tables_namespaces('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
+
+statement ok
+CREATE TABLE live_sdk_tables AS FROM s3tables_tables('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
+
+statement ok
+SET GLOBAL aws_use_model_interpreter=true;
+
+statement ok
+CREATE TABLE live_i_buckets AS FROM s3tables_table_buckets('{AWS_S3TABLES_REGION}');
+
+statement ok
+CREATE TABLE live_i_ns AS FROM s3tables_namespaces('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
+
+statement ok
+CREATE TABLE live_i_tables AS FROM s3tables_tables('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
+
+statement ok
+RESET GLOBAL aws_use_model_interpreter;
+
+query I
+SELECT count(*) FROM ((FROM live_sdk_buckets EXCEPT FROM live_i_buckets)
+                      UNION ALL (FROM live_i_buckets EXCEPT FROM live_sdk_buckets));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM live_sdk_ns EXCEPT FROM live_i_ns)
+                      UNION ALL (FROM live_i_ns EXCEPT FROM live_sdk_ns));
+----
+0
+
+query I
+SELECT count(*) FROM ((FROM live_sdk_tables EXCEPT FROM live_i_tables)
+                      UNION ALL (FROM live_i_tables EXCEPT FROM live_sdk_tables));
+----
+0

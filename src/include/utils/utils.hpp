@@ -33,6 +33,20 @@ const vector<string> &AwsSecretTypes();
 //! Whether a secret of this type can be used to authenticate an AWS API call.
 bool IsAwsSecretType(const string &type);
 
+//! The aws_use_model_interpreter setting: route the typed functions' service calls through the
+//! model-driven interpreter (AwsSdkCall) instead of the aws-sdk-cpp clients. GLOBAL-scoped and
+//! read off the DatabaseInstance, since recipe callbacks run on their own connections.
+bool UseModelInterpreter(DatabaseInstance &db);
+
+//! Readers for the typed page Values AwsSdkCall::Execute returns, used by the typed functions'
+//! interpreter path. Struct child by member name; Value() / "" when the struct is NULL or the
+//! member absent.
+Value StructFieldByName(const Value &strct, const char *name);
+string StructFieldString(const Value &strct, const char *name);
+//! A TIMESTAMPTZ member formatted through the SDK's DateTime::ToGmtString(ISO_8601), so the
+//! interpreter path prints timestamps exactly as the SDK path does (the epoch when unset).
+string StructFieldIsoTime(const Value &strct, const char *name);
+
 //! Find the secret holding the AWS identity to authenticate with. A named secret must be one of
 //! AwsSecretTypes(); when unnamed, there must be exactly one secret of the most-preferred type
 //! that is present. Throws rather than returning null.

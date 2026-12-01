@@ -69,12 +69,16 @@ struct Redshift {
 
 struct RedshiftServerless {
 	//! Resolve a workgroup or namespace ARN resource ID to the single workgroup endpoint that serves it.
-	static RedshiftTargetInfo ResolveTarget(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	//! The context picks the call path (aws_use_model_interpreter) and anchors the interpreter's model
+	//! resolution; the AWS identity stays the caller-resolved `provider`.
+	static RedshiftTargetInfo ResolveTarget(ClientContext &context,
+	                                        const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                        const string &account_id, RedshiftTargetType target_type,
 	                                        const string &resource_id, const string &region);
 
 	//! Request temporary database credentials for a Serverless workgroup via GetCredentials.
-	static RedshiftIamCredentials GetCredentials(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	static RedshiftIamCredentials GetCredentials(ClientContext &context,
+	                                             const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                             const string &workgroup_name, const string &db_name,
 	                                             const string &region, int duration_seconds);
 };

@@ -18,3 +18,12 @@ Run it manually:
 
 The test is gated on AWS_SDK_CALL_STUB_ENDPOINT, so it is skipped unless the stub is up
 (not wired into CI yet, same as the refresh-test harness).
+
+test/sql/env/s3tables_interpreter_stub.test additionally runs the typed s3tables_*
+functions BOTH ways (aws_use_model_interpreter off = aws-sdk-cpp, on = the interpreter)
+against this stub and diffs the full results; the SDK path reaches the stub through the
+endpoint env var both paths honor:
+
+    AWS_SDK_CALL_STUB_ENDPOINT=http://127.0.0.1:18931 \
+    AWS_ENDPOINT_URL_S3TABLES=http://127.0.0.1:18931 \
+        build/reldebug/test/unittest "test/sql/env/s3tables_interpreter_stub.test"

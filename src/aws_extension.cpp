@@ -98,6 +98,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "(<service>/<api-version>/service-2.json). Services found there become callable "
 	                        "through aws_sdk_call in addition to the built-in ones.",
 	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
+	// Routes the typed s3tables_* functions and the Redshift Serverless lookups through the
+	// model-driven interpreter (AwsSdkCall) instead of the aws-sdk-cpp clients. Default off:
+	// the SDK path stays the default until the interpreter has carried these calls for a
+	// while; docs/aws_sdk_call_replacements.md maps every SDK call to its replacement.
+	DBConfig::GetConfig(loader.GetDatabaseInstance())
+	    .AddExtensionOption("aws_use_model_interpreter",
+	                        "Make the typed AWS functions (s3tables_*, the Redshift Serverless lookups) perform "
+	                        "their service calls through the model-driven interpreter behind aws_sdk_call "
+	                        "instead of the AWS SDK's generated clients. The requests are identical "
+	                        "(aws_sdk_serialization_fixtures proves it); default false while the SDK remains "
+	                        "the primary path.",
+	                        LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
 	RegisterAwsSdkSerializationFixtures(loader);
 }
