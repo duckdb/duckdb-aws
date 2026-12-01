@@ -32,7 +32,10 @@ set(EXTENSION_SOURCES
     src/aws_sdk_models.cpp
     src/aws_sdk_models_generated.cpp
     src/aws_sdk_reference.cpp
+    src/aws_sdk_xml_protocols.cpp
     src/aws_secret.cpp
+    src/aws_xml.cpp
+    src/aws_xml_tests.cpp
     src/cloudformation_functions.cpp
     src/create_aws_legacy_function_stubs.cpp
     src/rds/rds_utils.cpp

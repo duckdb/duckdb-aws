@@ -1,0 +1,636 @@
+//! The 'query' and 'rest-xml' wire protocols of the aws_sdk_call interpreter.
+//!
+//! query    - form-encoded POST bodies (Action=...&Version=...&<C2J-flattened members>) with
+//!            XML responses wrapped in <OperationNameResponse><OperationNameResult>; used by
+//!            cloudformation, rds and redshift.
+//! rest-xml - uri/querystring/header members like rest-json, XML request bodies (the input's
+//!            payload member), XML responses whose root element IS the output structure (or
+//!            its payload member); used by s3. Bucket operations ride S3's virtual-host
+//!            addressing when the endpoint is the model's default.
+//!
+//! XML is read and written by the minimal parser in aws_xml.cpp - see the rationale there.
+
+#include "aws_sdk_wire.hpp"
+#include "aws_xml.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
+
+#include <aws/core/utils/memory/stl/AWSString.h>
+#include <aws/core/utils/StringUtils.h>
+
+namespace duckdb {
+
+namespace {
+
+using Aws::Utils::Json::JsonValue;
+using Aws::Utils::Json::JsonView;
+
+string FromAws(const Aws::String &s) {
+	return {s.data(), s.size()};
+}
+
+Aws::String ToAws(const string &s) {
+	return {s.data(), s.size()};
+}
+
+//===--------------------------------------------------------------------===//
+// query: C2J form-encoding (the flattening rules botocore's QuerySerializer
+// and the SDK's generated query clients implement)
+//===--------------------------------------------------------------------===//
+
+void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, JsonView node, const string &prefix,
+                        vector<pair<string, string>> &params) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		for (auto &member : shape.members) {
+			auto key = ToAws(member.name);
+			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
+				continue;
+			}
+			auto child_prefix = prefix.empty() ? member.location_name : prefix + "." + member.location_name;
+			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params);
+		}
+		break;
+	}
+	case AwsShapeType::LIST: {
+		auto array = node.AsArray();
+		if (array.GetLength() == 0) {
+			// An empty list is sent as the bare key, which is how "clear this" is spelled.
+			params.emplace_back(prefix, "");
+			break;
+		}
+		string list_prefix;
+		if (shape.flattened) {
+			// Flattened: entries hang off the parent; a locationName on the list's member
+			// replaces the last path segment.
+			list_prefix = prefix;
+			if (!shape.list_member_location_name.empty()) {
+				auto dot = prefix.rfind('.');
+				list_prefix =
+				    (dot == string::npos ? string() : prefix.substr(0, dot + 1)) + shape.list_member_location_name;
+			}
+		} else {
+			list_prefix =
+			    prefix + "." + (shape.list_member_location_name.empty() ? "member" : shape.list_member_location_name);
+		}
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			SerializeQueryNode(model, shape.list_member_shape, array[i], list_prefix + "." + std::to_string(i + 1),
+			                   params);
+		}
+		break;
+	}
+	case AwsShapeType::MAP: {
+		auto full_prefix = shape.flattened ? prefix : prefix + ".entry";
+		auto key_name = shape.map_key_location_name.empty() ? "key" : shape.map_key_location_name;
+		auto value_name = shape.map_value_location_name.empty() ? "value" : shape.map_value_location_name;
+		idx_t i = 1;
+		for (const auto &entry : node.GetAllObjects()) {
+			auto base = full_prefix + "." + std::to_string(i++);
+			params.emplace_back(base + "." + key_name, FromAws(entry.first));
+			SerializeQueryNode(model, shape.map_value_shape, entry.second, base + "." + value_name, params);
+		}
+		break;
+	}
+	default:
+		params.emplace_back(prefix, AwsJsonScalarToText(node, shape, "query"));
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// rest-xml: request body serialization
+//===--------------------------------------------------------------------===//
+
+void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node);
+
+void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const AwsMember &member, JsonView node) {
+	auto &member_shape = model.RequireShape(member.shape);
+	if (member_shape.type == AwsShapeType::LIST) {
+		auto array = node.AsArray();
+		auto inner_name =
+		    member_shape.list_member_location_name.empty() ? "member" : member_shape.list_member_location_name;
+		if (member_shape.flattened) {
+			// Repeated <locationName> elements straight under the parent.
+			for (size_t i = 0; i < array.GetLength(); i++) {
+				writer.Open(member.location_name);
+				WriteXmlShape(writer, model, member_shape.list_member_shape, array[i]);
+				writer.Close();
+			}
+		} else {
+			writer.Open(member.location_name);
+			for (size_t i = 0; i < array.GetLength(); i++) {
+				writer.Open(inner_name);
+				WriteXmlShape(writer, model, member_shape.list_member_shape, array[i]);
+				writer.Close();
+			}
+			writer.Close();
+		}
+		return;
+	}
+	writer.Open(member.location_name);
+	WriteXmlShape(writer, model, member.shape, node);
+	writer.Close();
+}
+
+void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		// Model-file order (xml_order) when the baked model carries it: rest-xml bodies are
+		// xs:sequence, so element order is part of the wire format.
+		vector<idx_t> fallback_order;
+		const auto *order = &shape.xml_order;
+		if (order->empty()) {
+			for (idx_t i = 0; i < shape.members.size(); i++) {
+				fallback_order.push_back(i);
+			}
+			order = &fallback_order;
+		}
+		for (auto member_idx : *order) {
+			auto &member = shape.members[member_idx];
+			auto key = ToAws(member.name);
+			if (!member.location.empty() || !node.KeyExists(key) || node.GetObject(key).IsNull()) {
+				continue;
+			}
+			WriteXmlMember(writer, model, member, node.GetObject(key));
+		}
+		break;
+	}
+	case AwsShapeType::MAP: {
+		// No operation this extension re-points sends an XML map; the C2J rules (entry/key/value,
+		// flattened variants) can be added when one appears.
+		throw NotImplementedException("rest-xml request serialization of map shape '%s' is not supported yet",
+		                              shape.name);
+	}
+	case AwsShapeType::LIST:
+		// Lists are serialized by WriteXmlMember, which owns the element naming.
+		throw InternalException("WriteXmlShape reached a bare list shape '%s'", shape.name);
+	default:
+		writer.Text(AwsJsonScalarToText(node, shape, "body"));
+	}
+}
+
+//! S3 virtual-host addressing applies to DNS-compatible bucket names: 3-63 chars of
+//! [a-z0-9-], no leading/trailing '-', and no dots (a dotted bucket breaks the TLS
+//! wildcard certificate, so it stays path-style - same rule the SDK applies).
+bool DnsCompatibleBucketName(const string &bucket) {
+	if (bucket.size() < 3 || bucket.size() > 63) {
+		return false;
+	}
+	for (auto c : bucket) {
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+			return false;
+		}
+	}
+	return bucket.front() != '-' && bucket.back() != '-';
+}
+
+//===--------------------------------------------------------------------===//
+// XML responses -> the canonical JSON tree, guided by the output shape
+//===--------------------------------------------------------------------===//
+
+JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_name, const AwsXmlNode &node);
+
+JsonValue XmlScalarToJson(const AwsShape &shape, const string &text) {
+	JsonValue result;
+	switch (shape.type) {
+	case AwsShapeType::INTEGER:
+	case AwsShapeType::SHORT:
+	case AwsShapeType::BYTE:
+	case AwsShapeType::LONG:
+		try {
+			return result.AsInt64(std::stoll(text));
+		} catch (std::exception &) {
+			throw InvalidInputException("expected an integer for XML element of shape '%s', got '%s'", shape.name,
+			                            text);
+		}
+	case AwsShapeType::FLOAT:
+	case AwsShapeType::DOUBLE:
+	case AwsShapeType::BIG_DECIMAL:
+		try {
+			return result.AsDouble(std::stod(text));
+		} catch (std::exception &) {
+			throw InvalidInputException("expected a number for XML element of shape '%s', got '%s'", shape.name, text);
+		}
+	case AwsShapeType::BOOLEAN:
+		return result.AsBool(text == "true");
+	default:
+		// string/enum/timestamp/blob: text as-is (timestamps stay ISO8601 strings, blobs
+		// stay base64) - AwsJsonToValue converts both into typed Values downstream.
+		return result.AsString(ToAws(text));
+	}
+}
+
+JsonValue XmlListToJson(const AwsServiceModel &model, const AwsShape &list_shape,
+                        const vector<const AwsXmlNode *> &elements) {
+	JsonValue result;
+	Aws::Utils::Array<JsonValue> array(elements.size());
+	for (idx_t i = 0; i < elements.size(); i++) {
+		array[i] = XmlToJsonByShape(model, list_shape.list_member_shape, *elements[i]);
+	}
+	return result.AsArray(array);
+}
+
+JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_name, const AwsXmlNode &node) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		JsonValue result;
+		result.AsObject(JsonValue());
+		for (auto &member : shape.members) {
+			if (member.location == "header" || member.location == "headers" || member.location == "statusCode") {
+				continue; // filled from the response headers by the caller
+			}
+			auto &member_shape = model.RequireShape(member.shape);
+			if (member_shape.type == AwsShapeType::LIST && member_shape.flattened) {
+				// Flattened: repeated elements named by the member's locationName (falling back
+				// to the list member's own name) directly under this node.
+				auto elements = node.Children(member.location_name);
+				if (elements.empty() && !member_shape.list_member_location_name.empty()) {
+					elements = node.Children(member_shape.list_member_location_name);
+				}
+				if (!elements.empty()) {
+					result.WithObject(ToAws(member.name), XmlListToJson(model, member_shape, elements));
+				}
+				continue;
+			}
+			auto child = node.Child(member.location_name);
+			if (!child) {
+				continue;
+			}
+			if (member_shape.type == AwsShapeType::LIST) {
+				auto inner_name =
+				    member_shape.list_member_location_name.empty() ? "member" : member_shape.list_member_location_name;
+				result.WithObject(ToAws(member.name), XmlListToJson(model, member_shape, child->Children(inner_name)));
+				continue;
+			}
+			result.WithObject(ToAws(member.name), XmlToJsonByShape(model, member.shape, *child));
+		}
+		return result;
+	}
+	case AwsShapeType::MAP: {
+		// <entry><key>..</key><value>..</value></entry>* (wrapped form; flattened maps repeat
+		// the entry elements under the parent, which lands here as the node's own children).
+		JsonValue result;
+		result.AsObject(JsonValue());
+		auto key_name = shape.map_key_location_name.empty() ? "key" : shape.map_key_location_name;
+		auto value_name = shape.map_value_location_name.empty() ? "value" : shape.map_value_location_name;
+		for (auto entry : node.Children("entry")) {
+			auto value_node = entry->Child(value_name);
+			if (!value_node) {
+				continue;
+			}
+			result.WithObject(ToAws(entry->ChildText(key_name)),
+			                  XmlToJsonByShape(model, shape.map_value_shape, *value_node));
+		}
+		return result;
+	}
+	case AwsShapeType::LIST:
+		// Reached only when a list element is itself a list; C2J does not produce this.
+		throw NotImplementedException("rest-xml response parsing of a nested bare list ('%s') is not supported",
+		                              shape.name);
+	default:
+		return XmlScalarToJson(shape, node.text);
+	}
+}
+
+JsonValue GenericXmlToJson(const AwsXmlNode &node) {
+	JsonValue result;
+	if (node.children.empty()) {
+		return result.AsString(ToAws(node.text));
+	}
+	result.AsObject(JsonValue());
+	// Group repeated element names into arrays; first-appearance order is lost to the JSON
+	// object representation, which is fine for a diagnostic rendering.
+	vector<string> order;
+	case_insensitive_map_t<vector<const AwsXmlNode *>> grouped;
+	for (auto &child : node.children) {
+		auto entry = grouped.find(child->name);
+		if (entry == grouped.end()) {
+			order.push_back(child->name);
+			grouped[child->name] = {child.get()};
+		} else {
+			entry->second.push_back(child.get());
+		}
+	}
+	for (auto &name : order) {
+		auto &nodes = grouped[name];
+		if (nodes.size() == 1) {
+			result.WithObject(ToAws(name), GenericXmlToJson(*nodes[0]));
+		} else {
+			Aws::Utils::Array<JsonValue> array(nodes.size());
+			for (idx_t i = 0; i < nodes.size(); i++) {
+				array[i] = GenericXmlToJson(*nodes[i]);
+			}
+			JsonValue list;
+			result.WithObject(ToAws(name), list.AsArray(array));
+		}
+	}
+	return result;
+}
+
+} // namespace
+
+//===--------------------------------------------------------------------===//
+// Public entry points (aws_sdk_wire.hpp)
+//===--------------------------------------------------------------------===//
+
+UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	UnsignedRequest request;
+	request.method = operation.http_method.empty() ? "POST" : operation.http_method;
+	request.path_parts.emplace_back(PathPartKind::LITERAL, operation.request_uri.empty() ? "/" : operation.request_uri);
+
+	vector<pair<string, string>> params;
+	params.emplace_back("Action", operation.name);
+	if (!operation.input_shape.empty()) {
+		SerializeQueryNode(model, operation.input_shape, inputs, string(), params);
+	}
+	params.emplace_back("Version", model.api_version);
+
+	// Keys are plain C2J member paths ([A-Za-z0-9._]); values are URL-encoded with the same
+	// routine the SDK's generated query clients use, so the body matches theirs byte-wise
+	// modulo parameter order.
+	string body;
+	for (auto &param : params) {
+		if (!body.empty()) {
+			body += "&";
+		}
+		body += param.first + "=" + FromAws(Aws::Utils::StringUtils::URLEncode(param.second.c_str()));
+	}
+	request.body = std::move(body);
+	request.has_body = true;
+	request.headers.emplace_back("content-type", "application/x-www-form-urlencoded");
+	return request;
+}
+
+UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+                                       const string &endpoint_url, const string &region) {
+	UnsignedRequest request;
+	request.method = operation.http_method;
+	if (request.method == "PATCH") {
+		// Same transport limitation the rest-json serializer refuses loudly.
+		throw NotImplementedException("operation %s uses HTTP PATCH, which aws_sdk_call does not support yet",
+		                              operation.name);
+	}
+
+	auto uri_template = operation.request_uri;
+	string static_query;
+	auto question = uri_template.find('?');
+	if (question != string::npos) {
+		static_query = uri_template.substr(question + 1);
+		uri_template = uri_template.substr(0, question);
+	}
+
+	const AwsShape *input_shape = nullptr;
+	if (!operation.input_shape.empty()) {
+		input_shape = &model.RequireShape(operation.input_shape);
+	}
+
+	// S3 virtual-host addressing: /{Bucket}... becomes https://<bucket>.s3.<region>... when the
+	// endpoint is the model's default (an override - stub, custom gateway - stays path-style,
+	// which every S3-compatible endpoint accepts) and the name is DNS-compatible.
+	if (model.endpoint_prefix == "s3" && input_shape && StringUtil::StartsWith(uri_template, "/{Bucket}") &&
+	    endpoint_url == AwsDefaultEndpoint(model, region)) {
+		if (inputs.KeyExists("Bucket") && inputs.GetObject("Bucket").IsString()) {
+			auto bucket = FromAws(inputs.GetObject("Bucket").AsString());
+			if (DnsCompatibleBucketName(bucket)) {
+				request.host_prefix = bucket;
+				uri_template = uri_template.substr(strlen("/{Bucket}"));
+				if (uri_template.empty()) {
+					uri_template = "/";
+				}
+			}
+		}
+	}
+
+	if (input_shape) {
+		AwsExpandRequestUri(uri_template, *input_shape, inputs, model, request.path_parts);
+	} else {
+		request.path_parts.emplace_back(PathPartKind::LITERAL, uri_template);
+	}
+	if (!static_query.empty()) {
+		for (auto &kv : StringUtil::Split(static_query, '&')) {
+			auto eq = kv.find('=');
+			if (eq == string::npos) {
+				request.query.emplace_back(kv, "");
+			} else {
+				request.query.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+			}
+		}
+	}
+
+	if (input_shape) {
+		for (auto &member : input_shape->members) {
+			auto key = ToAws(member.name);
+			bool present = inputs.KeyExists(key) && !inputs.GetObject(key).IsNull();
+			auto &member_shape = model.RequireShape(member.shape);
+			if (member.location == "uri") {
+				// The virtual-host bucket was consumed above; everything else by the template.
+				continue;
+			}
+			if (member.location == "querystring") {
+				if (!present) {
+					continue;
+				}
+				auto node = inputs.GetObject(key);
+				if (node.IsListType()) {
+					auto array = node.AsArray();
+					for (size_t i = 0; i < array.GetLength(); i++) {
+						request.query.emplace_back(
+						    member.location_name,
+						    AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
+						                        "querystring"));
+					}
+				} else if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
+					for (const auto &entry : node.GetAllObjects()) {
+						request.query.emplace_back(FromAws(entry.first),
+						                           AwsJsonScalarToText(entry.second,
+						                                               model.RequireShape(member_shape.map_value_shape),
+						                                               "querystring"));
+					}
+				} else {
+					request.query.emplace_back(member.location_name,
+					                           AwsJsonScalarToText(node, member_shape, "querystring"));
+				}
+				continue;
+			}
+			if (member.location == "header") {
+				if (present) {
+					request.headers.emplace_back(member.location_name,
+					                             AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header"));
+				}
+				continue;
+			}
+			if (member.location == "headers") {
+				if (present && inputs.GetObject(key).IsObject()) {
+					for (const auto &entry : inputs.GetObject(key).GetAllObjects()) {
+						request.headers.emplace_back(member.location_name + FromAws(entry.first),
+						                             FromAws(entry.second.AsString()));
+					}
+				}
+				continue;
+			}
+			if (member.location == "statusCode") {
+				continue;
+			}
+			// A body member. rest-xml bodies this extension sends are always a payload member;
+			// C2J rest-xml inputs without one exist (Route53) but are not interpreted yet.
+			if (input_shape->payload.empty() || member.name != input_shape->payload) {
+				if (present) {
+					throw NotImplementedException(
+					    "operation %s models rest-xml body member '%s' outside a payload, which aws_sdk_call "
+					    "does not support yet",
+					    operation.name, member.name);
+				}
+				continue;
+			}
+			if (!present) {
+				continue;
+			}
+			auto node = inputs.GetObject(key);
+			if (member_shape.type == AwsShapeType::BLOB || member_shape.type == AwsShapeType::STRING) {
+				request.body = FromAws(node.AsString());
+				if (member_shape.type == AwsShapeType::BLOB) {
+					request.body = Blob::FromBase64(string_t(request.body));
+				}
+			} else {
+				AwsXmlWriter writer;
+				vector<pair<string, string>> attrs;
+				if (!member.xml_namespace.empty()) {
+					attrs.emplace_back("xmlns", member.xml_namespace);
+				}
+				writer.Open(member.location_name, attrs);
+				WriteXmlShape(writer, model, member.shape, node);
+				writer.Close();
+				request.body = writer.Finish();
+			}
+			request.has_body = true;
+		}
+	}
+
+	if (request.has_body) {
+		request.headers.emplace_back("content-type", "application/xml");
+		if (operation.checksum_required) {
+			// What the AWS SDK (1.11.820) computes for checksum-required operations when the
+			// caller picked no algorithm: CRC-64/NVMe of the payload, base64, in this header.
+			request.headers.emplace_back("x-amz-checksum-crc64nvme", AwsCrc64NvmeBase64(request.body));
+		}
+	}
+	if (request.has_body && request.method != "POST" && request.method != "PUT") {
+		// Same transport + SigV4 constraint the rest-json serializer documents.
+		throw NotImplementedException(
+		    "operation %s sends a request body on HTTP %s, which aws_sdk_call does not support yet", operation.name,
+		    request.method);
+	}
+	return request;
+}
+
+Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, const AwsOperation &operation,
+                                                 const string &body) {
+	JsonValue empty;
+	empty.AsObject(JsonValue());
+	if (operation.output_shape.empty()) {
+		// e.g. DeleteStack: <DeleteStackResponse><ResponseMetadata/></DeleteStackResponse>.
+		// Nothing modelled to read; the request id already came from the headers.
+		return empty;
+	}
+	auto &output_shape = model.RequireShape(operation.output_shape);
+
+	// A string/blob output payload is the raw body, not XML.
+	if (model.protocol == "rest-xml" && !output_shape.payload.empty()) {
+		for (auto &member : output_shape.members) {
+			if (member.name != output_shape.payload) {
+				continue;
+			}
+			auto &payload_shape = model.RequireShape(member.shape);
+			if (payload_shape.type == AwsShapeType::STRING || payload_shape.type == AwsShapeType::BLOB) {
+				JsonValue result;
+				result.AsObject(JsonValue());
+				result.WithObject(ToAws(member.name), JsonValue().AsString(ToAws(body)));
+				return result;
+			}
+			// A structure payload: the response root element IS that member.
+			auto root = ParseAwsXml(body);
+			JsonValue result;
+			result.AsObject(JsonValue());
+			result.WithObject(ToAws(member.name), XmlToJsonByShape(model, member.shape, *root));
+			return result;
+		}
+		throw InternalException("output shape '%s' names payload member '%s' that does not exist", output_shape.name,
+		                        output_shape.payload);
+	}
+
+	auto root = ParseAwsXml(body);
+	const AwsXmlNode *result_node = root.get();
+	if (model.protocol == "query" && !operation.result_wrapper.empty()) {
+		auto wrapped = root->Child(operation.result_wrapper);
+		if (wrapped) {
+			result_node = wrapped;
+		}
+	}
+	return XmlToJsonByShape(model, operation.output_shape, *result_node);
+}
+
+string AwsXmlToGenericJsonText(const string &body) {
+	auto root = ParseAwsXml(body);
+	return FromAws(GenericXmlToJson(*root).View().WriteCompact());
+}
+
+bool ParseAwsXmlErrorBody(const string &body, string &code, string &message, string &request_id) {
+	unique_ptr<AwsXmlNode> root;
+	try {
+		root = ParseAwsXml(body);
+	} catch (std::exception &) {
+		return false;
+	}
+	const AwsXmlNode *error = nullptr;
+	if (root->name == "ErrorResponse") {
+		// The query protocol: <ErrorResponse><Error><Code/><Message/></Error><RequestId/>
+		error = root->Child("Error");
+		request_id = root->ChildText("RequestId");
+	} else if (root->name == "Error") {
+		// S3's rest-xml: <Error><Code/><Message/><RequestId/></Error>
+		error = root.get();
+		request_id = root->ChildText("RequestId");
+	}
+	if (!error) {
+		return false;
+	}
+	code = error->ChildText("Code");
+	message = error->ChildText("Message");
+	return !code.empty() || !message.empty();
+}
+
+string AwsCrc64NvmeBase64(const string &data) {
+	// CRC-64/NVMe: reflected polynomial 0x9A6C9329AC4BC9B5, init and xorout all-ones -
+	// the checksum aws-checksums computes for the SDK's x-amz-checksum-crc64nvme header.
+	static constexpr uint64_t POLY = 0x9A6C9329AC4BC9B5ULL;
+	static uint64_t table[256];
+	static bool table_built = [] {
+		for (uint32_t i = 0; i < 256; i++) {
+			uint64_t crc = i;
+			for (int bit = 0; bit < 8; bit++) {
+				crc = (crc >> 1) ^ ((crc & 1) ? POLY : 0);
+			}
+			table[i] = crc;
+		}
+		return true;
+	}();
+	(void)table_built;
+
+	uint64_t crc = ~0ULL;
+	for (unsigned char c : data) {
+		crc = table[(crc ^ c) & 0xFF] ^ (crc >> 8);
+	}
+	crc = ~crc;
+
+	char bytes[8];
+	for (int i = 0; i < 8; i++) {
+		bytes[i] = static_cast<char>((crc >> (56 - 8 * i)) & 0xFF);
+	}
+	return Blob::ToBase64(string_t(bytes, 8));
+}
+
+} // namespace duckdb

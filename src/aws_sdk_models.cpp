@@ -118,6 +118,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	if (def.KeyExists("payload")) {
 		shape.payload = FromAws(def.GetString("payload"));
 	}
+	shape.flattened = def.KeyExists("flattened") && def.GetBool("flattened");
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
 		set<string> required;
@@ -128,8 +129,11 @@ AwsShape ParseShape(const string &name, JsonView def) {
 			}
 		}
 		if (def.KeyExists("members")) {
-			// NOTE: Aws::Map iteration is alphabetical, so the model's member order is not preserved.
-			// Nothing in the interpreter depends on it; JSON bodies are order-insensitive on the wire.
+			// NOTE: Aws::Map iteration is alphabetical, so the model's member order is not preserved
+			// here. JSON bodies and query form bodies are order-insensitive on the wire; rest-xml
+			// bodies are not (xs:sequence), which is why the BAKED models carry an explicit
+			// "memberOrder" (pack_aws_models.py) that the block below restores. A raw botocore
+			// directory read via aws_sdk_models_path stays alphabetical.
 			for (const auto &entry : def.GetObject("members").GetAllObjects()) {
 				AwsMember member;
 				member.name = FromAws(entry.first);
@@ -140,19 +144,55 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				member.location_name = entry.second.KeyExists("locationName")
 				                           ? FromAws(entry.second.GetString("locationName"))
 				                           : member.name;
+				if (entry.second.KeyExists("xmlNamespace")) {
+					auto ns = entry.second.GetObject("xmlNamespace");
+					if (ns.IsObject() && ns.KeyExists("uri")) {
+						member.xml_namespace = FromAws(ns.GetString("uri"));
+					} else if (ns.IsString()) {
+						member.xml_namespace = FromAws(ns.AsString());
+					}
+				}
 				member.required = required.count(member.name) > 0;
 				shape.members.push_back(std::move(member));
 			}
 		}
+		if (def.KeyExists("memberOrder")) {
+			// The model-file member order, kept SEPARATE from `members` (whose alphabetical order
+			// is pinned behavior for columns mode): only the rest-xml body writer follows it.
+			auto order = def.GetArray("memberOrder");
+			for (size_t i = 0; i < order.GetLength(); i++) {
+				auto name = FromAws(order[i].AsString());
+				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+					if (shape.members[member_idx].name == name) {
+						shape.xml_order.push_back(member_idx);
+						break;
+					}
+				}
+			}
+		}
 		break;
 	}
-	case AwsShapeType::LIST:
-		shape.list_member_shape = FromAws(def.GetObject("member").GetString("shape"));
+	case AwsShapeType::LIST: {
+		auto member = def.GetObject("member");
+		shape.list_member_shape = FromAws(member.GetString("shape"));
+		if (member.KeyExists("locationName")) {
+			shape.list_member_location_name = FromAws(member.GetString("locationName"));
+		}
 		break;
-	case AwsShapeType::MAP:
-		shape.map_key_shape = FromAws(def.GetObject("key").GetString("shape"));
-		shape.map_value_shape = FromAws(def.GetObject("value").GetString("shape"));
+	}
+	case AwsShapeType::MAP: {
+		auto key = def.GetObject("key");
+		auto value = def.GetObject("value");
+		shape.map_key_shape = FromAws(key.GetString("shape"));
+		shape.map_value_shape = FromAws(value.GetString("shape"));
+		if (key.KeyExists("locationName")) {
+			shape.map_key_location_name = FromAws(key.GetString("locationName"));
+		}
+		if (value.KeyExists("locationName")) {
+			shape.map_value_location_name = FromAws(value.GetString("locationName"));
+		}
 		break;
+	}
 	default:
 		break;
 	}
@@ -236,7 +276,20 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			op.input_shape = FromAws(def.GetObject("input").GetString("shape"));
 		}
 		if (def.KeyExists("output")) {
-			op.output_shape = FromAws(def.GetObject("output").GetString("shape"));
+			auto output = def.GetObject("output");
+			op.output_shape = FromAws(output.GetString("shape"));
+			if (output.KeyExists("resultWrapper")) {
+				op.result_wrapper = FromAws(output.GetString("resultWrapper"));
+			}
+		}
+		if (def.KeyExists("httpChecksumRequired") && def.GetBool("httpChecksumRequired")) {
+			op.checksum_required = true;
+		}
+		if (def.KeyExists("httpChecksum")) {
+			auto checksum = def.GetObject("httpChecksum");
+			if (checksum.KeyExists("requestChecksumRequired") && checksum.GetBool("requestChecksumRequired")) {
+				op.checksum_required = true;
+			}
 		}
 		model->operations[op.name] = std::move(op);
 	}

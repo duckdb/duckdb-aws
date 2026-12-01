@@ -57,6 +57,8 @@ struct AwsMember {
 	string location;
 	//! The name on the wire; defaults to the member name
 	string location_name;
+	//! rest-xml: the xmlns URI the member's XML element declares ("" for none)
+	string xml_namespace;
 	bool required = false;
 };
 
@@ -73,13 +75,25 @@ struct AwsShape {
 	//! structure: the members, in alphabetical order (Aws::Map iteration order at parse time),
 	//! NOT model order — columns-mode output columns come out alphabetically too
 	vector<AwsMember> members;
+	//! structure (baked models only): indices into `members` in MODEL-file order, which is what
+	//! rest-xml request bodies must follow (xs:sequence). Empty for a raw botocore directory
+	//! (aws_sdk_models_path), where the alphabetical `members` order stands in.
+	vector<idx_t> xml_order;
 	//! structure: the member that is the HTTP payload ("" when the body is the whole structure)
 	string payload;
 	//! list: element shape
 	string list_member_shape;
+	//! list (query/rest-xml): the element name of one entry; "" means the protocol default
+	//! ("member" for query and wrapped rest-xml lists)
+	string list_member_location_name;
+	//! list/map (query/rest-xml): flattened = entries repeat under the parent, no wrapper element
+	bool flattened = false;
 	//! map: key and value shapes
 	string map_key_shape;
 	string map_value_shape;
+	//! map (query): the wire names of one entry's key/value; "" means "key"/"value"
+	string map_key_location_name;
+	string map_value_location_name;
 };
 
 struct AwsPaginator {
@@ -99,6 +113,11 @@ struct AwsOperation {
 	//! Shape names; empty when the operation has no modelled input/output
 	string input_shape;
 	string output_shape;
+	//! query protocol: the element wrapping the output inside <OperationNameResponse>
+	string result_wrapper;
+	//! The operation requires a request checksum (httpChecksumRequired, or
+	//! httpChecksum.requestChecksumRequired); S3's Put/DeleteObjects ops carry this
+	bool checksum_required = false;
 };
 
 class AwsServiceModel {

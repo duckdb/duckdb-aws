@@ -125,6 +125,7 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 	for (idx_t page = 0; page < MAX_PAGES; page++) {
 		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, region, endpoint, credentials);
 		result.status = call.status;
+		result.response_headers = call.response_headers;
 		if (!call.status.ok) {
 			if (options.raise_on_error) {
 				ThrowAwsSdkCallError(op_label, call.status);
@@ -146,7 +147,9 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			}
 		}
 		if (options.json_pages) {
-			result.pages_json.push_back(AwsJsonToString(call.body.View()));
+			// XML protocols carry their generic JSON rendering in raw_json; the JSON protocols'
+			// raw body is the canonical tree itself.
+			result.pages_json.push_back(call.raw_json.empty() ? AwsJsonToString(call.body.View()) : call.raw_json);
 		}
 		result.page_status.push_back(call.status);
 

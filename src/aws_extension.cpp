@@ -116,6 +116,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
 	RegisterAwsSdkSerializationFixtures(loader);
+	RegisterAwsXmlTests(loader);
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

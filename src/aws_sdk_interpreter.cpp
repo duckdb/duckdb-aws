@@ -1,6 +1,7 @@
 #include "aws_sdk_interpreter.hpp"
 
 #include "aws_http_client.hpp"
+#include "aws_sdk_wire.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -391,11 +392,14 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 	}
 }
 
+} // namespace
+
 //===--------------------------------------------------------------------===//
-// Request serialization
+// Request serialization (shared helpers + the json / rest-json protocols; the
+// query / rest-xml protocols live in aws_sdk_xml_protocols.cpp)
 //===--------------------------------------------------------------------===//
 
-string JsonScalarToText(JsonView node, const AwsShape &shape, const char *where) {
+string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *where) {
 	if (node.IsString()) {
 		return FromAws(node.AsString());
 	}
@@ -416,23 +420,8 @@ string JsonScalarToText(JsonView node, const AwsShape &shape, const char *where)
 	throw InvalidInputException("cannot serialize member '%s' into the request %s", shape.name, where);
 }
 
-//! How a path part is added to the URI, mirroring what the SDK's generated clients do: literal
-//! template text via AddPathSegments, a {label} value via AddPathSegment (one segment, inner '/'
-//! percent-encoded), a greedy {label+} value via AddPathSegments ('/' kept as separators).
-enum class PathPartKind : uint8_t { LITERAL, SEGMENT, GREEDY };
-
-struct UnsignedRequest {
-	string method;
-	vector<pair<PathPartKind, string>> path_parts;
-	vector<pair<string, string>> query;
-	vector<pair<string, string>> headers;
-	string body;
-	bool has_body = false;
-};
-
-//! Split a requestUri template into literal parts and {label} / {label+} placeholder values.
-void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs,
-                      const AwsServiceModel &model, vector<pair<PathPartKind, string>> &parts) {
+void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs,
+                         const AwsServiceModel &model, vector<pair<PathPartKind, string>> &parts) {
 	string literal;
 	idx_t i = 0;
 	while (i < uri_template.size()) {
@@ -470,7 +459,8 @@ void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, J
 			throw InvalidInputException("input member '%s' is required: it fills the '{%s}' part of the request path",
 			                            member->name, label);
 		}
-		auto text = JsonScalarToText(inputs.GetObject(ToAws(member->name)), model.RequireShape(member->shape), "uri");
+		auto text =
+		    AwsJsonScalarToText(inputs.GetObject(ToAws(member->name)), model.RequireShape(member->shape), "uri");
 		if (text.empty()) {
 			throw InvalidInputException("input member '%s' must not be empty: it fills the '{%s}' part of the "
 			                            "request path",
@@ -483,6 +473,8 @@ void ExpandRequestUri(const string &uri_template, const AwsShape &input_shape, J
 		parts.emplace_back(PathPartKind::LITERAL, literal);
 	}
 }
+
+namespace {
 
 UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
 	UnsignedRequest request;
@@ -509,7 +501,7 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 	}
 
 	if (input_shape) {
-		ExpandRequestUri(uri_template, *input_shape, inputs, model, request.path_parts);
+		AwsExpandRequestUri(uri_template, *input_shape, inputs, model, request.path_parts);
 	} else {
 		request.path_parts.emplace_back(PathPartKind::LITERAL, uri_template);
 	}
@@ -544,28 +536,28 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 				if (node.IsListType()) {
 					auto array = node.AsArray();
 					for (size_t i = 0; i < array.GetLength(); i++) {
-						request.query.emplace_back(member.location_name,
-						                           JsonScalarToText(array[i],
-						                                            model.RequireShape(member_shape.list_member_shape),
-						                                            "querystring"));
+						request.query.emplace_back(
+						    member.location_name,
+						    AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
+						                        "querystring"));
 					}
 				} else if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
 					for (const auto &entry : node.GetAllObjects()) {
 						request.query.emplace_back(FromAws(entry.first),
-						                           JsonScalarToText(entry.second,
-						                                            model.RequireShape(member_shape.map_value_shape),
-						                                            "querystring"));
+						                           AwsJsonScalarToText(entry.second,
+						                                               model.RequireShape(member_shape.map_value_shape),
+						                                               "querystring"));
 					}
 				} else {
 					request.query.emplace_back(member.location_name,
-					                           JsonScalarToText(node, member_shape, "querystring"));
+					                           AwsJsonScalarToText(node, member_shape, "querystring"));
 				}
 				continue;
 			}
 			if (member.location == "header") {
 				if (present) {
 					request.headers.emplace_back(member.location_name,
-					                             JsonScalarToText(inputs.GetObject(key), member_shape, "header"));
+					                             AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header"));
 				}
 				continue;
 			}
@@ -648,16 +640,23 @@ UnsignedRequest BuildJsonRpcRequest(const AwsServiceModel &model, const AwsOpera
 	return request;
 }
 
-UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+                                     const string &endpoint_url, const string &region) {
 	if (model.protocol == "json") {
 		return BuildJsonRpcRequest(model, operation, inputs);
 	}
 	if (model.protocol == "rest-json") {
 		return BuildRestJsonRequest(model, operation, inputs);
 	}
-	throw NotImplementedException(
-	    "protocol '%s' (service '%s') is not supported yet: aws_sdk_call interprets 'json' and 'rest-json'",
-	    model.protocol, model.service_name);
+	if (model.protocol == "query") {
+		return BuildAwsQueryRequest(model, operation, inputs);
+	}
+	if (model.protocol == "rest-xml") {
+		return BuildAwsRestXmlRequest(model, operation, inputs, endpoint_url, region);
+	}
+	throw NotImplementedException("protocol '%s' (service '%s') is not supported yet: aws_sdk_call interprets "
+	                              "'json', 'rest-json', 'query' and 'rest-xml'",
+	                              model.protocol, model.service_name);
 }
 
 Aws::Http::HttpMethod ParseHttpMethod(const string &method) {
@@ -956,13 +955,22 @@ LogicalType AwsCallRequestType() {
 AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
                                        const string &region, const string &endpoint_url,
                                        const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
-	auto unsigned_request = BuildUnsignedRequest(model, operation, inputs);
+	auto unsigned_request = BuildUnsignedRequest(model, operation, inputs, endpoint_url, region);
+
+	// S3 virtual-host addressing: the serializer hands back the bucket to hoist into the host
+	// (only when the endpoint is the model's default - an override stays path-style).
+	auto effective_endpoint = endpoint_url;
+	if (!unsigned_request.host_prefix.empty()) {
+		auto scheme_end = effective_endpoint.find("://");
+		D_ASSERT(scheme_end != string::npos);
+		effective_endpoint.insert(scheme_end + 3, unsigned_request.host_prefix + ".");
+	}
 
 	// The URI is assembled through the same AddPathSegment(s) API the SDK's generated clients
 	// use, so segment encoding (inner '/' of an ARN -> %2F, ':' kept) matches theirs exactly.
 	// An endpoint override may carry a base path (http://localhost:9000/base); the URI parser
 	// has already turned it into leading segments the operation path appends after.
-	Aws::Http::URI uri(ToAws(endpoint_url));
+	Aws::Http::URI uri(ToAws(effective_endpoint));
 	for (auto &part : unsigned_request.path_parts) {
 		switch (part.first) {
 		case PathPartKind::LITERAL:
@@ -995,7 +1003,12 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		request->SetContentLength(Aws::Utils::StringUtils::to_string(unsigned_request.body.size()));
 	}
 
-	Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region));
+	// S3's signer must not re-escape the already-encoded path (the SDK's S3 clients construct
+	// their signer with urlEscapePath = false); every other service double-escapes per SigV4.
+	bool url_escape_path = model.SigningName() != "s3";
+	Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region),
+	                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
+	                                    url_escape_path);
 	if (!signer.SignRequest(*request)) {
 		throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
 		                  operation.name);
@@ -1027,8 +1040,22 @@ static string RequestIdFromHeaders(const case_insensitive_map_t<string> &headers
 	return string();
 }
 
-//! The error code, from the places the json/rest-json protocols put it.
+//! The error code, from the places the json/rest-json protocols put it - or, for the XML
+//! protocols, from <ErrorResponse><Error><Code> (query) / <Error><Code> (S3 rest-xml).
 static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsCallStatus &status) {
+	auto first_char = response.body.find_first_not_of(" \t\r\n");
+	if (first_char != string::npos && response.body[first_char] == '<') {
+		string code, message, request_id;
+		if (ParseAwsXmlErrorBody(response.body, code, message, request_id)) {
+			status.error_code = code;
+			status.error_message = message;
+			status.request_id = RequestIdFromHeaders(response.headers);
+			if (status.request_id.empty()) {
+				status.request_id = request_id;
+			}
+			return;
+		}
+	}
 	auto code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
 	JsonValue body(ToAws(response.body));
 	JsonView view;
@@ -1163,6 +1190,17 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	status.ok = true;
 	if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
+	} else if (model.protocol == "query" || model.protocol == "rest-xml") {
+		// The XML protocols: the typed JSON tree comes from the model-driven conversion, the
+		// generic rendering (every scalar a string) is kept for VARIANT mode.
+		try {
+			result.body = AwsXmlResponseToJson(model, operation, response.body);
+			result.raw_json = AwsXmlToGenericJsonText(response.body);
+		} catch (std::exception &ex) {
+			status.ok = false;
+			status.error_code = "SerializationError";
+			status.error_message = string("could not parse the response body as XML: ") + ex.what();
+		}
 	} else {
 		result.body = JsonValue(ToAws(response.body));
 		if (!result.body.WasParseSuccessful()) {
@@ -1416,8 +1454,12 @@ string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions 
 			return string(env);
 		}
 	}
-	// TODO: interpret endpoint-rule-set-1.json. For s3tables and redshift-serverless the standard
-	// rules reduce to this template (FIPS and dual-stack variants aside, which options.endpoint covers).
+	// TODO: interpret endpoint-rule-set-1.json. For the baked services the standard rules reduce
+	// to this template (FIPS and dual-stack variants aside, which options.endpoint covers).
+	return AwsDefaultEndpoint(model, region);
+}
+
+string AwsDefaultEndpoint(const AwsServiceModel &model, const string &region) {
 	return "https://" + model.endpoint_prefix + "." + region + "." + AwsDnsSuffixForRegion(region);
 }
 

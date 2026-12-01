@@ -21,7 +21,7 @@ import zlib
 
 # The services whose models ship inside the extension. Everything else is
 # reachable at runtime through the aws_sdk_models_path setting.
-BAKED_SERVICES = ["s3tables", "redshift-serverless"]
+BAKED_SERVICES = ["cloudformation", "rds", "redshift", "redshift-serverless", "s3", "s3tables"]
 
 STRIP_KEYS = {"documentation", "documentationUrl", "examples", "smoke"}
 
@@ -34,10 +34,28 @@ def strip_documentation(node):
     return node
 
 
-def minify(path):
+def inject_member_order(data):
+    """Record each structure shape's member order as an explicit "memberOrder" list.
+
+    The C++ model parser iterates JSON objects alphabetically (Aws::Map), losing the
+    model-file order the SDK's generated serializers emit members in. Order is semantic
+    for rest-xml request bodies (xs:sequence), so the baked models carry it explicitly;
+    a raw botocore directory read via aws_sdk_models_path falls back to alphabetical.
+    """
+    for shape in data.get("shapes", {}).values():
+        members = shape.get("members")
+        if isinstance(members, dict) and members:
+            shape["memberOrder"] = list(members.keys())
+    return data
+
+
+def minify(path, is_service_model=False):
     with open(path) as f:
         data = json.load(f)
-    return json.dumps(strip_documentation(data), separators=(",", ":")).encode()
+    data = strip_documentation(data)
+    if is_service_model:
+        data = inject_member_order(data)
+    return json.dumps(data, separators=(",", ":")).encode()
 
 
 def c_array(name, data):
@@ -70,18 +88,19 @@ def main():
         service_dir = os.path.join(args.botocore_data, service)
         version = latest_api_version(service_dir)
         ident = service.replace("-", "_").upper()
+        # No endpoint-rule-set: nothing reads it (ResolveAwsSdkEndpoint uses the
+        # endpointPrefix template), and S3's alone is ~500 KB of dead weight.
         files = {
             "service": "service-2.json",
             "paginators": "paginators-1.json",
-            "ruleset": "endpoint-rule-set-1.json",
         }
-        refs = {}
+        refs = {"ruleset": ("nullptr", 0, 0)}
         for kind, filename in files.items():
             path = os.path.join(service_dir, version, filename)
             if not os.path.exists(path):
                 refs[kind] = ("nullptr", 0, 0)
                 continue
-            raw = minify(path)
+            raw = minify(path, is_service_model=(kind == "service"))
             packed = zlib.compress(raw, 9)
             name = f"{ident}_{kind.upper()}"
             chunks.append(c_array(name, packed))

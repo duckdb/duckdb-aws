@@ -15,4 +15,8 @@ public:
 //! function (defined in aws_sdk_reference.cpp).
 void RegisterAwsSdkSerializationFixtures(ExtensionLoader &loader);
 
+//! Registers aws_xml_tests(), the unit tests of the minimal XML reader/writer behind the
+//! interpreter's 'query' and 'rest-xml' protocols (defined in aws_xml_tests.cpp).
+void RegisterAwsXmlTests(ExtensionLoader &loader);
+
 } // namespace duckdb

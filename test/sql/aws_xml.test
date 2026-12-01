@@ -1,0 +1,16 @@
+# name: test/sql/aws_xml.test
+# description: unit tests of the minimal XML reader/writer behind aws_sdk_call's query/rest-xml protocols
+# group: [sql]
+
+require aws
+
+# Every case passes; a failure prints its test name and detail.
+query II
+SELECT test, detail FROM aws_xml_tests() WHERE NOT pass;
+----
+
+# The suite is not accidentally empty.
+query I
+SELECT count(*) >= 15 FROM aws_xml_tests();
+----
+true

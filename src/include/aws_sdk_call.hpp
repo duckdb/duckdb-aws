@@ -11,6 +11,7 @@
 //===--------------------------------------------------------------------===//
 
 #include "aws_sdk_models.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/types/value.hpp"
 
 #include <memory>
@@ -110,6 +111,9 @@ struct AwsCallResult {
 	//! Each page's own status (attempts, elapsed, request id of that page's call), always
 	//! built; `status` is the final call's - the failed one on an error.
 	vector<AwsCallStatus> page_status;
+	//! The last response's headers (the failed one on an error) - how callers read
+	//! header-only answers off a refusal, like S3's x-amz-bucket-region redirect hint.
+	case_insensitive_map_t<string> response_headers;
 	//! Convenience (typed_pages only): the first page, NULL when there is none.
 	Value output;
 };
