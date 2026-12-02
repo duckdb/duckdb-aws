@@ -8,6 +8,7 @@ stderr merged into stdout line-buffered, so results and error messages stay in o
 
 import json
 import os
+import re
 import subprocess
 
 from common import ACCESS_KEY, REGION, SECRET_KEY
@@ -22,17 +23,45 @@ def _sql_quote(text):
     return "'" + text.replace("'", "''") + "'"
 
 
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def httpfs_path(extension_path):
+    """The httpfs loadable built next to the aws one (build/release/extension/httpfs/)."""
+    override = os.environ.get("AWS_SDK_CALL_HTTPFS_EXTENSION")
+    if override:
+        return override
+    extension_dir = os.path.dirname(os.path.dirname(os.path.abspath(extension_path)))
+    return os.path.join(extension_dir, "httpfs", "httpfs.duckdb_extension")
+
+
+class SetupError(RuntimeError):
+    """The CLI batch aborted before the first operation (secret/extension setup failed)."""
+
+
 def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
     """calls: list of (key, 'service kebab-op', inputs_json_text).
     Returns {key: {'request': {...}} | {'error': text, 'kind': 'gated'|'unsupported'|'error'}}.
     """
     lines = [
-        ".bail off",
+        # Setup must fail closed: if the fake-credential secret cannot be created, every
+        # call would fall back to the lazy default secret and sign with the host's REAL
+        # credential chain (dry_run sends nothing, but real session tokens end up in the
+        # signed headers - and in any FAIL record's text). .bail on aborts the batch.
+        ".bail on",
         ".mode list",
         ".headers off",
         f"LOAD {_sql_quote(extension_path)};",
+        # The 'aws' secret type lives in httpfs, which autoload would otherwise provide;
+        # autoload stays off so an installed extension cannot shadow the build under test.
+        f"LOAD {_sql_quote(httpfs_path(extension_path))};",
         "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;",
-        f"CREATE SECRET conformance (TYPE aws, KEY_ID {_sql_quote(ACCESS_KEY)}, SECRET {_sql_quote(SECRET_KEY)});",
+        "SET GLOBAL aws_default_credentials=false;",
+        f"CREATE SECRET conformance (TYPE aws, KEY_ID {_sql_quote(ACCESS_KEY)}, SECRET {_sql_quote(SECRET_KEY)}, "
+        f"REGION {_sql_quote(REGION)});",
+        "SELECT CASE WHEN count(*) = 1 THEN 'ok' ELSE error('conformance secret missing') END "
+        "FROM duckdb_secrets() WHERE name = 'conformance';",
+        ".bail off",
     ]
     options = f"{{dry_run: true, region: {_sql_quote(REGION)}, models_path: {_sql_quote(models_path)}"
     if endpoint:
@@ -56,6 +85,10 @@ def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
         check=False,
     )
 
+    if calls and MARKER not in proc.stdout:
+        # .bail on stopped the batch during setup: never report it as per-op failures.
+        raise SetupError("conformance batch setup failed:\n" + ANSI_ESCAPE.sub("", proc.stdout)[:2000])
+
     results = {}
     current_key = None
     buffer = []
@@ -65,7 +98,7 @@ def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
             return
         entry = None
         for line in buffer:
-            line = line.strip()
+            line = ANSI_ESCAPE.sub("", line).strip()
             if line.startswith("{"):
                 try:
                     parsed = json.loads(line)

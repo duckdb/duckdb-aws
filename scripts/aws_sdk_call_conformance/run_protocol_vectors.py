@@ -277,7 +277,9 @@ def classify_error(text):
 
 
 def run_cli(duckdb_cli, extension, statements):
+    # Never fall back to the host's real credential chain: the fake-key secret signs everything.
     lines = [".bail off", ".mode list", ".headers off", f"LOAD {_sql_quote(os.path.abspath(extension))};",
+             "SET GLOBAL aws_default_credentials=false;",
              "CREATE SECRET vector_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', "
              "SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY');"]
     for key, sql in statements:
