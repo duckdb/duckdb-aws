@@ -272,7 +272,14 @@ def main():
         "--services",
         default="",
         help="comma-separated set to bake (default: every service with a service-2.json); "
-        "the emitted manifest lists exactly the generated set",
+        "a partial run regenerates only those units and leaves the manifest untouched "
+        "unless --write-manifest is passed",
+    )
+    parser.add_argument(
+        "--write-manifest",
+        action="store_true",
+        help="with --services: rewrite baked_manifest.cmake to list exactly the generated "
+        "set (a full run always writes it)",
     )
     args = parser.parse_args()
 
@@ -312,7 +319,45 @@ def main():
         total_packed += packed
         total_raw += raw
     partitions_packed, partitions_raw = emit_support(data_dir, out_dir, provenance, service_count)
-    emit_manifest([s for s, _ in discovered], out_dir)
+
+    full_run = not args.services
+    if full_run or args.write_manifest:
+        emit_manifest([s for s, _ in discovered], out_dir)
+        manifest_state = "written"
+    else:
+        # A partial run regenerates a few units in place; the manifest keeps naming the
+        # full baked set, or stale entries would evict services from every build.
+        manifest_state = "untouched (pass --write-manifest to rewrite)"
+
+    removed = []
+    if full_run:
+        # A service that left botocore leaves src/aws_models/ too; only files this
+        # generator wrote (banner check) are deletion candidates.
+        generated = {f"{service}.cpp" for service, _ in discovered} | {"aws_baked_support.cpp"}
+        for entry in sorted(os.listdir(out_dir)):
+            path = os.path.join(out_dir, entry)
+            if not entry.endswith(".cpp") or entry in generated or not os.path.isfile(path):
+                continue
+            with open(path) as f:
+                if GENERATED_BANNER not in f.read(4096):
+                    continue
+            os.remove(path)
+            removed.append(entry)
+
+    manifest_path = os.path.join(out_dir, "baked_manifest.cmake")
+    manifest_services = 0
+    manifest_bytes = 0
+    if os.path.exists(manifest_path):
+        manifest_bytes = os.path.getsize(manifest_path)
+        with open(manifest_path) as f:
+            in_list = False
+            for line in f:
+                if line.startswith("set(AWS_ALL_BAKED_SERVICES"):
+                    in_list = True
+                elif in_list and line.startswith(")"):
+                    in_list = False
+                elif in_list:
+                    manifest_services += 1
 
     print(
         f"baked {service_count} services into {out_dir}: "
@@ -320,6 +365,9 @@ def main():
         f"(+ partitions {partitions_packed}/{partitions_raw}); "
         f"botocore {provenance[0]} @ {provenance[1][:12]} ({provenance[2]})"
     )
+    if removed:
+        print(f"removed {len(removed)} orphan unit(s): {', '.join(removed)}")
+    print(f"manifest: {manifest_services} services, {manifest_bytes} bytes, {manifest_state}")
 
 
 if __name__ == "__main__":
