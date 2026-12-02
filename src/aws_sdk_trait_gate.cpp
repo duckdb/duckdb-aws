@@ -111,6 +111,10 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "in:member:idempotencyToken",     // auto-filled UUID when absent (fixed under dry_run)
     "out:member:location:statusCode", // filled from the HTTP status
     "member:queryName",               // the ec2 protocol's form-key name; inert elsewhere
+    "out:member:eventheader",         // event frame headers land in the per-event row
+    "out:member:eventpayload",        // the event's payload member fills the row
+    "out:shape:event",                // response event shapes decode to VARIANT rows
+    "out:shape:eventstream",          // response event streams: one row per decoded frame
     "out:shape:locationName",         // response parsing matches member names; inert
     // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
     "op:operationContextParams", // endpoint-rules parameter binding

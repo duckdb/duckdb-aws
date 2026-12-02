@@ -297,11 +297,26 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 			continue;
 		}
 
+		if (data.variant_mode && result.page_status.size() == 1 && result.pages_json.size() > 1) {
+			// An event-stream response: one VARIANT row per decoded event, same call_status.
+			for (auto &event_json : result.pages_json) {
+				vector<Value> row;
+				row.push_back(status_value);
+				row.emplace_back(event_json);
+				state.rows.push_back(std::move(row));
+			}
+			continue;
+		}
 		// One row per page (and without a paginator, exactly one page).
 		vector<Value> row;
 		row.push_back(status_value);
 		if (data.variant_mode) {
-			row.emplace_back(result.pages_json[page]);
+			// An event stream with zero events has no page JSON at all.
+			if (page < result.pages_json.size()) {
+				row.emplace_back(result.pages_json[page]);
+			} else {
+				row.emplace_back(Value(LogicalType::VARCHAR));
+			}
 		} else if (!data.output_members.empty()) {
 			// The typed page STRUCT's children are exactly the bound output columns, in order.
 			for (auto &child : StructValue::GetChildren(result.pages[page])) {

@@ -30,6 +30,7 @@ set(EXTENSION_SOURCES
     src/aws_sdk_call_api.cpp
     src/aws_sdk_cbor.cpp
     src/aws_sdk_endpoint_rules.cpp
+    src/aws_sdk_eventstream.cpp
     src/aws_sdk_interpreter.cpp
     src/aws_sdk_models.cpp
     src/aws_sdk_models_generated.cpp

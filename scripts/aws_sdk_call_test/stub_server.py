@@ -302,6 +302,39 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
+    def _send_event_stream(self):
+        import struct
+        import zlib as _zlib
+
+        def header(name, value):
+            out = bytes([len(name)]) + name.encode()
+            out += bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+            return out
+
+        def frame(headers, payload):
+            header_bytes = b"".join(header(n, v) for n, v in headers)
+            total = 12 + len(header_bytes) + len(payload) + 4
+            prelude = struct.pack(">II", total, len(header_bytes))
+            prelude_crc = struct.pack(">I", _zlib.crc32(prelude))
+            message = prelude + prelude_crc + header_bytes + payload
+            return message + struct.pack(">I", _zlib.crc32(message))
+
+        body = b""
+        body += frame([(":message-type", "event"), (":event-type", "initial-response"),
+                       (":content-type", "application/json")], b"{}")
+        for name in ("thing-a", "thing-b"):
+            body += frame([(":message-type", "event"), (":event-type", "thing"),
+                           (":content-type", "application/json")],
+                          json.dumps({"name": name}).encode())
+        body += frame([(":message-type", "exception"), (":exception-type", "ThingTrouble"),
+                       (":content-type", "application/json")],
+                      json.dumps({"message": "stream trouble"}).encode())
+        self.send_response(200)
+        self.send_header("content-type", "application/vnd.amazon.eventstream")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _bad(self):
         self._send(400, {"__type": "com.amazonaws.s3tables#BadRequestException", "message": "bad path"})
 
@@ -403,6 +436,10 @@ class Handler(BaseHTTPRequestHandler):
         seg = self._segments()
         if len(seg) == 1 and "delete" in q:
             self._do_s3(seg[0], q)
+            return
+        if url.path == "/stream-things":
+            # A vnd.amazon.eventstream response: initial-response, two events, one exception.
+            self._send_event_stream()
             return
         # The query protocol: a form-encoded Action body.
         if "x-www-form-urlencoded" in self.headers.get("content-type", ""):

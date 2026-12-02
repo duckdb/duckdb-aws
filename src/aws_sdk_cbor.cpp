@@ -191,9 +191,22 @@ void EncodeShape(string &out, const AwsServiceModel &model, const string &shape_
 		return;
 	case AwsShapeType::FLOAT:
 	case AwsShapeType::DOUBLE:
-	case AwsShapeType::BIG_DECIMAL:
+	case AwsShapeType::BIG_DECIMAL: {
+		if (node.IsString()) {
+			// The canonical forms for non-finite floats.
+			auto text = FromAws(node.AsString());
+			if (text == "NaN") {
+				EmitDouble(out, std::nan(""));
+			} else if (text == "Infinity") {
+				EmitDouble(out, std::numeric_limits<double>::infinity());
+			} else {
+				EmitDouble(out, -std::numeric_limits<double>::infinity());
+			}
+			return;
+		}
 		EmitDouble(out, node.AsDouble());
 		return;
+	}
 	case AwsShapeType::BOOLEAN:
 		EmitBool(out, node.AsBool());
 		return;
@@ -370,8 +383,10 @@ JsonValue DecodeItem(CborReader &reader) {
 			return result.AsBool(true);
 		case 22:
 		case 23:
-			return result; // null / undefined
-		case 25: {         // half float
+			// A REAL JSON null (a default-constructed JsonValue is an empty object to the
+			// wrapper, which would turn null members into {}).
+			return JsonValue(Aws::String("null"));
+		case 25: { // half float
 			auto bits = NumericCast<uint16_t>(reader.Unsigned(25));
 			// Expand IEEE 754 half to double.
 			int sign = (bits >> 15) & 1;
@@ -385,18 +400,37 @@ JsonValue DecodeItem(CborReader &reader) {
 			} else {
 				value = std::ldexp(mantissa + 1024, exponent - 25);
 			}
-			return result.AsDouble(sign ? -value : value);
+			value = sign ? -value : value;
+			if (std::isnan(value)) {
+				return result.AsString("NaN");
+			}
+			if (std::isinf(value)) {
+				return result.AsString(value > 0 ? "Infinity" : "-Infinity");
+			}
+			return result.AsDouble(value);
 		}
 		case 26: {
 			auto bits = NumericCast<uint32_t>(reader.Unsigned(26));
 			float value;
 			std::memcpy(&value, &bits, sizeof(value));
+			if (std::isnan(value)) {
+				return result.AsString("NaN");
+			}
+			if (std::isinf(value)) {
+				return result.AsString(value > 0 ? "Infinity" : "-Infinity");
+			}
 			return result.AsDouble(value);
 		}
 		case 27: {
 			auto bits = reader.Unsigned(27);
 			double value;
 			std::memcpy(&value, &bits, sizeof(value));
+			if (std::isnan(value)) {
+				return result.AsString("NaN");
+			}
+			if (std::isinf(value)) {
+				return result.AsString(value > 0 ? "Infinity" : "-Infinity");
+			}
 			return result.AsDouble(value);
 		}
 		default:

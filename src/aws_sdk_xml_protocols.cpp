@@ -74,8 +74,11 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 	case AwsShapeType::LIST: {
 		auto array = node.AsArray();
 		if (array.GetLength() == 0) {
-			// An empty list is sent as the bare key, which is how "clear this" is spelled.
-			params.emplace_back(prefix, "");
+			if (!ec2_variant) {
+				// query: an empty list is sent as the bare key - how "clear this" is spelled.
+				// ec2 omits empty lists entirely.
+				params.emplace_back(prefix, "");
+			}
 			break;
 		}
 		string list_prefix;
@@ -231,6 +234,10 @@ JsonValue XmlScalarToJson(const AwsShape &shape, const string &text) {
 	case AwsShapeType::FLOAT:
 	case AwsShapeType::DOUBLE:
 	case AwsShapeType::BIG_DECIMAL:
+		if (text == "NaN" || text == "Infinity" || text == "-Infinity") {
+			// The canonical forms for non-finite floats (JSON numbers cannot carry them).
+			return result.AsString(ToAws(text));
+		}
 		try {
 			return result.AsDouble(std::stod(text));
 		} catch (std::exception &) {
@@ -425,6 +432,7 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 		}
 	}
 
+	vector<pair<const AwsMember *, const AwsShape *>> deferred_query_maps;
 	if (input_shape) {
 		for (auto &member : input_shape->members) {
 			auto key = ToAws(member.name);
@@ -436,7 +444,12 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 			}
 			if (member.location == "querystring") {
 				if (present) {
-					AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
+					if (member_shape.type == AwsShapeType::MAP) {
+						// Maps go last: their entries must not override modeled members' keys.
+						deferred_query_maps.emplace_back(&member, &member_shape);
+					} else {
+						AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
+					}
 				}
 				continue;
 			}
@@ -492,6 +505,11 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 			}
 			request.has_body = true;
 		}
+	}
+
+	for (auto &deferred : deferred_query_maps) {
+		AwsAppendQueryMember(model, *deferred.first, *deferred.second, inputs.GetObject(ToAws(deferred.first->name)),
+		                     request.query);
 	}
 
 	// No default Content-Type: botocore's rest-xml serializer adds none (a modelled

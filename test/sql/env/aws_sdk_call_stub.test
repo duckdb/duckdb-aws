@@ -162,3 +162,21 @@ query I
 SELECT count(*) >= 13 FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}');
 ----
 true
+
+#===----------------------------------------------------------------------===#
+# A response event stream (vnd.amazon.eventstream): one VARIANT row per decoded
+# frame - the initial-response, the events (payload fields merged in), and an
+# in-stream exception with its message_type marker. CRCs are validated.
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT call_status.ok, output.event_type::VARCHAR, output.name::VARCHAR,
+       output.message::VARCHAR, output.message_type::VARCHAR
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	initial-response	NULL	NULL	NULL
+true	thing	thing-a	NULL	NULL
+true	thing	thing-b	NULL	NULL
+true	ThingTrouble	NULL	stream trouble	exception

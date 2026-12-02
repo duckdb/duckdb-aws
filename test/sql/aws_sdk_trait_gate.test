@@ -72,8 +72,12 @@ op:idempotent
 op:operationContextParams
 op:readonly
 op:staticContextParams
+out:member:eventheader
+out:member:eventpayload
 out:member:location:statusCode
 out:member:timestampFormat:iso8601
+out:shape:event
+out:shape:eventstream
 out:shape:locationName
 out:shape:timestampFormat:iso8601
 shape:box
@@ -100,20 +104,29 @@ shape:xmlOrder
 # Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass)
 #===----------------------------------------------------------------------===#
 
-# An eventstream output needs the vnd.amazon.eventstream decoder; several traits gate at
-# once and the message names them all.
+# A REQUEST event stream (a bidirectional operation) stays refused - the transport cannot
+# stream frames out; several traits gate at once and the message names them all.
 statement error
-FROM aws_sdk_call('testsvc stream-things',
+FROM aws_sdk_call('testsvc put-thing-stream',
                   options := {models_path: 'test/data/aws_models', dry_run: true});
 ----
-operation StreamThings uses model traits 'out:shape:event', 'out:shape:eventstream' which aws_sdk_call does not implement yet
+operation PutThingStream uses model traits 'in:shape:event', 'in:shape:eventstream' which aws_sdk_call does not implement yet
 
 # The gate runs before input validation and before any credentials are touched.
+statement error
+FROM aws_sdk_call('testsvc put-thing-stream',
+                  options := {models_path: 'test/data/aws_models'});
+----
+which aws_sdk_call does not implement yet
+
+# A RESPONSE event stream passes the gate; columns mode refuses at bind and points to
+# variant mode (one row per decoded event - exercised against the stub server in
+# test/sql/env/aws_sdk_call_stub.test).
 statement error
 FROM aws_sdk_call('testsvc stream-things',
                   options := {models_path: 'test/data/aws_models'});
 ----
-which aws_sdk_call does not implement yet
+is an event stream; use output_format := 'variant'
 
 #===----------------------------------------------------------------------===#
 # Implemented traits, pinned behavior

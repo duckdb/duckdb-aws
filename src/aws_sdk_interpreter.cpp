@@ -3,6 +3,7 @@
 #include "aws_http_client.hpp"
 #include "aws_sdk_cbor.hpp"
 #include "aws_sdk_endpoint_rules.hpp"
+#include "aws_sdk_eventstream.hpp"
 #include "aws_sdk_wire.hpp"
 #include "utils/utils.hpp"
 
@@ -287,8 +288,16 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 		return result.AsInt64(value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
 	case AwsShapeType::FLOAT:
 	case AwsShapeType::DOUBLE:
-	case AwsShapeType::BIG_DECIMAL:
-		return result.AsDouble(value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
+	case AwsShapeType::BIG_DECIMAL: {
+		auto number = value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+		if (std::isnan(number)) {
+			return result.AsString("NaN");
+		}
+		if (std::isinf(number)) {
+			return result.AsString(number > 0 ? "Infinity" : "-Infinity");
+		}
+		return result.AsDouble(number);
+	}
 	case AwsShapeType::BOOLEAN:
 		return result.AsBool(value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>());
 	case AwsShapeType::BLOB: {
@@ -394,11 +403,22 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 		return result.AsInt64(json.AsInt64());
 	case AwsShapeType::FLOAT:
 	case AwsShapeType::DOUBLE:
-	case AwsShapeType::BIG_DECIMAL:
+	case AwsShapeType::BIG_DECIMAL: {
+		if (json.IsString()) {
+			// The smithy convention for non-finite floats: the strings NaN / Infinity /
+			// -Infinity (JSON numbers cannot carry them). Kept as strings in the canonical
+			// tree; every serializer and the Value conversion know the forms.
+			auto text = FromAws(json.AsString());
+			if (text == "NaN" || text == "Infinity" || text == "-Infinity") {
+				return result.AsString(ToAws(text));
+			}
+			throw InvalidInputException("expected a JSON number for '%s'", shape.name);
+		}
 		if (!json.IsIntegerType() && !json.IsFloatingPointType()) {
 			throw InvalidInputException("expected a JSON number for '%s'", shape.name);
 		}
 		return result.AsDouble(json.AsDouble());
+	}
 	case AwsShapeType::BOOLEAN:
 		if (!json.IsBool()) {
 			throw InvalidInputException("expected a JSON boolean for '%s'", shape.name);
@@ -574,6 +594,84 @@ JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &model, const string &s
 	}
 }
 
+vector<string> AwsSplitHeaderList(const string &text) {
+	vector<string> result;
+	string current;
+	bool in_quotes = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		char c = text[i];
+		if (in_quotes) {
+			if (c == '\\' && i + 1 < text.size()) {
+				current += text[++i];
+			} else if (c == '"') {
+				in_quotes = false;
+			} else {
+				current += c;
+			}
+			continue;
+		}
+		if (c == '"') {
+			in_quotes = true;
+		} else if (c == ',') {
+			StringUtil::Trim(current);
+			result.push_back(current);
+			current.clear();
+		} else {
+			current += c;
+		}
+	}
+	StringUtil::Trim(current);
+	if (!current.empty() || !result.empty()) {
+		result.push_back(current);
+	}
+	return result;
+}
+
+JsonValue AwsJsonResponseBodyToCanonical(const AwsServiceModel &model, const AwsOperation &operation,
+                                         const string &body) {
+	JsonValue tree;
+	if (operation.output_shape.empty()) {
+		return JsonValue(Aws::String(body.empty() ? "{}" : body));
+	}
+	auto &output_shape = model.RequireShape(operation.output_shape);
+	if (!output_shape.payload.empty()) {
+		// The payload member IS the body: raw text for blob/string, parsed JSON otherwise.
+		for (auto &member : output_shape.members) {
+			if (member.name != output_shape.payload) {
+				continue;
+			}
+			auto &payload_shape = model.RequireShape(member.shape);
+			JsonValue result;
+			result.AsObject(JsonValue());
+			if (payload_shape.type == AwsShapeType::BLOB) {
+				result.WithString(ToAws(member.name), ToAws(Blob::ToBase64(string_t(body))));
+			} else if (payload_shape.type == AwsShapeType::STRING || payload_shape.type == AwsShapeType::CHARACTER) {
+				result.WithString(ToAws(member.name), ToAws(body));
+			} else if (body.empty()) {
+				return result;
+			} else {
+				JsonValue parsed {ToAws(body)};
+				if (!parsed.WasParseSuccessful()) {
+					throw InvalidInputException("could not parse the response body as JSON");
+				}
+				if (payload_shape.type == AwsShapeType::DOCUMENT) {
+					result.WithObject(ToAws(member.name), parsed.View().Materialize());
+				} else {
+					result.WithObject(ToAws(member.name), AwsJsonBodyToCanonical(model, member.shape, parsed.View()));
+				}
+			}
+			return result;
+		}
+		throw InternalException("output shape '%s' names payload member '%s' that does not exist", output_shape.name,
+		                        output_shape.payload);
+	}
+	JsonValue parsed {ToAws(body.empty() ? string("{}") : body)};
+	if (!parsed.WasParseSuccessful()) {
+		throw InvalidInputException("could not parse the response body as JSON");
+	}
+	return AwsJsonBodyToCanonical(model, operation.output_shape, parsed.View());
+}
+
 JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
@@ -589,10 +687,15 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 				continue; // header/statusCode members never appear in the body
 			}
 			auto wire_key = ToAws(member.location_name);
-			if (!node.KeyExists(wire_key) || node.GetObject(wire_key).IsNull()) {
+			if (!node.KeyExists(wire_key)) {
 				continue;
 			}
+			// A null member is absent in the canonical tree, but it IS consumed - it must not
+			// leak through the unknown-key passthrough below.
 			consumed.insert(member.location_name);
+			if (node.GetObject(wire_key).IsNull()) {
+				continue;
+			}
 			result.WithObject(ToAws(member.name),
 			                  AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key)));
 		}
@@ -643,19 +746,32 @@ void AwsAppendQueryMember(const AwsServiceModel &model, const AwsMember &member,
 		return;
 	}
 	if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
+		// A querystring map must never override a key a modeled member already set; the
+		// builders serialize maps after every other member, and existing keys win here.
+		auto has_key = [&](const string &key) {
+			for (auto &param : query) {
+				if (param.first == key) {
+					return true;
+				}
+			}
+			return false;
+		};
 		auto &value_shape = model.RequireShape(member_shape.map_value_shape);
 		for (const auto &entry : node.GetAllObjects()) {
+			auto key = FromAws(entry.first);
+			if (has_key(key)) {
+				continue;
+			}
 			if (entry.second.IsListType() && value_shape.type == AwsShapeType::LIST) {
 				// A map of lists fans out to one parameter per element under the entry's key.
 				auto &element_shape = model.RequireShape(value_shape.list_member_shape);
 				auto array = entry.second.AsArray();
 				for (size_t i = 0; i < array.GetLength(); i++) {
-					query.emplace_back(FromAws(entry.first),
-					                   AwsJsonScalarToText(array[i], element_shape, "querystring"));
+					query.emplace_back(key, AwsJsonScalarToText(array[i], element_shape, "querystring"));
 				}
 				continue;
 			}
-			query.emplace_back(FromAws(entry.first), AwsJsonScalarToText(entry.second, value_shape, "querystring"));
+			query.emplace_back(key, AwsJsonScalarToText(entry.second, value_shape, "querystring"));
 		}
 		return;
 	}
@@ -709,7 +825,23 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 			                            "request path",
 			                            member->name, label);
 		}
-		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::SEGMENT, text);
+		// botocore percent-encodes every reserved character in a label (quote with safe='';
+		// a greedy {label+} keeps its '/' separators). Pre-encoded text goes through
+		// AddPathSegments, which leaves it alone.
+		string encoded;
+		for (unsigned char c : text) {
+			bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+			                  c == '_' || c == '.' || c == '~' || (greedy && c == '/');
+			if (unreserved) {
+				encoded += static_cast<char>(c);
+			} else {
+				static const char *hex = "0123456789ABCDEF";
+				encoded += '%';
+				encoded += hex[c >> 4];
+				encoded += hex[c & 0xF];
+			}
+		}
+		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::LITERAL, encoded);
 		i = end + 1;
 	}
 	if (!literal.empty()) {
@@ -773,6 +905,7 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 	bool body_has_members = false;
 	bool shape_has_body_members = false;
 	bool raw_payload_body = false;
+	vector<pair<const AwsMember *, const AwsShape *>> deferred_query_maps;
 
 	if (input_shape) {
 		for (auto &member : input_shape->members) {
@@ -784,7 +917,12 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 			}
 			if (member.location == "querystring") {
 				if (present) {
-					AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
+					if (member_shape.type == AwsShapeType::MAP) {
+						// Maps go last: their entries must not override modeled members' keys.
+						deferred_query_maps.emplace_back(&member, &member_shape);
+					} else {
+						AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
+					}
 				}
 				continue;
 			}
@@ -815,6 +953,13 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 			}
 			shape_has_body_members = true;
 			if (!present) {
+				if (!input_shape->payload.empty() && member.name == input_shape->payload &&
+				    (member_shape.type == AwsShapeType::STRUCTURE && !member_shape.is_union)) {
+					// An absent STRUCTURE payload still serializes as an empty JSON document
+					// (botocore sends {} with Content-Type), unlike absent blob/string payloads.
+					request.body = "{}";
+					request.has_body = true;
+				}
 				continue;
 			}
 			if (!input_shape->payload.empty()) {
@@ -840,6 +985,11 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 				body_has_members = true;
 			}
 		}
+	}
+
+	for (auto &deferred : deferred_query_maps) {
+		AwsAppendQueryMember(model, *deferred.first, *deferred.second, inputs.GetObject(ToAws(deferred.first->name)),
+		                     request.query);
 	}
 
 	if (body_has_members) {
@@ -1432,38 +1582,48 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		effective_endpoint.insert(scheme_end + 3, unsigned_request.host_prefix);
 	}
 
-	// The URI is assembled through the same AddPathSegment(s) API the SDK's generated clients
-	// use, so segment encoding (inner '/' of an ARN -> %2F, ':' kept) matches theirs exactly.
-	// An endpoint override may carry a base path (http://localhost:9000/base); the URI parser
-	// has already turned it into leading segments the operation path appends after.
+	// An endpoint override may carry a base path (http://localhost:9000/base); the operation
+	// path appends after it. Label values arrive percent-encoded exactly the way botocore
+	// writes them on the wire (quote with safe=''), which the URI helpers would double-encode,
+	// so TWO paths are kept: the wire path uses the parts verbatim, while the URI object (what
+	// the signer canonicalizes) stores the DECODED path - SigV4's canonical form re-encodes it
+	// itself, and the service canonicalizes the received path the same way, so ':' vs '%3A' on
+	// the wire never breaks the signature.
 	Aws::Http::URI uri(ToAws(effective_endpoint));
-	for (auto &part : unsigned_request.path_parts) {
-		switch (part.first) {
-		case PathPartKind::LITERAL:
-		case PathPartKind::GREEDY:
-			if (part.first == PathPartKind::LITERAL && part.second == "/") {
-				// A bare "/" operation path adds nothing: the resolved endpoint's base path
-				// stands (botocore's merge - "/bucket" + "/" stays "/bucket", not "/bucket/").
-				break;
+	{
+		auto percent_decode = [](const string &text) {
+			string decoded;
+			for (idx_t i = 0; i < text.size(); i++) {
+				if (text[i] == '%' && i + 2 < text.size()) {
+					decoded += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+					i += 2;
+				} else {
+					decoded += text[i];
+				}
 			}
-			uri.AddPathSegments(ToAws(part.second));
-			break;
-		case PathPartKind::SEGMENT:
-			uri.AddPathSegment(ToAws(part.second));
-			break;
+			return decoded;
+		};
+		auto base_path = FromAws(uri.GetPath());
+		if (base_path == "/") {
+			// The URI object reports "/" for a path-less endpoint; operation paths carry
+			// their own leading slash.
+			base_path.clear();
 		}
-	}
-	// Some requestUri templates end with '/' ("/policy/{policyId}/"); segment assembly drops
-	// it but the trailing slash is part of the wire path (and of the signature). A SINGLE
-	// bare "/" part is the no-op case handled above, not a trailing slash.
-	if (!unsigned_request.path_parts.empty()) {
-		auto &last = unsigned_request.path_parts.back();
-		bool wants_trailing_slash = last.first == PathPartKind::LITERAL && last.second.back() == '/' &&
-		                            (last.second.size() > 1 || unsigned_request.path_parts.size() > 1);
-		auto path = FromAws(uri.GetPath());
-		if (wants_trailing_slash && (path.empty() || path.back() != '/')) {
-			uri.SetPath(ToAws(path + "/"));
+		auto stored_path = base_path;
+		auto wire_path = base_path;
+		// A single bare "/" operation path adds nothing: the resolved endpoint's base path
+		// stands (botocore's merge - "/bucket" + "/" stays "/bucket", not "/bucket/").
+		bool whole_path_is_bare_slash = unsigned_request.path_parts.size() == 1 &&
+		                                unsigned_request.path_parts[0].first == PathPartKind::LITERAL &&
+		                                unsigned_request.path_parts[0].second == "/";
+		if (!whole_path_is_bare_slash) {
+			for (auto &part : unsigned_request.path_parts) {
+				wire_path += part.second;
+				stored_path += part.first == PathPartKind::LITERAL ? part.second : percent_decode(part.second);
+			}
 		}
+		uri.SetPath(ToAws(stored_path));
+		unsigned_request.wire_path = std::move(wire_path);
 	}
 	for (auto &param : unsigned_request.query) {
 		uri.AddQueryStringParameter(param.first.c_str(), param.second.c_str());
@@ -1479,17 +1639,19 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		uri.SetQueryString(ToAws(combined));
 	}
 
-	// The wire URL, captured before signing: the signer's canonicalization may rewrite the
-	// URI object's query string (a bare subresource key like '?List' becomes 'List=List'),
-	// and SigV4 treats both the same, so the request must go out in the bare form.
-	auto wire_url = FromAws(uri.GetURIString(true));
-
 	auto request = Aws::MakeShared<Aws::Http::Standard::StandardHttpRequest>("aws_sdk_call", uri,
 	                                                                         ParseHttpMethod(unsigned_request.method));
 	auto host = FromAws(uri.GetAuthority());
 	if (uri.GetPort() != 80 && uri.GetPort() != 443) {
 		host += ":" + std::to_string(uri.GetPort());
 	}
+
+	// The wire URL, captured before signing: the signer's canonicalization may rewrite the
+	// URI object (a bare subresource key like '?List' becomes 'List=List'), and the wire path
+	// keeps botocore's encoding rather than the URI object's.
+	auto scheme_split = effective_endpoint.find("://");
+	auto wire_url = effective_endpoint.substr(0, scheme_split + 3) + host + unsigned_request.wire_path +
+	                FromAws(uri.GetQueryString());
 	request->SetHeaderValue(Aws::Http::HOST_HEADER, ToAws(host));
 	for (auto &header : unsigned_request.headers) {
 		request->SetHeaderValue(ToAws(header.first), ToAws(header.second));
@@ -1565,7 +1727,17 @@ static void ParseErrorInfo(const AwsRawHttpResponse &response, AwsCallStatus &st
 			return;
 		}
 	}
-	auto code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
+	auto code = HeaderOrEmpty(response.headers, "x-amzn-query-error");
+	if (!code.empty()) {
+		// awsQueryCompatible services: "CustomCode;Sender" - the legacy query error code.
+		auto semi = code.find(';');
+		if (semi != string::npos) {
+			code = code.substr(0, semi);
+		}
+	}
+	if (code.empty()) {
+		code = HeaderOrEmpty(response.headers, "x-amzn-errortype");
+	}
 	JsonValue body(ToAws(response.body));
 	JsonView view;
 	bool has_body = !response.body.empty() && body.WasParseSuccessful();
@@ -1713,7 +1885,11 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	}
 
 	status.ok = true;
-	if (response.body.empty()) {
+	if (!AwsEventStreamOutputMember(model, operation).empty()) {
+		// A response event stream: the raw frames go to the decoder; there is no JSON body.
+		result.raw_body = response.body;
+		result.body = JsonValue(Aws::String("{}"));
+	} else if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "smithy-rpc-v2-cbor") {
 		// CBOR decodes straight into the canonical tree (map keys are member names).
@@ -1737,16 +1913,15 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 			status.error_message = string("could not parse the response body as XML: ") + ex.what();
 		}
 	} else {
-		result.body = JsonValue(ToAws(response.body));
-		if (!result.body.WasParseSuccessful()) {
+		// Wire keys use locationName (botocore's JSON protocols both directions); the
+		// canonical tree is keyed by member names, payload members absorb raw bodies, and
+		// unknown keys pass through for VARIANT.
+		try {
+			result.body = AwsJsonResponseBodyToCanonical(model, operation, response.body);
+		} catch (std::exception &ex) {
 			status.ok = false;
 			status.error_code = "SerializationError";
-			status.error_message =
-			    "could not parse the response body as JSON: " + FromAws(result.body.GetErrorMessage());
-		} else if (!operation.output_shape.empty()) {
-			// Wire keys use locationName (botocore's JSON protocols both directions); the
-			// canonical tree is keyed by member names. Unknown keys pass through for VARIANT.
-			result.body = AwsJsonBodyToCanonical(model, operation.output_shape, result.body.View());
+			status.error_message = ex.what();
 		}
 	}
 	return result;
@@ -1781,20 +1956,16 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 	}
 
 	JsonValue tree;
-	if (body.empty()) {
+	if (operation.output_shape.empty()) {
+		// No modelled output: there is nothing to parse into (VARIANT mode is where raw
+		// bodies survive).
 		tree = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "smithy-rpc-v2-cbor") {
-		tree = AwsCborToJson(body);
+		tree = body.empty() ? JsonValue(Aws::String("{}")) : AwsCborToJson(body);
 	} else if (model.protocol == "query" || model.protocol == "rest-xml" || model.protocol == "ec2") {
-		tree = AwsXmlResponseToJson(model, operation, body);
+		tree = body.empty() ? JsonValue(Aws::String("{}")) : AwsXmlResponseToJson(model, operation, body);
 	} else {
-		tree = JsonValue(ToAws(body));
-		if (!tree.WasParseSuccessful()) {
-			throw InvalidInputException("could not parse the response body as JSON");
-		}
-		if (!operation.output_shape.empty()) {
-			tree = AwsJsonBodyToCanonical(model, operation.output_shape, tree.View());
-		}
+		tree = AwsJsonResponseBodyToCanonical(model, operation, body);
 	}
 
 	// Non-body output members, like PageToValue fills them for Execute.
@@ -1804,27 +1975,32 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 			if (member.location == "header") {
 				auto it = headers.find(member.location_name);
 				if (it != headers.end()) {
+					auto &member_shape = model.RequireShape(member.shape);
 					if (member.json_value) {
 						tree.WithObject(ToAws(member.name),
 						                JsonValue().AsString(ToAws(Blob::FromBase64(string_t(it->second)))));
+					} else if (member_shape.type == AwsShapeType::LIST) {
+						auto parts = AwsSplitHeaderList(it->second);
+						Aws::Utils::Array<JsonValue> array(parts.size());
+						for (idx_t part_idx = 0; part_idx < parts.size(); part_idx++) {
+							array[part_idx] = JsonValue().AsString(ToAws(parts[part_idx]));
+						}
+						tree.WithArray(ToAws(member.name), array);
 					} else {
 						tree.WithString(ToAws(member.name), ToAws(it->second));
 					}
 				}
 			} else if (member.location == "headers") {
+				// A prefix map is always present in the parsed output, empty included.
 				JsonValue map;
 				map.AsObject(JsonValue());
-				bool any = false;
 				for (auto &header : headers) {
 					if (StringUtil::CIEquals(header.first.substr(0, member.location_name.size()),
 					                         member.location_name)) {
 						map.WithString(ToAws(header.first.substr(member.location_name.size())), ToAws(header.second));
-						any = true;
 					}
 				}
-				if (any) {
-					tree.WithObject(ToAws(member.name), map);
-				}
+				tree.WithObject(ToAws(member.name), map);
 			} else if (member.location == "statusCode") {
 				tree.WithInteger(ToAws(member.name), status);
 			}
@@ -1951,10 +2127,28 @@ Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, con
 	case AwsShapeType::LONG:
 		return Value::BIGINT(json.AsInt64());
 	case AwsShapeType::FLOAT:
-		return Value::FLOAT(static_cast<float>(json.AsDouble()));
 	case AwsShapeType::DOUBLE:
-	case AwsShapeType::BIG_DECIMAL:
-		return Value::DOUBLE(json.AsDouble());
+	case AwsShapeType::BIG_DECIMAL: {
+		double number;
+		if (json.IsString()) {
+			auto text = FromAws(json.AsString());
+			if (text == "NaN") {
+				number = std::nan("");
+			} else if (text == "Infinity") {
+				number = std::numeric_limits<double>::infinity();
+			} else if (text == "-Infinity") {
+				number = -std::numeric_limits<double>::infinity();
+			} else {
+				number = std::stod(text);
+			}
+		} else {
+			number = json.AsDouble();
+		}
+		if (shape.type == AwsShapeType::FLOAT) {
+			return Value::FLOAT(static_cast<float>(number));
+		}
+		return Value::DOUBLE(number);
+	}
 	case AwsShapeType::BOOLEAN:
 		return Value::BOOLEAN(json.AsBool());
 	case AwsShapeType::BLOB: {

@@ -109,15 +109,15 @@ FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2, prefi
 ----
 true	true	GET	https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=2&prefix=x	(empty)
 
-# rest-json path templating: the ARN fills {tableBucketARN} as one segment, its inner '/'
-# percent-encoded exactly as the SDK's URI builder does.
+# rest-json path templating: the ARN fills {tableBucketARN} as one segment, every reserved
+# character percent-encoded exactly as botocore writes it on the wire (quote with safe='').
 query II
 SELECT call_request.method, call_request.url
 FROM aws_sdk_call('s3tables get-table-metadata-location',
                   inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b', namespace: 'ns1', name: 't1'},
                   options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
-GET	https://s3tables.us-east-1.amazonaws.com/tables/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb/ns1/t1/metadata-location
+GET	https://s3tables.us-east-1.amazonaws.com/tables/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fb/ns1/t1/metadata-location
 
 # rest-json body members; the authorization header proves the request was signed.
 query IIII
@@ -135,7 +135,7 @@ FROM aws_sdk_call('s3tables get-table-bucket',
                   inputs := '{"tableBucketARN": "arn:aws:s3tables:us-east-1:123456789012:bucket/b"}',
                   options := {dry_run: true, endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
 ----
-GET	https://s3tables.us-east-1.amazonaws.com/buckets/arn:aws:s3tables:us-east-1:123456789012:bucket%2Fb
+GET	https://s3tables.us-east-1.amazonaws.com/buckets/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fb
 
 # Member names are matched forgivingly: snake_case addresses the model's camelCase.
 query I

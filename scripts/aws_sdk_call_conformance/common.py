@@ -221,7 +221,8 @@ def _normalize_numbers(node):
     """JSON numbers compare by value: encoders differ on '1' vs '1.0' for integral floats."""
     if isinstance(node, bool):
         return node
-    if isinstance(node, float) and node == int(node) and abs(node) < 2**53:
+    import math
+    if isinstance(node, float) and math.isfinite(node) and node == int(node) and abs(node) < 2**53:
         return int(node)
     if isinstance(node, dict):
         return {k: _normalize_numbers(v) for k, v in node.items()}

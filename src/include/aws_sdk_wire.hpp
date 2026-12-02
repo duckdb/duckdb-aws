@@ -31,6 +31,8 @@ struct UnsignedRequest {
 	//! S3 virtual-host addressing: when set, this bucket becomes the leftmost host label
 	//! (bucket.s3.region...) instead of the first path segment.
 	string host_prefix;
+	//! Filled by BuildAwsSdkRequest: the botocore-encoded path as it goes on the wire.
+	string wire_path;
 };
 
 //! Serialize one canonical-JSON scalar for a uri/querystring/header slot or a form value.
@@ -58,6 +60,17 @@ Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model,
 //! AwsJsonScalarToText with the member's timestampFormat.
 string AwsHeaderValue(const AwsServiceModel &model, const AwsMember &member, const AwsShape &member_shape,
                       Aws::Utils::Json::JsonView node);
+
+//! Split a comma-joined header list value into its elements (double quotes with backslash
+//! escapes protect embedded commas - the inverse of AwsHeaderValue's joining).
+vector<string> AwsSplitHeaderList(const string &text);
+
+//! A JSON-wire response body -> the canonical output tree, honoring the output shape's
+//! payload member (blob payloads become base64, string payloads raw text, structure and
+//! document payloads parse under the member's name). Throws InvalidInputException when a
+//! JSON body does not parse.
+Aws::Utils::Json::JsonValue AwsJsonResponseBodyToCanonical(const AwsServiceModel &model, const AwsOperation &operation,
+                                                           const string &body);
 
 //! Append one querystring-located member to `query`: a scalar as one parameter, a list as
 //! one parameter per element, a map as one parameter per entry (per element for list

@@ -110,6 +110,19 @@
    "output": {
     "shape": "StreamThingsResponse"
    }
+  },
+  "PutThingStream": {
+   "name": "PutThingStream",
+   "http": {
+    "method": "POST",
+    "requestUri": "/put-stream"
+   },
+   "input": {
+    "shape": "PutThingStreamRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
   }
  },
  "shapes": {
@@ -217,6 +230,14 @@
    "members": {
     "name": {
      "shape": "String"
+    }
+   }
+  },
+  "PutThingStreamRequest": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
     }
    }
   }

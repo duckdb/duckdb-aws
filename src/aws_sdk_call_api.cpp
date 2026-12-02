@@ -5,13 +5,16 @@
 
 #include "aws_http_client.hpp"
 #include "aws_sdk_endpoint_rules.hpp"
+#include "aws_sdk_eventstream.hpp"
 #include "aws_sdk_interpreter.hpp"
+#include "aws_sdk_wire.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
@@ -63,6 +66,13 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 			} else if (member.json_value) {
 				// jsonvalue headers arrive as base64 of the JSON text.
 				children.push_back(Value(Blob::FromBase64(string_t(it->second))).DefaultCastAs(child_type));
+			} else if (child_type.id() == LogicalTypeId::LIST) {
+				// Header lists are comma-joined on the wire (quotes protect embedded commas).
+				vector<Value> elements;
+				for (auto &part : AwsSplitHeaderList(it->second)) {
+					elements.push_back(Value(part).DefaultCastAs(ListType::GetChildType(child_type)));
+				}
+				children.push_back(Value::LIST(ListType::GetChildType(child_type), std::move(elements)));
 			} else {
 				children.push_back(Value(it->second).DefaultCastAs(child_type));
 			}
@@ -170,6 +180,12 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 		return result;
 	}
 
+	auto event_stream_member = AwsEventStreamOutputMember(model, operation);
+	if (!event_stream_member.empty() && !options.dry_run && options.typed_pages) {
+		throw InvalidInputException(
+		    "the output of %s is an event stream; use output_format := 'variant' (one row per event)", operation.name);
+	}
+
 	optional_ptr<const AwsShape> output_shape;
 	LogicalType output_type;
 	if (options.typed_pages && !operation.output_shape.empty()) {
@@ -210,7 +226,40 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			}
 		}
 		if (options.json_pages) {
-			result.pages_json.push_back(AwsJsonToString(call.body.View()));
+			if (!event_stream_member.empty()) {
+				// One VARIANT row per event: the frame's type, its non-system headers, and
+				// the payload (merged in when it is a JSON object, raw/base64 otherwise).
+				for (auto &frame : DecodeAwsEventStream(call.raw_body)) {
+					Aws::Utils::Json::JsonValue row;
+					row.WithString("event_type", ToAws(frame.event_type));
+					if (!frame.message_type.empty() && frame.message_type != "event") {
+						row.WithString("message_type", ToAws(frame.message_type));
+					}
+					for (auto &header : frame.headers) {
+						row.WithString(ToAws(header.first), ToAws(header.second));
+					}
+					bool payload_merged = false;
+					if (!frame.payload.empty() && StringUtil::Contains(frame.content_type, "json")) {
+						Aws::Utils::Json::JsonValue parsed {ToAws(frame.payload)};
+						if (parsed.WasParseSuccessful() && parsed.View().IsObject()) {
+							for (const auto &entry : parsed.View().GetAllObjects()) {
+								row.WithObject(entry.first, entry.second.Materialize());
+							}
+							payload_merged = true;
+						}
+					}
+					if (!payload_merged && !frame.payload.empty()) {
+						if (Utf8Proc::IsValid(frame.payload.data(), frame.payload.size())) {
+							row.WithString("payload", ToAws(frame.payload));
+						} else {
+							row.WithString("payload", ToAws(Blob::ToBase64(string_t(frame.payload))));
+						}
+					}
+					result.pages_json.push_back(FromAws(row.View().WriteCompact()));
+				}
+			} else {
+				result.pages_json.push_back(AwsJsonToString(call.body.View()));
+			}
 		}
 		result.page_status.push_back(call.status);
 
