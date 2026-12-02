@@ -115,9 +115,14 @@ spots worth keeping in mind before trusting a green run:
 1. **The generator never emits NULLs** and every generated string is `x1`, so sparse
    serialization and uri-label percent-encoding are covered only by the vectors (layer 1),
    never by real models here.
-2. **Signatures are stripped** before comparison, so signing rules (canonical-path
-   encoding, signing name/region) are invisible; layer 2's authSchemes assertions and the
-   api-test pins cover them.
+2. **Signatures are stripped** before comparison, so signing is invisible here - and this
+   is a whole BUG CLASS, not a corner: a request can be byte-identical to botocore's on
+   the wire and still be signed over the wrong canonical path (round 8's fix: uri labels
+   signed triple-encoded on double-encoding services, single-encoded with `%2F` acting as
+   a path separator for greedy labels). Layer 2's authSchemes assertions and the api-test
+   pins cover WHICH mode/name/region is chosen, but no layer above compares signature
+   bytes; the SigV4 parity harness below is the only guard for the canonical request
+   itself.
 3. **The trait gate tokenizes only EXPLICIT model keys**, so location DEFAULTS (header
    timestamps default to RFC822) reach code paths whose explicit spelling may be gated -
    round 5's typed-mode crash on `s3 head-object`'s Last-Modified lived there.
@@ -131,6 +136,40 @@ was signed with the host's real credential chain.)
 Expected: FAIL 0 (see the coverage doc for the GATED/EXCLUDED breakdown). Extend: nothing
 to do for new services - re-run against a fresh checkout; regressions name the operation
 and field.
+
+## Layer 3b: SigV4 signature parity against botocore's signer
+
+    make conformance-sigv4          # needs `pip install botocore` only, no checkout
+
+`run_sigv4_parity.py`: a fixed set of operations whose request paths carry
+percent-encoded uri labels (ARNs with ':' and '/', keys with spaces, values with literal
+'%'), plus bare-path controls for every wire protocol. The DuckDB side signs via
+`dry_run`; then botocore's own signer - `SigV4Auth` or `S3SigV4Auth`, matching the
+service's canonical-path mode - re-signs the exact same wire request (same URL, headers,
+body and timestamp) and the Authorization headers must match **byte-for-byte**. The
+expected signatures are computed by botocore at run time, never stored: the oracle is
+botocore's `auth.py`, so a botocore upgrade re-validates rather than invalidates the
+cases. Offline, deterministic, ~5 s.
+
+**Proves:** the canonical request - path encoding in both signer modes (the S3 family
+signs the single/wire encoding, everything else the double), query canonicalization,
+signed-header selection, payload hash and credential scope - produces the exact signature
+AWS recomputes. A mismatch here is `SignatureDoesNotMatch` on a live call. This is the
+only layer that can see a canonical-path bug: the sweep strips signature headers, moto
+does not validate SigV4, and the endpoint vectors assert signing properties, not bytes
+(see layer 3's blind spot 2). **Cannot catch:** per-model serialization differences (the
+sweep's job) or services beyond its case list - extend the `CASES` table with any newly
+interesting path shape, picking label values whose single and double encodings DIFFER
+(reserved characters); a plain value signs identically in both modes and proves nothing.
+
+One structural note for anyone touching the signer wiring: aws-sdk-cpp's
+`AWSAuthV4Signer` with `urlEscapePath=true` encodes the stored path TWICE (once with the
+SDK's legacy character exemptions `$&,:=@`, once strictly), which fits the SDK's own
+"raw" wire style but can never reproduce botocore's canonical form from botocore's wire
+bytes - this interpreter pins botocore's wire, so it always signs with
+`urlEscapePath=false` (canonical = ONE strict encode of the stored path) and instead
+stores the wire-encoded label for double-encoding services and the decoded label for the
+S3 family. The storage choice, not the signer flag, carries the mode.
 
 ## Layer 4: offline integration - the stub server and moto
 

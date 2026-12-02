@@ -39,6 +39,13 @@ via the `conformance*` make targets or directly):
 - `run_endpoint_tests.py` — the smithy `endpointTests` vectors (from an aws-sdk-js-v3
   sparse checkout, `codegen/sdk-codegen/aws-models`), driven through
   `aws_sdk_resolve_endpoint()` against the botocore checkout's rulesets.
+- `run_sigv4_parity.py` — signature parity: a fixed case set of operations with
+  percent-encoded uri labels (and bare-path controls) signed via `dry_run`, then re-signed
+  by botocore's own `SigV4Auth`/`S3SigV4Auth` over the exact same wire request and
+  timestamp; the Authorization headers must match byte-for-byte. Needs only the pip
+  botocore (no checkout) - the baked models resolve the services. This is the only piece
+  that compares signature BYTES; everything else strips them (the sweep) or asserts
+  signing properties (the endpoint vectors).
 - `botocore_oracle.py` / `duckdb_runner.py` / `common.py` — the shared plumbing: the
   before-send capture (nothing leaves the machine; the SDK::Endpoint builtin side effect
   of AWS_DATA_PATH is undone so endpoint rules resolve like a default client), the

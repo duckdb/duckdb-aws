@@ -48,8 +48,16 @@ sql-aws-session-token:
 BOTOCORE_CHECKOUT ?= $(PROJ_DIR)botocore
 AWS_SDK_JS_CHECKOUT ?= $(PROJ_DIR)aws-sdk-js-v3
 
-.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints
-conformance: conformance-vectors conformance-sweep
+.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints conformance-sigv4
+conformance: conformance-vectors conformance-sigv4 conformance-sweep
+
+# Signature parity against botocore's signer (needs only `pip install botocore`, no
+# checkout): the sweep strips signature headers, so this is the ONLY layer that proves
+# the canonical-path encoding for percent-encoded uri labels in both signer modes.
+conformance-sigv4:
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_sigv4_parity.py" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
 conformance-vectors:
 	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_protocol_vectors.py" \

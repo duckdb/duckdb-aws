@@ -905,7 +905,7 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 				encoded += hex[c & 0xF];
 			}
 		}
-		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::LITERAL, encoded);
+		parts.emplace_back(greedy ? PathPartKind::GREEDY : PathPartKind::SEGMENT, encoded);
 		i = end + 1;
 	}
 	if (!literal.empty()) {
@@ -1661,11 +1661,21 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 
 	// An endpoint override may carry a base path (http://localhost:9000/base); the operation
 	// path appends after it. Label values arrive percent-encoded exactly the way botocore
-	// writes them on the wire (quote with safe=''), which the URI helpers would double-encode,
-	// so TWO paths are kept: the wire path uses the parts verbatim, while the URI object (what
-	// the signer canonicalizes) stores the DECODED path - SigV4's canonical form re-encodes it
-	// itself, and the service canonicalizes the received path the same way, so ':' vs '%3A' on
-	// the wire never breaks the signature.
+	// writes them on the wire (quote with safe=''), so TWO paths are kept: the wire path uses
+	// the parts verbatim, while the URI object holds what the signer canonicalizes. The
+	// signer runs with urlEscapePath=false, whose canonical path is ONE strict RFC3986
+	// encode of the stored segments (URI::GetURLEncodedPath; the urlEscapePath=true branch
+	// is useless here: it encodes the stored path TWICE, with a first pass that leaves the
+	// SDK's legacy characters '$&,:=@' bare - against botocore's wire bytes that signs
+	// triple-encoded, see docs/aws_sdk_call_testing.md). The one encode means the stored
+	// path must be whatever the service's canonical path is MINUS one encoding layer:
+	// double-encoding services (plain SigV4) canonicalize the received path re-encoded, so
+	// label parts keep the wire encoding and the signer's pass turns '%2F' into '%252F'
+	// (never into a path separator); the S3 family (s3/s3control) signs the single (wire)
+	// encoding, so label parts are stored DECODED and the signer's pass reproduces the wire
+	// bytes. Template literals carry no percent-encoding and are stored verbatim in both
+	// modes.
+	const bool double_encode_path = AwsSigningDoubleEncodesPath(model, resolved);
 	Aws::Http::URI uri(ToAws(effective_endpoint));
 	{
 		auto percent_decode = [](const string &text) {
@@ -1696,7 +1706,11 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		if (!whole_path_is_bare_slash) {
 			for (auto &part : unsigned_request.path_parts) {
 				wire_path += part.second;
-				stored_path += part.first == PathPartKind::LITERAL ? part.second : percent_decode(part.second);
+				if (part.first == PathPartKind::LITERAL || double_encode_path) {
+					stored_path += part.second;
+				} else {
+					stored_path += percent_decode(part.second);
+				}
 			}
 		}
 		uri.SetPath(ToAws(stored_path));
@@ -1755,11 +1769,13 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		// "s3tables"/"s3-outposts" with signatureVersion v4 and double-encode like everyone
 		// else. The resolved endpoint's authSchemes carry disableDoubleEncoding explicitly
 		// (the S3-family rulesets); without it, metadata signatureVersion "s3"/"s3v4" marks
-		// botocore's S3SigV4Auth (no re-encode).
-		bool url_escape_path = AwsSigningDoubleEncodesPath(model, resolved);
+		// botocore's S3SigV4Auth (no re-encode). AwsSigningDoubleEncodesPath() selected what
+		// the URI object STORES for label parts above; the signer itself always runs with
+		// urlEscapePath=false, i.e. canonical path = one encode of the stored path (the
+		// comment above the URI construction explains why the true branch cannot work).
 		Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(signing_name).c_str(), ToAws(signing_region),
 		                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
-		                                    url_escape_path);
+		                                    /*urlEscapePath=*/false);
 		if (!signer.SignRequest(*request)) {
 			throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
 			                  operation.name);
