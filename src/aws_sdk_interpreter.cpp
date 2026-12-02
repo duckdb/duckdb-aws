@@ -462,7 +462,8 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 Value AwsEpochSecondsToTimestampValue(double epoch_seconds, const string &what) {
 	auto micros = epoch_seconds * Interval::MICROS_PER_SEC;
 	if (!(micros >= -9223372036854775808.0 && micros < 9223372036854775808.0)) {
-		throw InvalidInputException("timestamp %s of '%s' is out of range", Value::DOUBLE(epoch_seconds).ToString(), what);
+		throw InvalidInputException("timestamp %s of '%s' is out of range", Value::DOUBLE(epoch_seconds).ToString(),
+		                            what);
 	}
 	return Value::TIMESTAMPTZ(timestamp_tz_t(static_cast<int64_t>(micros)));
 }
@@ -508,8 +509,8 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 			// botocore truncates to whole seconds (int(calendar.timegm(...))).
 			auto whole_seconds = std::trunc(epoch_seconds);
 			if (!AwsDoubleIsExactInt64(whole_seconds)) {
-				throw InvalidInputException("timestamp %s of '%s' is out of range", Value::DOUBLE(epoch_seconds).ToString(),
-				                            shape.name);
+				throw InvalidInputException("timestamp %s of '%s' is out of range",
+				                            Value::DOUBLE(epoch_seconds).ToString(), shape.name);
 			}
 			return std::to_string(static_cast<int64_t>(whole_seconds));
 		}
@@ -787,8 +788,8 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 				}
 				continue;
 			}
-			result.WithObject(entry.first,
-			                  AwsJsonBodyToCanonical(model, shape.map_value_shape, entry.second, keys_are_member_names));
+			result.WithObject(
+			    entry.first, AwsJsonBodyToCanonical(model, shape.map_value_shape, entry.second, keys_are_member_names));
 		}
 		return result;
 	}

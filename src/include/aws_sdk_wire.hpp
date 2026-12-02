@@ -56,8 +56,7 @@ Aws::Utils::Json::JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &mode
 //! nulls there); sparse maps keep theirs. `keys_are_member_names` is the rpc-v2-cbor
 //! decode, whose wire keys are the member names themselves (locationName has no meaning).
 Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name,
-                                                   Aws::Utils::Json::JsonView node,
-                                                   bool keys_are_member_names = false);
+                                                   Aws::Utils::Json::JsonView node, bool keys_are_member_names = false);
 
 //! True when `value` is integral and inside int64's range, i.e. static_cast<int64_t> is
 //! defined and exact. Casting an out-of-range double (|v| >= 2^63, NaN, inf) is UB, so
