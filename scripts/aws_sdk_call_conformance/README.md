@@ -1,0 +1,47 @@
+# aws_sdk_call conformance harness
+
+Measures the model-driven interpreter (`AwsSdkCall`, `src/include/aws_sdk_call.hpp`)
+against two oracles: **botocore** (the exact requests it would put on the wire, captured
+without sending anything) and the **official AWS test vectors** (the protocol test suites
+botocore ships as data, and the smithy endpoint-rules test cases). The full test plan -
+what each layer proves and how it runs in CI - is `docs/aws_sdk_call_testing.md`; the
+current results are `docs/aws_sdk_call_coverage.md`.
+
+Prerequisites (network needed once):
+
+    pip install botocore                    # the oracle; moto[server] for the integration leg
+    git clone --depth 1 --filter=blob:none --sparse https://github.com/boto/botocore.git
+    git -C botocore sparse-checkout set botocore/data tests/unit/protocols
+
+The pieces (all driven through the DuckDB CLI with the freshly built extension; run them
+via the `conformance*` make targets or directly):
+
+- `run_protocol_vectors.py` — the official protocol test suites
+  (`botocore/tests/unit/protocols/{input,output}/*.json`), both directions, all six
+  protocols. Each case's embedded model is written as a `service-2.json`; the input
+  direction runs `aws_sdk_call(... dry_run)`, the output direction runs
+  `aws_sdk_parse_response()`. Applies botocore's own `protocol-tests-ignore-list.json` and
+  mirrors its runner's documented exemptions (form-body charset, content types botocore
+  does not send, list-header whitespace).
+- `run_conformance.py` — the all-services sweep: for EVERY operation of EVERY service in a
+  botocore data checkout, generate a deterministic input (`common.generate_shape`), build
+  the request on both sides, canonicalize (sorted query, signature headers stripped,
+  JSON/XML/form/CBOR bodies decoded) and diff. Verdicts: PASS / FAIL (first differing
+  field recorded) / GATED (the trait gate refused up front) / EXCLUDED (request event
+  streams, inputs the generator cannot build, operations botocore itself cannot
+  serialize). This doubles as the generated-input fuzz: every operation must end in one of
+  those verdicts, never a crash.
+- `run_endpoint_tests.py` — the smithy `endpointTests` vectors (from an aws-sdk-js-v3
+  sparse checkout, `codegen/sdk-codegen/aws-models`), driven through
+  `aws_sdk_resolve_endpoint()` against the botocore checkout's rulesets.
+- `botocore_oracle.py` / `duckdb_runner.py` / `common.py` — the shared plumbing: the
+  before-send capture (nothing leaves the machine; the SDK::Endpoint builtin side effect
+  of AWS_DATA_PATH is undone so endpoint rules resolve like a default client), the
+  CLI batch driver, the generator and the canonicalizers.
+
+Oracle notes that cost an afternoon each: point both sides at the SAME checkout
+(AWS_DATA_PATH for botocore, `models_path` for the interpreter) or model revisions drift;
+botocore treats a non-builtin data path as "customized endpoints.json" and injects the
+legacy endpoint resolution as SDK::Endpoint, overriding the ruleset - the oracle resets
+that builtin; the pip package gzips its data files, so a checkout is required for the
+DuckDB side.

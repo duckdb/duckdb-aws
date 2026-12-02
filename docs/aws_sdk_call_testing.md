@@ -1,0 +1,150 @@
+# The aws_sdk_call test plan
+
+How the model-driven AWS call interpreter is tested: the layers, what each one proves and
+cannot catch, how to run every one locally, how they run in CI, and how to extend them
+when a new trait, protocol or service lands. Current results live in
+[aws_sdk_call_coverage.md](aws_sdk_call_coverage.md).
+
+The design principle behind all of it is the **trait gate**
+(`src/aws_sdk_trait_gate.cpp`): resolving an operation walks its model transitively and
+refuses - at bind time, dry_run included - any C2J trait outside the single
+implemented-set table. A model feature can therefore be *unimplemented* or *conformant*,
+never *silently wrong on the wire*. Every layer below counts GATED separately from
+PASS/FAIL, and growing the implemented set means moving operations from GATED to PASS
+with the layers as the referee.
+
+## Layer 0: the offline unit suite
+
+`make test`, or `./build/release/test/unittest "test/*"` (the host needs python ≥ 3.10 for
+`make test`'s wrapper). Runs in CI on every build; ~2 s.
+
+- `test/sql/aws_sdk_call.test` — dry_run serialization pins per protocol, bind-time
+  schemas, input validation, option errors.
+- `test/sql/aws_sdk_trait_gate.test` — the implemented-trait table pinned VERBATIM (it
+  must only ever change together with the code that implements a trait), gate refusals for
+  request event streams, and positive pins for gate-adjacent traits (hostPrefix,
+  idempotencyToken determinism under dry_run, jsonvalue headers).
+- `test/sql/aws_sdk_endpoint_rules.test` — a representative offline slice of endpoint
+  resolution against the baked rulesets, plus `aws_sdk_resolve_endpoint()` error rules.
+
+**Proves:** the SQL surface and the exact behaviors the repo relies on. **Cannot catch:**
+anything about services that are not baked, or real response bodies.
+
+Extend: pin new behavior next to its neighbors; when the implemented-trait table changes,
+re-pin the table block (the test fails loudly until you do).
+
+## Layer 1: the official protocol vectors (primary conformance suite)
+
+    make conformance-vectors        # BOTOCORE_CHECKOUT=/path/to/botocore to override
+
+Runs `scripts/aws_sdk_call_conformance/run_protocol_vectors.py` over botocore's
+`tests/unit/protocols/{input,output}/*.json`: ~730 cases across ec2, json (1.0/1.1,
+query-compatible), query, rest-json, rest-xml and smithy-rpc-v2-cbor, both directions.
+Input cases run `dry_run`; output cases run the parse-only entry
+`aws_sdk_parse_response()`. Deterministic, offline, ~30 s; the only prerequisite is the
+sparse botocore checkout. botocore's own `protocol-tests-ignore-list.json` is applied, and
+the comparison mirrors the documented exemptions of botocore's own vector runner (it sends
+no rest-xml Content-Type, no non-JSON rest-json payload Content-Type, joins header lists
+with ',', and adds `; charset=utf-8` to form bodies).
+
+**Proves:** every modelled trait's wire behavior in isolation, including edge cases no
+real service exercises (non-finite floats, quoted header lists, label escaping, sparse
+collections, unions). **Cannot catch:** real-model interactions (the vectors' models are
+synthetic) and endpoint resolution (their endpoints are fixed).
+
+Expected state: FAIL 0; GATED = cases using gated traits (querystring xmlName variants,
+XML attributes, flattened XML maps on responses, request event streams); SKIP = botocore's
+own ignore list. Extend: new protocol = nothing (the runner picks up every vector file);
+new trait = implement until its cases leave GATED.
+
+## Layer 2: the endpoint-rules vectors
+
+    make conformance-endpoints      # needs an aws-sdk-js-v3 sparse checkout, see Makefile
+
+The complete official smithy `endpointTests` corpus (11,942 runnable cases over 450+
+services) against the rules engine, via `aws_sdk_resolve_endpoint()`. Offline, ~1 min.
+
+**Proves:** the whole rules language - partitions, FIPS/dual-stack, S3 virtual host /
+access points / outposts / express, DSQL and sagemaker per-host rules, error rules.
+**Cannot catch:** parameter BINDING (whether a call feeds the right contextParams in);
+that is layer 3's and layer 4's job. Expected: PASS == runnable. ~2,900 cases are skipped
+structurally: `operationInputs`-style cases (they need a full client) and vector services
+absent from the botocore checkout.
+
+## Layer 3: the all-services botocore-serializer sweep (breadth + fuzz)
+
+    make conformance-sweep
+
+`run_conformance.py`: every operation of every service in the checkout (488 services,
+~20,700 operations), deterministic generated inputs, byte-level comparison against the
+captured botocore request (canonicalized; signature-dependent headers stripped). ~15 min,
+offline after the pip install. This is also the crash-freedom fuzz: every operation must
+end PASS, GATED or EXCLUDED - a FAIL names the first differing field, and an abort or an
+internal error anywhere is a bug (one such finding: an unmarked-fallible scalar used to
+invalidate the whole database).
+
+**Proves:** the interpreter and botocore produce the same request for every operation
+whose request botocore itself can build, real models included. **Cannot catch:** response
+handling (nothing is sent), and anything botocore also gets wrong.
+
+Expected: FAIL 0 (see the coverage doc for the GATED/EXCLUDED breakdown). Extend: nothing
+to do for new services - re-run against a fresh checkout; regressions name the operation
+and field.
+
+## Layer 4: offline integration - the stub server and moto
+
+    python3 scripts/aws_sdk_call_test/stub_server.py &          # port 18931
+    AWS_SDK_CALL_STUB_ENDPOINT=http://127.0.0.1:18931 \
+        build/release/test/unittest "test/sql/env/aws_sdk_call_stub.test"     # + _xml_, s3tables_interpreter_
+    python3 -m moto.server -p 19005 &                           # pip install 'moto[server]'
+    AWS_SDK_CALL_MOTO_ENDPOINT=http://127.0.0.1:19005 \
+    AWS_SDK_CALL_MODELS_PATH=/path/to/botocore/botocore/data \
+        build/release/test/unittest "test/sql/env/aws_sdk_call_moto.test"
+
+The stub tests pin the RESPONSE paths deterministically: pagination, retry-after-throttle
+status bookkeeping, XML/query result unwrapping, error rows, the event-stream decode
+(frames crafted by the stub, CRCs validated). The moto leg exercises one operation per
+protocol end to end against an independent server implementation with real request
+parsing - sts (query), dynamodb (json, with the ResourceNotFoundException error row), s3
+(rest-xml, with NoSuchBucket), ec2, apigateway (rest-json). smithy-rpc-v2-cbor has no
+moto-implemented service; its end-to-end leg is layer 1 plus the live canary. Each run is
+seconds; neither is wired into CI yet (same stance as the refresh-test harness - see the
+follow-ups).
+
+**Proves:** full request→response round trips including transport, retry and error paths.
+**Cannot catch:** AWS-side semantics moto models differently.
+
+## Layer 5: the live canary
+
+    AWS_SDK_CALL_MODELS_PATH=... + the s3tables live env (S3TABLES_TEST_AVAILABLE etc.)
+    build/release/test/unittest "test/sql/aws_sdk_call_live_canary.test"
+
+One real call per wire protocol (sts, dynamodb, ec2, cloudwatchomni for cbor, s3tables
+rest-json variant; rest-xml rides the existing s3/s3tables live tests), pagination on.
+Credential-gated like every live test in this repo; run it once in a credentialed
+environment per release.
+
+## Known gaps (what GATED and EXCLUDED mean today)
+
+- **Request event streams** (bidirectional operations, e.g. transcribe/bedrock streaming):
+  the transport cannot stream frames out. Named exclusion; the gate refuses with
+  `in:shape:eventstream`. RESPONSE event streams are implemented (one VARIANT row per
+  frame).
+- **HTTP PATCH** (~400 operations): DuckDB's HTTP layer has no PATCH verb
+  (`GetRequestInfo`..`OptionsRequestInfo` only). Gated at bind; needs a core duckdb
+  addition.
+- **Bodies on GET/DELETE**: botocore sends them, the transport cannot; refused loudly at
+  serialization time.
+- **SigV4A**: endpoints whose rules resolve to sigv4a-only auth (S3 multi-region access
+  points, a handful of cloudfront-keyvaluestore/sesv2 cases) are refused at signing - the
+  aws-sdk-cpp CORE signer has no SigV4A implementation (it lives in the CRT, which this
+  build does not link). sts itself needs no sigv4a for any operation; the gap is the MRAP
+  endpoints, not services. The endpoint RESOLUTION for those cases is implemented and
+  vector-tested; only signing refuses.
+- **Required endpoint discovery** (`op:endpointdiscovery.required`, timestream):
+  resolving the per-account endpoint needs a DescribeEndpoints round trip and a cache;
+  optional discovery (dynamodb) is a no-op like botocore's default.
+- Smaller gated traits, all named in the gate table and counted in the coverage doc:
+  flattened XML maps and XML attributes on responses, nested (non-payload) xmlNamespace
+  on requests, out-direction rfc822/XML-unixTimestamp timestamp formats, sparse
+  collections on XML wires, `requestcompression`, member-level `enum`.

@@ -37,6 +37,40 @@ quack-redshift-manual-test:
 sql-aws-session-token:
 	@python3 "$(PROJ_DIR)scripts/generate_aws_secret.py" $(if $(filter 1,$(FORCE)),--force,)
 
+# The aws_sdk_call conformance harness (scripts/aws_sdk_call_conformance/README.md).
+# Prerequisites: `pip install botocore` and a sparse botocore checkout:
+#   git clone --depth 1 --filter=blob:none --sparse https://github.com/boto/botocore.git
+#   git -C botocore sparse-checkout set botocore/data tests/unit/protocols
+# BOTOCORE_CHECKOUT points at that clone (default: ./botocore). `conformance` runs the two
+# deterministic CI layers (official protocol vectors + the all-services botocore-serializer
+# sweep); `conformance-endpoints` additionally needs an aws-sdk-js-v3 sparse checkout
+# (codegen/sdk-codegen/aws-models) in AWS_SDK_JS_CHECKOUT for the endpoint-rules vectors.
+BOTOCORE_CHECKOUT ?= $(PROJ_DIR)botocore
+AWS_SDK_JS_CHECKOUT ?= $(PROJ_DIR)aws-sdk-js-v3
+
+.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints
+conformance: conformance-vectors conformance-sweep
+
+conformance-vectors:
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_protocol_vectors.py" \
+	    --vectors "$(BOTOCORE_CHECKOUT)/tests/unit/protocols" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
+
+conformance-sweep:
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_conformance.py" \
+	    --data "$(BOTOCORE_CHECKOUT)/botocore/data" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension" \
+	    --report "$(PROJ_DIR)build/conformance_sweep.md"
+
+conformance-endpoints:
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_endpoint_tests.py" \
+	    --models "$(AWS_SDK_JS_CHECKOUT)/codegen/sdk-codegen/aws-models" \
+	    --data "$(BOTOCORE_CHECKOUT)/botocore/data" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
+
 .PHONY: docs docs-check
 docs:
 	python3 "$(PROJ_DIR)scripts/generate_function_docs.py" --build-dir "$(PROJ_DIR)build/release"

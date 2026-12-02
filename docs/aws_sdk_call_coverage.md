@@ -1,0 +1,87 @@
+# aws_sdk_call conformance coverage (round 5)
+
+The interpreter measured against botocore as the oracle: for every operation of every
+service in a botocore `data` checkout (2026-12-02, 488 service directories), build the
+same request on both sides from a deterministic generated input and diff
+method/URL/headers/body (signature-dependent headers stripped, bodies decoded, query
+sorted). How to run everything: [aws_sdk_call_testing.md](aws_sdk_call_testing.md); the
+harness itself: `scripts/aws_sdk_call_conformance/` (`make conformance`).
+
+Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
+trait gate refused the operation up front (bind time, dry_run included) because its model
+uses a trait the interpreter does not implement; nothing non-conformant can reach the
+wire. **EXCLUDED** - neither side applies: botocore itself cannot build the request from a
+generated input (ARN-shaped parameters fed `x1`, bearer-token-only services, required
+recursion beyond the generator's cap) or the operation is a named exclusion (request event
+streams). **FAIL** - a real conformance difference; the green condition is FAIL = 0.
+
+## The sweep, per protocol
+
+| protocol | services | operations | pass | gated | excluded | fail |
+|---|---|---|---|---|---|---|
+| ec2 | 1 | 862 | 862 | 0 | 0 | 0 |
+| json | 154 | 7,252 | 7,160 | 37 | 55 | 0 |
+| query | 17 | 1,185 | 1,185 | 0 | 0 | 0 |
+| rest-json | 272 | 10,611 | 10,098 | 458 | 55 | 0 |
+| rest-xml | 4 | 466 | 347 | 115 | 4 | 0 |
+| smithy-rpc-v2-cbor | 7 | 319 | 319 | 0 | 0 | 0 |
+| **total** | **455** | **20,695** | **19,971** | **610** | **114** | **0** |
+
+(Dual-protocol services count under the protocol botocore resolves - its priority order
+puts json before smithy-rpc-v2-cbor, so the 7 cbor services here are the cbor-only ones;
+the protocol itself is exercised by 15 + 35 official vector cases both directions and the
+41 dual-protocol services' models parse under both.)
+
+No service has a FAIL; there is no per-service failure table to show.
+
+## The other layers
+
+| layer | result |
+|---|---|
+| official protocol vectors (input + output, 6 protocols) | 535 pass / **0 fail** / 119 gated / 78 on botocore's own ignore list |
+| smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass** (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
+| offline stub tests (responses, pagination, retries, event streams) | 77 + 63 + 63 assertions green |
+| moto server-mode integration (one op per protocol + error rows) | 19 assertions green |
+| offline unit suite | 715 assertions / 22 cases green |
+
+## Gated operations by trait (what the 610 are)
+
+| trait | ops | why it is gated |
+|---|---|---|
+| `op:http.method:PATCH` | 424 | DuckDB's HTTP layer has no PATCH verb (core change needed) |
+| rest-xml body members outside a payload | 25 | cloudfront-style `<OperationRequest>` roots: the XML writer only builds payload bodies yet |
+| `op:endpointdiscovery.required` | 32 | timestream-style per-account endpoint discovery (needs a DescribeEndpoints round trip + cache) |
+| `in:/out:` `streaming` (shape or member) | 41 | streaming blob payloads: botocore chunks/trailers them; the transport buffers |
+| `in:/out: member:flattened` | 17 | member-level flattened lists/maps on XML wires |
+| `in:shape:locationName` / `in:shape:xmlNamespace` | 10 | XML element renaming/namespacing the writer does not emit yet |
+| `in:/out: member:xmlAttribute` | 7 | XML attributes (reader surfaces elements only) |
+| `op:authtype:v4-unsigned-body` / `op:unsignedPayload` | 10 | unsigned-payload signing modes |
+| `op:httpChecksum.requestValidationModeMember` | 3 | response-checksum validation plumbing |
+| `in:member:enum` | 1 | a member-level enum key (one odd model) |
+
+## Named exclusions (the 114)
+
+- **Request event streams** (5 operations: bidirectional streaming, e.g. bedrock/transcribe
+  style): the transport cannot stream frames out. RESPONSE event streams are implemented -
+  one VARIANT row per decoded frame, CRC-validated.
+- **botocore cannot build the request either** (~100): access-point/KVS ARN parameters fed
+  the generator's plain `x1` (48 + 6 + 2), bearer-token-only services the fake SigV4
+  credentials cannot drive (40), a `"x1"`-rejecting timestamp-string parameter (4), required members beyond the generator's recursion cap (5), and single oddities (a missing optional
+  dependency, an internal botocore AttributeError).
+
+## SigV4A
+
+No C2J model demands SigV4A through `authtype`; it appears only in endpoint-rules
+`authSchemes` (S3 multi-region access points, a few cloudfront-keyvaluestore/sesv2/
+route53globalresolver endpoints - and NOT any sts operation). The rules engine resolves
+those endpoints correctly (vector-tested), but the aws-sdk-cpp CORE signer has no SigV4A
+implementation (it lives in the CRT, which this build does not link), so a resolution
+whose only auth scheme is sigv4a is refused loudly at signing. Implementing it means
+linking aws-crt-cpp or hand-rolling ECDSA-P256 SigV4A - documented gap.
+
+## Reading the trend
+
+Round-4 baseline on this harness (before the gate and the round-5 traits): 7,625 PASS /
+9,704 FAIL. The gate plus the trait work moved everything buildable to PASS or an explicit
+GATE: 19,971 PASS / 0 FAIL. The gated set is the work queue for a future round, in
+exactly the order of the table above.

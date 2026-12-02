@@ -279,6 +279,13 @@ def canonical_body(body, content_type):
         decoded = decode_cbor(body)
         return "cbor:" + json.dumps(decoded, sort_keys=True, separators=(",", ":"), default=str)
     try:
+        # A JSON document behind a non-JSON content type (document payloads with a
+        # caller-set ContentType) still compares structurally.
+        parsed = _normalize_numbers(json.loads(body))
+        return "json:" + json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    except (ValueError, UnicodeDecodeError):
+        pass
+    try:
         return "raw:" + body.decode()
     except UnicodeDecodeError:
         return "rawb64:" + base64.b64encode(body).decode()

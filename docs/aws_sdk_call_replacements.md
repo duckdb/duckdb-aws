@@ -1,12 +1,17 @@
 # The aws-sdk-cpp → AwsSdkCall replacement map
 
 Every AWS service call this extension makes, with how it runs through the model-driven
-interpreter (`AwsSdkCall::Execute`, `src/include/aws_sdk_call.hpp`). As of round 4 the
-interpreter speaks all four wire protocols the calls need — 'json', 'rest-json', 'query' and
-'rest-xml' — and **every service call is re-pointed**; the two presign helpers run on the
-core SigV4 signer. What remains of aws-sdk-cpp is the auth surface: credential providers
-(including STS assume-role / SSO / web-identity), the SigV4 signer, and the core utilities
-the interpreter itself uses (JSON, URI, DateTime, base64).
+interpreter (`AwsSdkCall::Execute`, `src/include/aws_sdk_call.hpp`). As of round 5 the
+interpreter speaks all six C2J wire protocols — 'json', 'rest-json', 'query', 'ec2',
+'rest-xml' and 'smithy-rpc-v2-cbor' — resolves endpoints through each service's
+endpoint-rule-set-1.json (the smithy rules language, partitions.json-backed), decodes
+response event streams, and refuses anything it does not implement through a bind-time
+trait gate. **Every service call is re-pointed**; the two presign helpers run on the core
+SigV4 signer. Conformance is measured against botocore (docs/aws_sdk_call_testing.md and
+docs/aws_sdk_call_coverage.md). What remains of aws-sdk-cpp is the auth surface:
+credential providers (including STS assume-role / SSO / web-identity), the SigV4 signer,
+and the core utilities the interpreter itself uses (JSON, URI, DateTime, base64,
+HashingUtils for request checksums).
 
 Status legend:
 
@@ -64,11 +69,14 @@ Site-specific InvalidConfigurationException messages preserved verbatim.
 ## s3 (rest-xml, 16 ops) — all re-pointed
 
 All routed through `S3Caller` in `src/s3_functions.cpp` (plus `MetadataCaller` in
-`src/s3_metadata_functions.cpp`). The interpreter's rest-xml protocol carries S3's extras:
-virtual-host bucket addressing when the endpoint is the model's default (an override — stub,
-gateway — stays path-style), `urlEscapePath = false` signing, bare subresource query keys
-(`?tagging`, signed without `=` exactly as the SDK does), the `x-amz-checksum-crc64nvme`
-request checksum on checksum-required operations, and the bare `<Error><Code>` error shape.
+`src/s3_metadata_functions.cpp`). S3's extras now come from the model data itself:
+bucket addressing (virtual host, path style for dotted buckets and IP endpoints, access
+points) is decided by S3's endpoint ruleset — botocore semantics, including the legacy
+global endpoint for us-east-1 — with `urlEscapePath = false` signing, bare subresource
+query keys (`?tagging`, signed without `=`), the CRC32 request checksum on
+checksum-required operations (announced via x-amz-sdk-checksum-algorithm, exactly like
+botocore; an explicit ChecksumAlgorithm input picks CRC32C/SHA1/SHA256/CRC64NVME), and the
+bare `<Error><Code>` error shape.
 HEAD errors arrive body-less — the status code is all callers get, as on the SDK path.
 
 | service op | replacement (op + inputs) | notes |
@@ -134,21 +142,23 @@ the interpreter (it *consumes* providers through the lower-level Execute entry).
 
 ## Endpoints
 
-Both paths honor `AWS_ENDPOINT_URL_<SERVICE>` / `AWS_ENDPOINT_URL`, which is what lets the
-stub tests run the typed functions against a local server with no AWS account. The
-interpreter's full endpoint precedence is `options.endpoint` >
-`AWS_ENDPOINT_URL_<SERVICE-ID>` > `AWS_ENDPOINT_URL` > the model's default endpoint for the
-region — so offline tests that assert full URLs pin `options.endpoint` to stay independent
-of the ambient environment. For S3, virtual-host bucket addressing applies only on the
-model's default endpoint; any override is path-style.
+Endpoint resolution runs the service's `endpoint-rule-set-1.json` through the rules engine
+(`src/aws_sdk_endpoint_rules.cpp`; `aws_sdk_resolve_endpoint()` exposes it for inspection),
+driven by the region, the `fips`/`dualstack`/`force_path_style`/`accelerate` options,
+staticContextParams and member contextParams. `options.endpoint`, else
+`AWS_ENDPOINT_URL_<SERVICE-ID>` / `AWS_ENDPOINT_URL`, becomes the SDK::Endpoint builtin, so
+the RULES decide how a custom endpoint is used — S3 keeps IP-host endpoints (the stub,
+MinIO-by-IP) path-style and virtual-hosts name endpoints, like botocore. A model without a
+ruleset falls back to the endpointPrefix template. Offline tests that assert full URLs pin
+`options.endpoint` to stay independent of the ambient environment.
 
 The typed functions resolve their service model exactly like `aws_sdk_call` does: an
 `aws_sdk_models_path` directory that contains the service (e.g. an `s3/` dir) **overrides
 the baked model for the typed functions too**. That is how a newer model revision can be
 tried out against the typed surface, and it is never silent — the resolution logs a warning
-naming the overriding directory. (Note: a raw botocore directory carries no `memberOrder`,
-so rest-xml request bodies fall back to alphabetical member order; S3 accepts that today,
-but the baked models keep the model-file order to be exact.)
+naming the overriding directory. (A raw botocore directory needs no `memberOrder` anymore:
+the model loader recovers each shape's member order from the JSON text itself, so rest-xml
+bodies keep the model-file order either way.)
 
 ## The remaining SDK footprint (round 4, measured on a 16-core aarch64 AL2023 host)
 
