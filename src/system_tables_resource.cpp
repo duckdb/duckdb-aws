@@ -103,10 +103,10 @@ void EmitRows(AdapterState &state, DataChunk &output) {
 	auto rows = state.result->Collection().GetRows();
 	for (idx_t i = 0; i < to_emit; i++) {
 		for (idx_t col = 0; col < output.ColumnCount(); col++) {
-			output.data[col].SetValue(i, rows.GetValue(col, state.cursor + i));
+			output.data[col].Append(rows.GetValue(col, state.cursor + i));
 		}
 	}
-	output.SetCardinality(to_emit);
+	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;
 }
 
@@ -238,8 +238,8 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 	string sql = "SELECT table_bucket_arn FROM s3_create_bucket_metadata_configuration(" + Value(bucket).ToSQLString() +
 	             ", region := " + Value(region).ToSQLString() + SecretKwarg(secret, true) + ")";
 	RunSQL(context, sql, "aws.system-table create");
-	output.data[0].SetValue(0, FamilyHandle(S3_METADATA_FAMILY, type, region, bucket, secret));
-	output.SetCardinality(1);
+	output.data[0].Append(FamilyHandle(S3_METADATA_FAMILY, type, region, bucket, secret));
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -346,8 +346,8 @@ void DestroyFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 	           ", region := " + Value(MapLookup(bind.input, "region")).ToSQLString() +
 	           SecretKwarg(MapLookup(bind.input, "secret"), true) + ")";
 	auto res = RunSQL(context, sql, "aws.system-table destroy");
-	output.data[0].SetValue(0, res->Collection().GetRows().GetValue(0, 0));
-	output.SetCardinality(1);
+	output.data[0].Append(res->Collection().GetRows().GetValue(0, 0));
+	output.CheckCardinality(1);
 }
 
 } // namespace

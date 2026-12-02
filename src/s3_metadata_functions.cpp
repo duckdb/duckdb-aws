@@ -128,16 +128,16 @@ bool EmitConfiguration(const MetadataCaller &caller, const BucketBindData &data,
 	auto nullable = [](const string &s) {
 		return s.empty() ? Value(LogicalType::VARCHAR) : Value(s);
 	};
-	output.data[0].SetValue(0, Value(data.bucket));
-	output.data[1].SetValue(0, Value(data.region));
-	output.data[2].SetValue(0, nullable(StructFieldString(destination, "TableBucketArn")));
-	output.data[3].SetValue(0, nullable(StructFieldString(destination, "TableNamespace")));
-	output.data[4].SetValue(0, nullable(StructFieldString(journal, "TableStatus")));
-	output.data[5].SetValue(0, nullable(StructFieldString(journal, "TableArn")));
+	output.data[0].Append(Value(data.bucket));
+	output.data[1].Append(Value(data.region));
+	output.data[2].Append(nullable(StructFieldString(destination, "TableBucketArn")));
+	output.data[3].Append(nullable(StructFieldString(destination, "TableNamespace")));
+	output.data[4].Append(nullable(StructFieldString(journal, "TableStatus")));
+	output.data[5].Append(nullable(StructFieldString(journal, "TableArn")));
 	// the inventory table is optional: its status is NULL when it was never enabled
-	output.data[6].SetValue(0, nullable(StructFieldString(inventory, "TableStatus")));
-	output.data[7].SetValue(0, nullable(StructFieldString(inventory, "TableArn")));
-	output.SetCardinality(1);
+	output.data[6].Append(nullable(StructFieldString(inventory, "TableStatus")));
+	output.data[7].Append(nullable(StructFieldString(inventory, "TableArn")));
+	output.CheckCardinality(1);
 	return true;
 }
 
@@ -255,14 +255,14 @@ void DeleteFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 	auto call = caller.TryCall("DeleteBucketMetadataConfiguration", Value::STRUCT({{"Bucket", Value(data.bucket)}}));
 	if (!call.status.ok) {
 		if (call.status.error_code == "MetadataConfigurationNotFound") {
-			output.data[0].SetValue(0, Value("absent"));
-			output.SetCardinality(1);
+			output.data[0].Append(Value("absent"));
+			output.CheckCardinality(1);
 			return;
 		}
 		ThrowS3Error("DeleteBucketMetadataConfiguration", call.status);
 	}
-	output.data[0].SetValue(0, Value("deleted"));
-	output.SetCardinality(1);
+	output.data[0].Append(Value("deleted"));
+	output.CheckCardinality(1);
 }
 
 } // namespace

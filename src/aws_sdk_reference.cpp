@@ -392,11 +392,11 @@ void ApiTestsExec(ClientContext &context, TableFunctionInput &data_p, DataChunk 
 	idx_t to_emit = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
 	for (idx_t i = 0; i < to_emit; i++) {
 		auto &row = state.rows[state.cursor + i];
-		output.data[0].SetValue(i, Value(row.test));
-		output.data[1].SetValue(i, Value::BOOLEAN(row.pass));
-		output.data[2].SetValue(i, row.detail.empty() ? Value(LogicalType::VARCHAR) : Value(row.detail));
+		output.data[0].Append(Value(row.test));
+		output.data[1].Append(Value::BOOLEAN(row.pass));
+		output.data[2].Append(row.detail.empty() ? Value(LogicalType::VARCHAR) : Value(row.detail));
 	}
-	output.SetCardinality(to_emit);
+	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;
 }
 

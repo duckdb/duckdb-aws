@@ -151,10 +151,10 @@ void SystemTablesFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 	for (idx_t i = 0; i < count; i++) {
 		auto &row = state.rows[state.cursor + i];
 		for (idx_t col = 0; col < output.ColumnCount(); col++) {
-			output.data[col].SetValue(i, row[col]);
+			output.data[col].Append(row[col]);
 		}
 	}
-	output.SetCardinality(count);
+	output.CheckCardinality(count);
 	state.cursor += count;
 }
 
@@ -268,15 +268,15 @@ void FamiliesFun(ClientContext &, TableFunctionInput &data_p, DataChunk &output)
 	idx_t count = sizeof(FAMILIES) / sizeof(FAMILIES[0]);
 	for (idx_t i = 0; i < count; i++) {
 		auto &f = FAMILIES[i];
-		output.data[0].SetValue(i, Value(f.family));
-		output.data[1].SetValue(i, Value(f.bucket));
-		output.data[2].SetValue(i, Value(f.namespace_pattern));
-		output.data[3].SetValue(i, Value(f.table_pattern));
-		output.data[4].SetValue(i, Value(f.resource_type));
-		output.data[5].SetValue(i, Value(f.enabled_by));
-		output.data[6].SetValue(i, Value(LogicalType::VARCHAR));
+		output.data[0].Append(Value(f.family));
+		output.data[1].Append(Value(f.bucket));
+		output.data[2].Append(Value(f.namespace_pattern));
+		output.data[3].Append(Value(f.table_pattern));
+		output.data[4].Append(Value(f.resource_type));
+		output.data[5].Append(Value(f.enabled_by));
+		output.data[6].Append(Value(LogicalType::VARCHAR));
 	}
-	output.SetCardinality(count);
+	output.CheckCardinality(count);
 	state.done = true;
 }
 

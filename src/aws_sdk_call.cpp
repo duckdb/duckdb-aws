@@ -354,18 +354,18 @@ void AwsSdkCallExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 	idx_t remaining = state.rows.size() - state.cursor;
 	idx_t to_emit = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
 	if (to_emit == 0) {
-		output.SetCardinality(0);
+		output.CheckCardinality(0);
 		return;
 	}
 
 	for (idx_t i = 0; i < to_emit; i++) {
 		auto &row = state.rows[state.cursor + i];
-		output.data[0].SetValue(i, row[0]);
+		output.data[0].Append(row[0]);
 		if (data.variant_mode && !data.options.dry_run) {
 			continue; // handled below via the JSON -> VARIANT cast
 		}
 		for (idx_t col = 1; col < row.size(); col++) {
-			output.data[col].SetValue(i, row[col]);
+			output.data[col].Append(row[col]);
 		}
 	}
 	if (data.variant_mode && !data.options.dry_run) {
@@ -373,14 +373,14 @@ void AwsSdkCallExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 		for (idx_t i = 0; i < to_emit; i++) {
 			auto &json_text = state.rows[state.cursor + i][1];
 			if (json_text.IsNull()) {
-				json_vec.SetValue(i, Value(LogicalType::JSON()));
+				json_vec.Append(Value(LogicalType::JSON()));
 			} else {
-				json_vec.SetValue(i, Value(StringValue::Get(json_text)).DefaultCastAs(LogicalType::JSON()));
+				json_vec.Append(Value(StringValue::Get(json_text)).DefaultCastAs(LogicalType::JSON()));
 			}
 		}
 		VectorOperations::DefaultCast(json_vec, output.data[1], to_emit);
 	}
-	output.SetCardinality(to_emit);
+	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;
 }
 
@@ -559,9 +559,9 @@ void TraitsExec(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	auto &traits = AwsSdkImplementedTraits();
 	idx_t to_emit = MinValue<idx_t>(traits.size() - state.cursor, STANDARD_VECTOR_SIZE);
 	for (idx_t i = 0; i < to_emit; i++) {
-		output.data[0].SetValue(i, Value(traits[state.cursor + i]));
+		output.data[0].Append(Value(traits[state.cursor + i]));
 	}
-	output.SetCardinality(to_emit);
+	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;
 }
 
