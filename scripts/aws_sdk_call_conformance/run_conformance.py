@@ -66,7 +66,8 @@ def compare_requests(expected, actual):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True, help="botocore/botocore/data directory")
+    parser.add_argument("--data", required=True, help="botocore/botocore/data directory (a checkout; the "
+                        "installed package gzips its data files, which the DuckDB side cannot read)")
     parser.add_argument("--duckdb", default="build/release/duckdb")
     parser.add_argument("--extension", default="build/release/extension/aws/aws.duckdb_extension")
     parser.add_argument("--services", help="comma-separated subset")
@@ -76,9 +77,12 @@ def main():
     args = parser.parse_args()
 
     data_path = os.path.abspath(args.data)
-    os.environ["AWS_DATA_PATH"] = data_path  # oracle reads the same models
+    # Both sides read the same models: the oracle through AWS_DATA_PATH, DuckDB through
+    # models_path. botocore_oracle.make_client undoes the SDK::Endpoint side effect this
+    # has on endpoint resolution.
+    os.environ["AWS_DATA_PATH"] = data_path
 
-    import botocore_oracle  # imported after AWS_DATA_PATH is set
+    import botocore_oracle
 
     session = botocore_oracle.make_session()
     only = set(args.services.split(",")) if args.services else None

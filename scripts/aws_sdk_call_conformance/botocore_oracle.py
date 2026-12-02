@@ -35,13 +35,21 @@ def make_client(session, service):
         request_checksum_calculation="when_required",
         response_checksum_validation="when_required",
     )
-    return session.create_client(
+    client = session.create_client(
         service,
         region_name=REGION,
         aws_access_key_id=ACCESS_KEY,
         aws_secret_access_key=SECRET_KEY,
         config=config,
     )
+    # When AWS_DATA_PATH points at a model checkout, botocore treats endpoints.json as
+    # "customized" and injects the LEGACY endpoints.json resolution as the SDK::Endpoint
+    # builtin, overriding the endpoint ruleset. The harness wants default behavior (the
+    # ruleset decides), so drop that builtin unless the caller really set an endpoint.
+    resolver = getattr(client, "_ruleset_resolver", None)
+    if resolver is not None and getattr(resolver, "_builtins", None):
+        resolver._builtins["SDK::Endpoint"] = None
+    return client
 
 
 def _to_python(model, shape_name, node, path):

@@ -69,8 +69,9 @@ application/x-www-form-urlencoded; charset=utf-8	true
 # rest-xml: the XML payload body (xmlNamespace, model-order members, wrapped TagSet list),
 # the bare '?tagging' subresource key, the CRC32 request checksum of checksum-required
 # operations (announced through x-amz-sdk-checksum-algorithm, exactly like botocore), and
-# virtual-host addressing on the model's default endpoint. No default Content-Type:
-# botocore's rest-xml serializer sends none.
+# virtual-host addressing from the S3 endpoint ruleset - which for us-east-1 resolves the
+# legacy global endpoint (s3.amazonaws.com), like botocore's default configuration. No
+# default Content-Type: botocore's rest-xml serializer sends none.
 query IIIII
 SELECT call_request.method, call_request.url, call_request.body,
        call_request.headers['x-amz-checksum-crc32'], call_request.headers['x-amz-sdk-checksum-algorithm']
@@ -78,7 +79,7 @@ FROM aws_sdk_call('s3 put-bucket-tagging',
                   inputs := {Bucket: 'my-bucket', Tagging: {TagSet: [{Key: 'team', Value: 'data'}]}},
                   options := {dry_run: true, region: 'us-east-1'});
 ----
-PUT	https://my-bucket.s3.us-east-1.amazonaws.com?tagging	<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>	2KmdEA==	CRC32
+PUT	https://my-bucket.s3.amazonaws.com?tagging	<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>	2KmdEA==	CRC32
 
 # rest-xml flattened request lists: Delete.Objects serializes as repeated <Object> elements.
 query II
@@ -89,8 +90,9 @@ FROM aws_sdk_call('s3 delete-objects',
 ----
 POST	<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a</Key></Object><Object><Key>b</Key><VersionId>v2</VersionId></Object><Quiet>true</Quiet></Delete>
 
-# A dotted bucket name cannot ride the TLS wildcard, so it stays path-style; an endpoint
-# override is always path-style (what lets the stub harness serve S3 calls).
+# A dotted bucket name cannot ride the TLS wildcard, so the ruleset keeps it path-style;
+# an endpoint override whose host is an IP literal is path-style too (the ruleset's
+# parseURL(...).isIp branch - what lets the stub harness serve S3 calls).
 query II
 SELECT call_request.url,
        (SELECT call_request.url FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'plainbucket'},
@@ -98,7 +100,7 @@ SELECT call_request.url,
 FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'dotted.bucket.name'},
                   options := {dry_run: true, region: 'us-east-1'});
 ----
-https://s3.us-east-1.amazonaws.com/dotted.bucket.name	http://127.0.0.1:18931/plainbucket
+https://s3.amazonaws.com/dotted.bucket.name	http://127.0.0.1:18931/plainbucket
 
 query IIIII
 SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body

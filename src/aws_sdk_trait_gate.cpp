@@ -107,11 +107,11 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "member:locationName",         // wire names everywhere the serializers look
     "member:xmlNamespace:payload", // xmlns on the payload root element (rest-xml)
     // --- member level, direction-specific ---
-    "in:member:hostLabel",              // fills the operation's endpoint.hostPrefix labels
-    "in:member:idempotencyToken",       // auto-filled UUID when absent (fixed under dry_run)
-    "out:member:location:statusCode",   // filled from the HTTP status
-    "out:member:queryName",             // an input-only trait; no effect on responses
-    "out:shape:locationName",           // response parsing matches member names; inert
+    "in:member:hostLabel",            // fills the operation's endpoint.hostPrefix labels
+    "in:member:idempotencyToken",     // auto-filled UUID when absent (fixed under dry_run)
+    "out:member:location:statusCode", // filled from the HTTP status
+    "out:member:queryName",           // an input-only trait; no effect on responses
+    "out:shape:locationName",         // response parsing matches member names; inert
     // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
     "op:operationContextParams", // endpoint-rules parameter binding
     "op:staticContextParams",    // endpoint-rules parameter binding

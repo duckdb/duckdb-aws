@@ -1,6 +1,7 @@
 #include "aws_sdk_call_functions.hpp"
 
 #include "aws_sdk_call.hpp"
+#include "aws_sdk_endpoint_rules.hpp"
 #include "aws_sdk_interpreter.hpp"
 #include "utils/utils.hpp"
 
@@ -418,6 +419,55 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 }
 
 //===--------------------------------------------------------------------===//
+// aws_sdk_resolve_endpoint: the endpoint-rules engine as a scalar (for the
+// smithy endpointTests vectors and for inspecting what a call would resolve)
+//===--------------------------------------------------------------------===//
+
+void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto count = args.size();
+	for (idx_t i = 0; i < count; i++) {
+		auto service = args.data[0].GetValue(i);
+		auto params = args.data[1].GetValue(i);
+		auto models_path = args.ColumnCount() > 2 ? args.data[2].GetValue(i) : Value();
+		if (service.IsNull()) {
+			result.SetValue(i, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		JsonValue reply;
+		try {
+			auto model = LoadAwsServiceModel(context, StringValue::Get(service),
+			                                 models_path.IsNull() ? string() : StringValue::Get(models_path));
+			auto resolved =
+			    ResolveAwsEndpointRulesRaw(*model, params.IsNull() ? string("{}") : StringValue::Get(params));
+			reply.WithString("url", ToAws(resolved.url));
+			if (!resolved.signing_name.empty()) {
+				reply.WithString("signingName", ToAws(resolved.signing_name));
+			}
+			if (!resolved.signing_region.empty()) {
+				reply.WithString("signingRegion", ToAws(resolved.signing_region));
+			}
+			if (resolved.sigv4a_only) {
+				reply.WithBool("sigv4aOnly", true);
+			}
+			if (!resolved.headers.empty()) {
+				JsonValue headers;
+				headers.AsObject(JsonValue());
+				for (auto &header : resolved.headers) {
+					headers.WithString(ToAws(header.first), ToAws(header.second));
+				}
+				reply.WithObject("headers", headers);
+			}
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			reply = JsonValue();
+			reply.WithString("error", ToAws(error.RawMessage()));
+		}
+		result.SetValue(i, Value(FromAws(reply.View().WriteCompact())));
+	}
+}
+
+//===--------------------------------------------------------------------===//
 // aws_sdk_implemented_traits: the trait-gate table as rows
 //===--------------------------------------------------------------------===//
 
@@ -490,6 +540,18 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	variant_set.AddFunction(two_args);
 	variant_set.AddFunction(three_args);
 	loader.RegisterFunction(variant_set);
+
+	ScalarFunctionSet resolve_set("aws_sdk_resolve_endpoint");
+	ScalarFunction resolve_two("aws_sdk_resolve_endpoint", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                           LogicalType::VARCHAR, ResolveEndpointExec);
+	ScalarFunction resolve_three("aws_sdk_resolve_endpoint",
+	                             {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                             LogicalType::VARCHAR, ResolveEndpointExec);
+	resolve_two.SetFallible();
+	resolve_three.SetFallible();
+	resolve_set.AddFunction(resolve_two);
+	resolve_set.AddFunction(resolve_three);
+	loader.RegisterFunction(resolve_set);
 
 	TableFunction traits_fn("aws_sdk_implemented_traits", {}, TraitsExec, TraitsBind, TraitsInit);
 	loader.RegisterFunction(Documented(

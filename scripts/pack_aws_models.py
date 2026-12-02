@@ -88,13 +88,14 @@ def main():
         service_dir = os.path.join(args.botocore_data, service)
         version = latest_api_version(service_dir)
         ident = service.replace("-", "_").upper()
-        # No endpoint-rule-set: nothing reads it (ResolveAwsSdkEndpoint uses the
-        # endpointPrefix template), and S3's alone is ~500 KB of dead weight.
         files = {
             "service": "service-2.json",
             "paginators": "paginators-1.json",
+            # The endpoint ruleset drives endpoint resolution (FIPS, dual-stack, S3
+            # virtual-host/access-point addressing) through the rules engine.
+            "ruleset": "endpoint-rule-set-1.json",
         }
-        refs = {"ruleset": ("nullptr", 0, 0)}
+        refs = {}
         for kind, filename in files.items():
             path = os.path.join(service_dir, version, filename)
             if not os.path.exists(path):

@@ -41,12 +41,23 @@ LogicalType AwsCallStatusType();
 //! STRUCT(method VARCHAR, url VARCHAR, headers MAP(VARCHAR, VARCHAR), body VARCHAR) - dry_run's payload.
 LogicalType AwsCallRequestType();
 
+struct AwsResolvedEndpoint;
+
 //! Build the operation's HTTP request from the normalized input tree and sign it with SigV4.
-//! Protocols 'json' and 'rest-json' are interpreted; anything else throws NotImplementedException.
+//! `resolved` (optional) carries the endpoint rules' signing overrides and extra headers.
 AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation,
                                        Aws::Utils::Json::JsonView inputs, const string &region,
                                        const string &endpoint_url,
-                                       const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials);
+                                       const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
+                                       const AwsResolvedEndpoint *resolved = nullptr);
+
+//! options.endpoint, else the AWS_ENDPOINT_URL_<SERVICE-ID> / AWS_ENDPOINT_URL environment
+//! overrides, else "" - the SDK::Endpoint builtin of the endpoint rules.
+string ResolveAwsSdkEndpointOverride(const AwsServiceModel &model, const AwsCallOptions &options);
+
+//! botocore-parity input rewrites (handlers.py): base64 UserData members, etc.
+void ApplyAwsInputCustomizations(const AwsServiceModel &model, const AwsOperation &operation,
+                                 Aws::Utils::Json::JsonValue &inputs);
 
 //! One finished HTTP exchange: the status fields plus the parsed body and response headers.
 struct AwsSdkCallResult {
@@ -61,7 +72,8 @@ struct AwsSdkCallResult {
 AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &model, const AwsOperation &operation,
                                    Aws::Utils::Json::JsonView inputs, const AwsCallOptions &options,
                                    const string &region, const string &endpoint_url,
-                                   const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials);
+                                   const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
+                                   const AwsResolvedEndpoint *resolved = nullptr);
 
 //! The call_request value for a dry_run row.
 Value AwsCallRequestValue(const AwsSdkSignedRequest &request);

@@ -28,6 +28,7 @@ set(EXTENSION_SOURCES
     src/aws_http_client.cpp
     src/aws_sdk_call.cpp
     src/aws_sdk_call_api.cpp
+    src/aws_sdk_endpoint_rules.cpp
     src/aws_sdk_interpreter.cpp
     src/aws_sdk_models.cpp
     src/aws_sdk_models_generated.cpp

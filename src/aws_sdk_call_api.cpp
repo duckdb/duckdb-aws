@@ -4,6 +4,7 @@
 #include "aws_sdk_call.hpp"
 
 #include "aws_http_client.hpp"
+#include "aws_sdk_endpoint_rules.hpp"
 #include "aws_sdk_interpreter.hpp"
 #include "utils/utils.hpp"
 
@@ -77,9 +78,9 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 					values.emplace_back(header.second);
 				}
 			}
-			children.push_back(Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys),
-			                              std::move(values))
-			                       .DefaultCastAs(child_type));
+			children.push_back(
+			    Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values))
+			        .DefaultCastAs(child_type));
 			continue;
 		}
 		if (member.location == "statusCode") {
@@ -129,8 +130,8 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 	CheckAwsSdkTraitGate(model, operation);
 	AwsInstanceBinding aws_binding(db);
 
-	auto endpoint = ResolveAwsSdkEndpoint(model, options, region);
 	auto inputs_json = NormalizeAwsSdkInputs(model, operation, inputs);
+	ApplyAwsInputCustomizations(model, operation, inputs_json);
 
 	// idempotencyToken members auto-fill with a fresh UUID when the caller left them out
 	// (the token is what makes a retried create NOT duplicate the resource). One token per
@@ -152,9 +153,18 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 		}
 	}
 
+	// Endpoint resolution: the model's endpoint ruleset when it ships one (driven by the
+	// region, the FIPS/dual-stack/path-style options, context parameters bound from the
+	// inputs, and any custom endpoint as the SDK::Endpoint builtin), else the env override
+	// or the endpointPrefix template.
+	auto endpoint_override = ResolveAwsSdkEndpointOverride(model, options);
+	auto resolved = ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, region, endpoint_override);
+	auto endpoint = resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, region);
+
 	AwsCallResult result;
 	if (options.dry_run) {
-		result.request = BuildAwsSdkRequest(model, operation, inputs_json.View(), region, endpoint, credentials);
+		result.request =
+		    BuildAwsSdkRequest(model, operation, inputs_json.View(), region, endpoint, credentials, &resolved);
 		result.status.ok = true;
 		result.status.http_status = -1; // nothing was sent
 		return result;
@@ -175,7 +185,8 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 
 	string previous_token;
 	for (idx_t page = 0; page < MAX_PAGES; page++) {
-		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, region, endpoint, credentials);
+		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, region, endpoint, credentials,
+		                              &resolved);
 		result.status = call.status;
 		result.response_headers = call.response_headers;
 		if (!call.status.ok) {

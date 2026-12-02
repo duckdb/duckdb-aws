@@ -181,8 +181,8 @@ void CollectOperationGateTokens(AwsOperation &op, JsonView def) {
 		} else if (key == "endpointdiscovery") {
 			// Optional discovery (botocore default: off) has no wire effect; required
 			// discovery changes the endpoint and is gated separately.
-			bool discovery_required = entry.second.IsObject() && entry.second.KeyExists("required") &&
-			                          entry.second.GetBool("required");
+			bool discovery_required =
+			    entry.second.IsObject() && entry.second.KeyExists("required") && entry.second.GetBool("required");
 			tokens.insert(discovery_required ? "op:endpointdiscovery.required" : "op:endpointdiscovery");
 		} else if (key == "authtype") {
 			tokens.insert("op:authtype:" + FromAws(entry.second.AsString()));
@@ -277,6 +277,12 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				if (entry.second.KeyExists("timestampFormat")) {
 					member.timestamp_format = FromAws(entry.second.GetString("timestampFormat"));
 				}
+				if (entry.second.KeyExists("contextParam")) {
+					auto context = entry.second.GetObject("contextParam");
+					if (context.IsObject() && context.KeyExists("name")) {
+						member.context_param = FromAws(context.GetString("name"));
+					}
+				}
 				member.idempotency_token =
 				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
 				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
@@ -330,6 +336,197 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	CollectShapeGateTokens(shape, def);
 	return shape;
 }
+
+//===--------------------------------------------------------------------===//
+// Member-order scanner
+//
+// The SDK's JSON wrapper (Aws::Map) iterates object keys alphabetically, losing the
+// model-file member order - which is semantic for XML request bodies (xs:sequence). The
+// baked models carry an explicit "memberOrder" (pack_aws_models.py); for a raw botocore
+// directory this single-pass scan of the JSON text recovers each shape's member order.
+//===--------------------------------------------------------------------===//
+
+class MemberOrderScanner {
+public:
+	explicit MemberOrderScanner(const string &text) : text(text) {
+	}
+
+	//! shape name -> member names in file order
+	unordered_map<string, vector<string>> Scan() {
+		unordered_map<string, vector<string>> result;
+		SkipWs();
+		if (Peek() != '{') {
+			return result;
+		}
+		// The top-level object: only the "shapes" member is walked with intent.
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto key = ParseString();
+			Expect(':');
+			if (key == "shapes") {
+				ScanShapes(result);
+			} else {
+				SkipValue();
+			}
+			SkipWs();
+		}
+		return result;
+	}
+
+private:
+	void ScanShapes(unordered_map<string, vector<string>> &result) {
+		SkipWs();
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto shape_name = ParseString();
+			Expect(':');
+			ScanShape(shape_name, result);
+			SkipWs();
+		}
+		if (!AtEnd()) {
+			Expect('}');
+		}
+	}
+
+	void ScanShape(const string &shape_name, unordered_map<string, vector<string>> &result) {
+		SkipWs();
+		if (Peek() != '{') {
+			SkipValue();
+			return;
+		}
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto key = ParseString();
+			Expect(':');
+			SkipWs();
+			if (key == "members" && Peek() == '{') {
+				Expect('{');
+				vector<string> order;
+				bool first_member = true;
+				while (!AtEnd() && Peek() != '}') {
+					if (!first_member) {
+						Expect(',');
+					}
+					first_member = false;
+					order.push_back(ParseString());
+					Expect(':');
+					SkipValue();
+					SkipWs();
+				}
+				if (!AtEnd()) {
+					Expect('}');
+				}
+				result[shape_name] = std::move(order);
+			} else {
+				SkipValue();
+			}
+			SkipWs();
+		}
+		if (!AtEnd()) {
+			Expect('}');
+		}
+	}
+
+	bool AtEnd() {
+		SkipWs();
+		return pos >= text.size();
+	}
+	char Peek() {
+		SkipWs();
+		return pos < text.size() ? text[pos] : '\0';
+	}
+	void Expect(char c) {
+		SkipWs();
+		if (pos >= text.size() || text[pos] != c) {
+			throw InvalidInputException("malformed service model JSON at offset %llu (expected '%c')", pos, c);
+		}
+		pos++;
+	}
+	void SkipWs() {
+		while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
+			pos++;
+		}
+	}
+	string ParseString() {
+		Expect('"');
+		string result;
+		while (pos < text.size() && text[pos] != '"') {
+			if (text[pos] == '\\' && pos + 1 < text.size()) {
+				// Member/shape names are plain identifiers; keep escapes verbatim-decoded
+				// only for the simple cases the scanner needs (quote and backslash).
+				pos++;
+				result += text[pos];
+			} else {
+				result += text[pos];
+			}
+			pos++;
+		}
+		Expect('"');
+		return result;
+	}
+	void SkipValue() {
+		SkipWs();
+		if (pos >= text.size()) {
+			return;
+		}
+		char c = text[pos];
+		if (c == '"') {
+			ParseString();
+			return;
+		}
+		if (c == '{' || c == '[') {
+			char open = c;
+			char close = (c == '{') ? '}' : ']';
+			idx_t depth = 0;
+			bool in_string = false;
+			for (; pos < text.size(); pos++) {
+				char ch = text[pos];
+				if (in_string) {
+					if (ch == '\\') {
+						pos++;
+					} else if (ch == '"') {
+						in_string = false;
+					}
+					continue;
+				}
+				if (ch == '"') {
+					in_string = true;
+				} else if (ch == open) {
+					depth++;
+				} else if (ch == close) {
+					depth--;
+					if (depth == 0) {
+						pos++;
+						return;
+					}
+				}
+			}
+			return;
+		}
+		// number / true / false / null
+		while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']') {
+			pos++;
+		}
+	}
+
+	const string &text;
+	idx_t pos = 0;
+};
 
 //! True for pagination config values this cut interprets: a plain member name, no JMESPath.
 bool IsPlainToken(JsonView parent, const char *key) {
@@ -392,6 +589,29 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 		auto name = FromAws(entry.first);
 		model->shapes[name] = ParseShape(name, entry.second);
 	}
+	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: recovered
+	// from the raw JSON text, because XML request bodies are ordered (xs:sequence).
+	{
+		auto scanned = MemberOrderScanner(service_json).Scan();
+		for (auto &entry : model->shapes) {
+			auto &shape = entry.second;
+			if (!shape.xml_order.empty() || shape.members.empty()) {
+				continue;
+			}
+			auto it = scanned.find(shape.name);
+			if (it == scanned.end()) {
+				continue;
+			}
+			for (auto &member_name : it->second) {
+				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+					if (shape.members[member_idx].name == member_name) {
+						shape.xml_order.push_back(member_idx);
+						break;
+					}
+				}
+			}
+		}
+	}
 	for (const auto &entry : view.GetObject("operations").GetAllObjects()) {
 		AwsOperation op;
 		op.name = FromAws(entry.first);
@@ -446,6 +666,15 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			}
 		}
 		op.endpoint_operation = def.KeyExists("endpointoperation") && def.GetBool("endpointoperation");
+		if (def.KeyExists("staticContextParams")) {
+			for (const auto &entry : def.GetObject("staticContextParams").GetAllObjects()) {
+				if (entry.second.IsObject() && entry.second.KeyExists("value")) {
+					op.static_context_params.emplace_back(
+					    FromAws(entry.first),
+					    FromAws(entry.second.GetObject("value").Materialize().View().WriteCompact()));
+				}
+			}
+		}
 		CollectOperationGateTokens(op, def);
 		model->operations[op.name] = std::move(op);
 	}
@@ -595,7 +824,7 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		}
 	}
 
-	shared_ptr<const AwsServiceModel> model;
+	shared_ptr<AwsServiceModel> model;
 	auto &fs = FileSystem::GetFileSystem(context);
 
 	// A models_path takes precedence, so a newer model of a baked service can be tried out.
@@ -612,6 +841,10 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 					paginators_json = ReadWholeFile(fs, paginators_path);
 				}
 				auto parsed = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+				auto ruleset_path = fs.JoinPath(version_dir, "endpoint-rule-set-1.json");
+				if (fs.FileExists(ruleset_path)) {
+					parsed->endpoint_ruleset_json = ReadWholeFile(fs, ruleset_path);
+				}
 				// Record where the model came from, so callers can tell (and log) that a
 				// models_path overrode a baked model of the same service.
 				parsed->source_path = models_path;
@@ -627,7 +860,33 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 			if (baked->paginators.data) {
 				paginators_json = Inflate(baked->paginators);
 			}
-			model = ParseServiceModel(baked->service, service_json, paginators_json);
+			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json);
+			if (baked->ruleset.data) {
+				parsed->endpoint_ruleset_json = Inflate(baked->ruleset);
+			}
+			model = std::move(parsed);
+		}
+	}
+	if (model && !model->endpoint_ruleset_json.empty() &&
+	    (model->service_id == "S3" || model->service_id == "S3 Control")) {
+		// botocore's remove_bucket_from_url_paths_from_model: the S3 endpoint ruleset owns
+		// bucket placement (virtual host, access point, path style), so {Bucket} leaves the
+		// requestUri templates; the Bucket member binds through its contextParam instead.
+		for (auto &entry : model->operations) {
+			auto &uri = entry.second.request_uri;
+			const string bucket_segment = "/{Bucket}";
+			if (StringUtil::StartsWith(uri, bucket_segment)) {
+				uri = uri.substr(bucket_segment.size());
+				if (uri.empty() || uri[0] == '?') {
+					uri = "/" + uri;
+				}
+			}
+			// S3 Control's "{AccountId}." endpoint.hostPrefix is likewise owned by the
+			// ruleset (its url templates already carry {AccountId}); applying both would
+			// double the label - botocore strips the prefix the same way.
+			if (model->service_id == "S3 Control" && entry.second.host_prefix == "{AccountId}.") {
+				entry.second.host_prefix.clear();
+			}
 		}
 	}
 	if (!model) {

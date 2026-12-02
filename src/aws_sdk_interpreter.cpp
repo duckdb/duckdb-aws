@@ -1,6 +1,7 @@
 #include "aws_sdk_interpreter.hpp"
 
 #include "aws_http_client.hpp"
+#include "aws_sdk_endpoint_rules.hpp"
 #include "aws_sdk_wire.hpp"
 #include "utils/utils.hpp"
 
@@ -590,7 +591,8 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 				continue;
 			}
 			consumed.insert(member.location_name);
-			result.WithObject(ToAws(member.name), AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key)));
+			result.WithObject(ToAws(member.name),
+			                  AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key)));
 		}
 		// Keys the model does not know pass through untouched, for VARIANT mode.
 		for (const auto &entry : node.GetAllObjects()) {
@@ -632,9 +634,9 @@ void AwsAppendQueryMember(const AwsServiceModel &model, const AwsMember &member,
 	if (node.IsListType()) {
 		auto array = node.AsArray();
 		for (size_t i = 0; i < array.GetLength(); i++) {
-			query.emplace_back(member.location_name,
-			                   AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
-			                                       "querystring"));
+			query.emplace_back(
+			    member.location_name,
+			    AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape), "querystring"));
 		}
 		return;
 	}
@@ -768,6 +770,7 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 	JsonValue body;
 	bool body_has_members = false;
 	bool shape_has_body_members = false;
+	bool raw_payload_body = false;
 
 	if (input_shape) {
 		for (auto &member : input_shape->members) {
@@ -820,15 +823,18 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 					if (member_shape.type == AwsShapeType::BLOB) {
 						request.body = Blob::FromBase64(string_t(request.body));
 					}
+					// A raw blob/string payload carries no default Content-Type (botocore adds
+					// none); a modelled ContentType header member provides one when set.
+					raw_payload_body = true;
 				} else {
 					auto transformed = AwsJsonBodyFromCanonical(model, member.shape, node, member.timestamp_format);
 					request.body = FromAws(transformed.View().WriteCompact());
 				}
 				request.has_body = true;
 			} else {
-				body.WithObject(ToAws(member.location_name),
-				                AwsJsonBodyFromCanonical(model, member.shape, inputs.GetObject(key),
-				                                         member.timestamp_format));
+				body.WithObject(
+				    ToAws(member.location_name),
+				    AwsJsonBodyFromCanonical(model, member.shape, inputs.GetObject(key), member.timestamp_format));
 				body_has_members = true;
 			}
 		}
@@ -854,7 +860,7 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 	// Content-Type goes with a body; a body-less rest-json request carries none (botocore
 	// semantics - the aws-sdk-cpp clients sent it unconditionally, which AWS tolerates, but
 	// the conformance oracle is botocore). A header member that set one explicitly wins.
-	if (request.has_body && !HasHeader(request, "content-type")) {
+	if (request.has_body && !raw_payload_body && !HasHeader(request, "content-type")) {
 		request.headers.emplace_back("content-type", "application/json");
 	}
 	return request;
@@ -1046,7 +1052,8 @@ UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOper
 	if (model.service_name == "apigateway" && !HasHeader(request, "accept")) {
 		request.headers.emplace_back("accept", "application/json");
 	}
-	if (model.endpoint_prefix == "cloudsearchdomain" && request.method == "GET" && !request.query.empty()) {
+	if (model.endpoint_prefix == "cloudsearchdomain" && operation.name == "Search" && request.method == "GET" &&
+	    !request.query.empty()) {
 		// botocore's change_get_to_post: the search query moves into a form-encoded POST body
 		// (search strings can exceed URL length limits).
 		string body;
@@ -1183,6 +1190,14 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			}
 		} else if (key == "paginate") {
 			result.paginate = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "fips") {
+			result.use_fips = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "dualstack") {
+			result.use_dualstack = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "force_path_style") {
+			result.s3_force_path_style = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "accelerate") {
+			result.s3_accelerate = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "dry_run") {
 			result.dry_run = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "on_error") {
@@ -1197,7 +1212,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			}
 		} else {
 			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
-			                            "retry, timeout, paginate, on_error, dry_run, models_path",
+			                            "retry, timeout, paginate, on_error, dry_run, models_path, fips, dualstack, "
+			                            "force_path_style, accelerate",
 			                            entry.first);
 		}
 	}
@@ -1363,8 +1379,22 @@ LogicalType AwsCallRequestType() {
 
 AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
                                        const string &region, const string &endpoint_url,
-                                       const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
+                                       const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
+                                       const AwsResolvedEndpoint *resolved) {
+	if (resolved && resolved->sigv4a_only) {
+		// S3 multi-region access points and friends resolve to SigV4A-only endpoints; the
+		// aws-sdk-cpp core signer has no SigV4A implementation (it needs the CRT), so refuse
+		// before anything could go out mis-signed. See docs/aws_sdk_call_coverage.md.
+		throw NotImplementedException(
+		    "operation %s resolves to an endpoint requiring SigV4A, which aws_sdk_call cannot sign yet",
+		    operation.name);
+	}
 	auto unsigned_request = BuildUnsignedRequest(model, operation, inputs, endpoint_url, region);
+	if (resolved) {
+		for (auto &header : resolved->headers) {
+			unsigned_request.headers.push_back(header);
+		}
+	}
 
 	// S3 virtual-host addressing: the serializer hands back the bucket to hoist into the host
 	// (only when the endpoint is the model's default - an override stays path-style).
@@ -1384,11 +1414,28 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		switch (part.first) {
 		case PathPartKind::LITERAL:
 		case PathPartKind::GREEDY:
+			if (part.first == PathPartKind::LITERAL && part.second == "/") {
+				// A bare "/" operation path adds nothing: the resolved endpoint's base path
+				// stands (botocore's merge - "/bucket" + "/" stays "/bucket", not "/bucket/").
+				break;
+			}
 			uri.AddPathSegments(ToAws(part.second));
 			break;
 		case PathPartKind::SEGMENT:
 			uri.AddPathSegment(ToAws(part.second));
 			break;
+		}
+	}
+	// Some requestUri templates end with '/' ("/policy/{policyId}/"); segment assembly drops
+	// it but the trailing slash is part of the wire path (and of the signature). A SINGLE
+	// bare "/" part is the no-op case handled above, not a trailing slash.
+	if (!unsigned_request.path_parts.empty()) {
+		auto &last = unsigned_request.path_parts.back();
+		bool wants_trailing_slash = last.first == PathPartKind::LITERAL && last.second.back() == '/' &&
+		                            (last.second.size() > 1 || unsigned_request.path_parts.size() > 1);
+		auto path = FromAws(uri.GetPath());
+		if (wants_trailing_slash && (path.empty() || path.back() != '/')) {
+			uri.SetPath(ToAws(path + "/"));
 		}
 	}
 	for (auto &param : unsigned_request.query) {
@@ -1404,6 +1451,11 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		}
 		uri.SetQueryString(ToAws(combined));
 	}
+
+	// The wire URL, captured before signing: the signer's canonicalization may rewrite the
+	// URI object's query string (a bare subresource key like '?List' becomes 'List=List'),
+	// and SigV4 treats both the same, so the request must go out in the bare form.
+	auto wire_url = FromAws(uri.GetURIString(true));
 
 	auto request = Aws::MakeShared<Aws::Http::Standard::StandardHttpRequest>("aws_sdk_call", uri,
 	                                                                         ParseHttpMethod(unsigned_request.method));
@@ -1426,10 +1478,16 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		// authtype none / smithy.api#noAuth (e.g. sts AssumeRoleWithWebIdentity): the request
 		// must go out unsigned - credentials may not even exist for these calls.
 	} else {
-		// S3's signer must not re-escape the already-encoded path (the SDK's S3 clients construct
-		// their signer with urlEscapePath = false); every other service double-escapes per SigV4.
-		bool url_escape_path = model.SigningName() != "s3";
-		Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region),
+		// The endpoint rules may override the signing name/region (S3 access points sign for
+		// the access point's region, for example).
+		auto signing_name =
+		    (resolved && !resolved->signing_name.empty()) ? resolved->signing_name : model.SigningName();
+		auto signing_region = (resolved && !resolved->signing_region.empty()) ? resolved->signing_region : region;
+		// The S3 family's signer must not re-escape the already-encoded path (the SDK's S3
+		// clients construct their signer with urlEscapePath = false); every other service
+		// double-escapes per SigV4.
+		bool url_escape_path = !StringUtil::StartsWith(signing_name, "s3");
+		Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(signing_name).c_str(), ToAws(signing_region),
 		                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
 		                                    url_escape_path);
 		if (!signer.SignRequest(*request)) {
@@ -1440,7 +1498,7 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 
 	AwsSdkSignedRequest result;
 	result.method = unsigned_request.method;
-	result.url = FromAws(request->GetUri().GetURIString(true));
+	result.url = wire_url;
 	for (const auto &header : request->GetHeaders()) {
 		result.headers.emplace_back(FromAws(header.first), FromAws(header.second));
 	}
@@ -1547,7 +1605,8 @@ static bool IsRetryable(const AwsRawHttpResponse &response, const string &error_
 AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &model, const AwsOperation &operation,
                                    JsonView inputs, const AwsCallOptions &options, const string &region,
                                    const string &endpoint_url,
-                                   const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials) {
+                                   const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
+                                   const AwsResolvedEndpoint *resolved) {
 	AwsSdkCallResult result;
 	auto &status = result.status;
 	auto start = std::chrono::steady_clock::now();
@@ -1560,7 +1619,7 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	while (true) {
 		attempt++;
 		// Re-sign every attempt: X-Amz-Date must be fresh if retries back off for a while.
-		auto signed_request = BuildAwsSdkRequest(model, operation, inputs, region, endpoint_url, credentials);
+		auto signed_request = BuildAwsSdkRequest(model, operation, inputs, region, endpoint_url, credentials, resolved);
 		response = PerformAwsHttpRequest(db, signed_request.method, signed_request.url, signed_request.headers,
 		                                 signed_request.body, options.timeout_seconds);
 		if (response.request_made && response.status < 300) {
@@ -1865,7 +1924,7 @@ string ResolveAwsSdkRegion(ClientContext &context, const AwsCallOptions &options
 //! default endpoint for the region. Tests that assert a full URL must pin options.endpoint, or
 //! the ambient environment (e.g. the stub harness env scripts/aws_sdk_call_test/README.md
 //! documents) changes what they assert.
-string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions &options, const string &region) {
+string ResolveAwsSdkEndpointOverride(const AwsServiceModel &model, const AwsCallOptions &options) {
 	if (!options.endpoint.empty()) {
 		return options.endpoint;
 	}
@@ -1883,9 +1942,35 @@ string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions 
 			return string(env);
 		}
 	}
-	// TODO: interpret endpoint-rule-set-1.json. For the baked services the standard rules reduce
-	// to this template (FIPS and dual-stack variants aside, which options.endpoint covers).
+	return string();
+}
+
+string ResolveAwsSdkEndpoint(const AwsServiceModel &model, const AwsCallOptions &options, const string &region) {
+	auto override_url = ResolveAwsSdkEndpointOverride(model, options);
+	if (!override_url.empty()) {
+		return override_url;
+	}
+	// Without an endpoint ruleset (the rules engine handles models that ship one), the
+	// standard rules reduce to this template.
 	return AwsDefaultEndpoint(model, region);
+}
+
+void ApplyAwsInputCustomizations(const AwsServiceModel &model, const AwsOperation &operation, JsonValue &inputs) {
+	// botocore-parity input rewrites (botocore handlers.py): UserData params are
+	// base64-encoded on the way in for these operations.
+	static const std::pair<const char *, const char *> user_data_ops[] = {
+	    {"autoscaling", "CreateLaunchConfiguration"},
+	    {"ec2", "RunInstances"},
+	};
+	for (auto &entry : user_data_ops) {
+		if (model.service_name == entry.first && operation.name == entry.second) {
+			auto view = inputs.View();
+			if (view.KeyExists("UserData") && view.GetObject("UserData").IsString()) {
+				auto text = FromAws(view.GetObject("UserData").AsString());
+				inputs.WithString("UserData", ToAws(Blob::ToBase64(string_t(text))));
+			}
+		}
+	}
 }
 
 string AwsDefaultEndpoint(const AwsServiceModel &model, const string &region) {

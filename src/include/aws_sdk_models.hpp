@@ -69,6 +69,8 @@ struct AwsMember {
 	bool host_label = false;
 	//! Header members carrying a JSON document: base64(JSON text) on the wire
 	bool json_value = false;
+	//! contextParam: the endpoint-rules parameter this member's value binds to ("" for none)
+	string context_param;
 };
 
 struct AwsShape {
@@ -145,6 +147,8 @@ struct AwsOperation {
 	bool auth_none = false;
 	//! endpointoperation: the DescribeEndpoints op itself; botocore adds x-amz-api-version
 	bool endpoint_operation = false;
+	//! staticContextParams: endpoint-rules parameter name -> value (as compact JSON text)
+	vector<pair<string, string>> static_context_params;
 	//! Trait-gate tokens: operation-level C2J keys beyond the structural skeleton
 	//! (aws_sdk_trait_gate.cpp), e.g. "op:endpoint.hostPrefix", "op:http.method:PATCH".
 	vector<string> gate_tokens;
@@ -167,6 +171,9 @@ public:
 	bool query_compatible = false;
 	//! The models_path directory this model was read from; empty for a baked-in model.
 	string source_path;
+	//! endpoint-rule-set-1.json ("" when the service ships none): drives endpoint resolution
+	//! through the rules engine; without it the endpointPrefix template applies.
+	string endpoint_ruleset_json;
 	case_insensitive_map_t<AwsOperation> operations;
 	case_insensitive_map_t<AwsShape> shapes;
 	//! Keyed by operation name

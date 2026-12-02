@@ -261,7 +261,14 @@ def canonical_body(body, content_type):
         except (ValueError, UnicodeDecodeError):
             pass
     if "x-www-form-urlencoded" in ct:
-        pairs = sorted(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+        # SigV2 services (sdb) carry their signature as form parameters; those are the
+        # form-body equivalent of the stripped Authorization/X-Amz-Date headers.
+        sigv2 = {"AWSAccessKeyId", "Signature", "SignatureMethod", "SignatureVersion", "Timestamp", "SecurityToken"}
+        pairs = sorted(
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(body.decode(), keep_blank_values=True)
+            if k not in sigv2
+        )
         return "form:" + urllib.parse.urlencode(pairs)
     if "xml" in ct or body[:1] == b"<":
         rendered = canonical_xml(body)
