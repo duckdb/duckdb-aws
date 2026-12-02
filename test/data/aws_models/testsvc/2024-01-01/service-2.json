@@ -146,6 +146,19 @@
    "output": {
     "shape": "HeadThingResponse"
    }
+  },
+  "QueryThing": {
+   "name": "QueryThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/query-thing"
+   },
+   "input": {
+    "shape": "QueryThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
   }
  },
  "shapes": {
@@ -332,6 +345,25 @@
   },
   "Timestamp": {
    "type": "timestamp"
+  },
+  "QueryThingRequest": {
+   "type": "structure",
+   "members": {
+    "ratio": {
+     "shape": "Double",
+     "location": "querystring",
+     "locationName": "ratio"
+    },
+    "at": {
+     "shape": "Timestamp",
+     "location": "querystring",
+     "locationName": "at",
+     "timestampFormat": "unixTimestamp"
+    }
+   }
+  },
+  "Double": {
+   "type": "double"
   }
  }
 }

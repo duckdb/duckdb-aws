@@ -66,9 +66,8 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 			auto header_text_to_value = [&](const string &text, const string &element_shape,
 			                                const LogicalType &target) {
 				if (model.RequireShape(element_shape).type == AwsShapeType::TIMESTAMP) {
-					auto epoch_seconds = AwsParseResponseTimestamp(text, member.name);
-					auto micros = static_cast<int64_t>(epoch_seconds * Interval::MICROS_PER_SEC);
-					return Value::TIMESTAMPTZ(timestamp_tz_t(micros)).DefaultCastAs(target);
+					return AwsEpochSecondsToTimestampValue(AwsParseResponseTimestamp(text, member.name), member.name)
+					    .DefaultCastAs(target);
 				}
 				return Value(text).DefaultCastAs(target);
 			};

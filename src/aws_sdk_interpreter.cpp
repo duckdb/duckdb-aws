@@ -459,6 +459,14 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 // query / rest-xml protocols live in aws_sdk_xml_protocols.cpp)
 //===--------------------------------------------------------------------===//
 
+Value AwsEpochSecondsToTimestampValue(double epoch_seconds, const string &what) {
+	auto micros = epoch_seconds * Interval::MICROS_PER_SEC;
+	if (!(micros >= -9223372036854775808.0 && micros < 9223372036854775808.0)) {
+		throw InvalidInputException("timestamp %s of '%s' is out of range", Value::DOUBLE(epoch_seconds).ToString(), what);
+	}
+	return Value::TIMESTAMPTZ(timestamp_tz_t(static_cast<int64_t>(micros)));
+}
+
 double AwsParseResponseTimestamp(const string &text, const string &what) {
 	// Epoch seconds (explicit unixTimestamp renderings arrive as bare numbers).
 	char *end = nullptr;
@@ -498,7 +506,12 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 		auto epoch_seconds = node.AsDouble();
 		if (format == "unixTimestamp") {
 			// botocore truncates to whole seconds (int(calendar.timegm(...))).
-			return std::to_string(static_cast<int64_t>(epoch_seconds));
+			auto whole_seconds = std::trunc(epoch_seconds);
+			if (!AwsDoubleIsExactInt64(whole_seconds)) {
+				throw InvalidInputException("timestamp %s of '%s' is out of range", Value::DOUBLE(epoch_seconds).ToString(),
+				                            shape.name);
+			}
+			return std::to_string(static_cast<int64_t>(whole_seconds));
 		}
 		Aws::Utils::DateTime dt(epoch_seconds);
 		if (format == "rfc822") {
@@ -521,7 +534,7 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 		if (std::isinf(value)) {
 			return value > 0 ? "Infinity" : "-Infinity";
 		}
-		if (value == static_cast<double>(static_cast<int64_t>(value))) {
+		if (AwsDoubleIsExactInt64(value)) {
 			return std::to_string(static_cast<int64_t>(value)) + ".0";
 		}
 		return FromAws(JsonValue().AsDouble(value).View().WriteCompact());
@@ -2075,9 +2088,7 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 						// Header timestamps default to RFC822; the canonical tree carries
 						// epoch-second numbers like every other timestamp.
 						auto epoch_seconds = AwsParseResponseTimestamp(it->second, member.name);
-						// The range guard keeps the int64 cast defined for hostile header values.
-						if (std::abs(epoch_seconds) < 9.2e18 &&
-						    epoch_seconds == static_cast<double>(static_cast<int64_t>(epoch_seconds))) {
+						if (AwsDoubleIsExactInt64(epoch_seconds)) {
 							tree.WithInt64(ToAws(member.name), static_cast<int64_t>(epoch_seconds));
 						} else {
 							tree.WithDouble(ToAws(member.name), epoch_seconds);
@@ -2263,12 +2274,9 @@ Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, con
 			if (cast && !cast->IsNull()) {
 				return *cast;
 			}
-			auto parsed_seconds = AwsParseResponseTimestamp(text, shape.name);
-			return Value::TIMESTAMPTZ(timestamp_tz_t(static_cast<int64_t>(parsed_seconds * Interval::MICROS_PER_SEC)));
+			return AwsEpochSecondsToTimestampValue(AwsParseResponseTimestamp(text, shape.name), shape.name);
 		}
-		auto epoch_seconds = json.AsDouble();
-		auto micros = static_cast<int64_t>(epoch_seconds * Interval::MICROS_PER_SEC);
-		return Value::TIMESTAMPTZ(timestamp_tz_t(micros));
+		return AwsEpochSecondsToTimestampValue(json.AsDouble(), shape.name);
 	}
 	default:
 		return Value(type);

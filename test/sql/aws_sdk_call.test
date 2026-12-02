@@ -451,6 +451,37 @@ SELECT aws_sdk_parse_response('testsvc head-thing', 200,
 cannot parse response timestamp 'not a date' (lastModified)
 
 #===----------------------------------------------------------------------===#
+# Out-of-range doubles: the "integral float keeps its .0" rendering used to cast any
+# double to int64 first, which is undefined behavior for |v| >= 2^63. Rendered like
+# botocore's str() instead; an out-of-range epoch timestamp is a clean error.
+# Regression for round-5 review F6.
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": 1e30}',
+    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+----
+https://t.example.com/query-thing?ratio=1e%2B30
+
+query I
+SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": -9.3e18}',
+    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+----
+https://t.example.com/query-thing?ratio=-9.3e%2B18
+
+query I
+SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": 3.0}',
+    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+----
+https://t.example.com/query-thing?ratio=3.0
+
+statement error
+SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"at": 1e30}',
+    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+----
+is out of range
+
+#===----------------------------------------------------------------------===#
 # The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
 #===----------------------------------------------------------------------===#
 

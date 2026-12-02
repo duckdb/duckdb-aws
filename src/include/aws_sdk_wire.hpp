@@ -59,6 +59,20 @@ Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model,
                                                    Aws::Utils::Json::JsonView node,
                                                    bool keys_are_member_names = false);
 
+//! True when `value` is integral and inside int64's range, i.e. static_cast<int64_t> is
+//! defined and exact. Casting an out-of-range double (|v| >= 2^63, NaN, inf) is UB, so
+//! every "is this float integral" test must go through this.
+inline bool AwsDoubleIsExactInt64(double value) {
+	// 2^63 is exactly representable; the range is [-2^63, 2^63).
+	return value >= -9223372036854775808.0 && value < 9223372036854775808.0 &&
+	       value == static_cast<double>(static_cast<int64_t>(value));
+}
+
+//! Epoch seconds -> TIMESTAMPTZ, range-checked (a hostile or corrupt response can carry
+//! any number; the microsecond conversion must not overflow int64). Throws
+//! InvalidInputException naming `what`.
+Value AwsEpochSecondsToTimestampValue(double epoch_seconds, const string &what);
+
 //! Parse a response wire timestamp into epoch seconds. The three renderings are disjoint,
 //! so every one is tried: epoch seconds (unixTimestamp), ISO 8601 (via the SQL cast, which
 //! covers offsets and fractional seconds), then RFC822/IMF-fixdate - the DEFAULT rendering
