@@ -1922,9 +1922,13 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	} else if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "smithy-rpc-v2-cbor") {
-		// CBOR decodes straight into the canonical tree (map keys are member names).
+		// CBOR decodes shape-free (map keys are member names, kept verbatim); the
+		// canonicalization pass keeps sparse-container nulls and drops dense-map ones.
 		try {
-			result.body = AwsCborToJson(response.body);
+			auto decoded = AwsCborToJson(response.body);
+			result.body = operation.output_shape.empty()
+			                  ? std::move(decoded)
+			                  : AwsJsonBodyToCanonical(model, operation.output_shape, decoded.View(), true);
 		} catch (std::exception &ex) {
 			status.ok = false;
 			status.error_code = "SerializationError";
@@ -1991,7 +1995,8 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 		// bodies survive).
 		tree = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "smithy-rpc-v2-cbor") {
-		tree = body.empty() ? JsonValue(Aws::String("{}")) : AwsCborToJson(body);
+		tree = body.empty() ? JsonValue(Aws::String("{}"))
+		                    : AwsJsonBodyToCanonical(model, operation.output_shape, AwsCborToJson(body).View(), true);
 	} else if (model.protocol == "query" || model.protocol == "rest-xml" || model.protocol == "ec2") {
 		tree = body.empty() ? JsonValue(Aws::String("{}")) : AwsXmlResponseToJson(model, operation, body);
 	} else {

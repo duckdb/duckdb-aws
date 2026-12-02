@@ -351,9 +351,9 @@ JsonValue DecodeItem(CborReader &reader) {
 			auto value = DecodeItem(reader);
 			auto key_view = key.View();
 			auto key_text = key_view.IsString() ? FromAws(key_view.AsString()) : FromAws(key_view.WriteCompact());
-			if (!value.View().IsNull()) {
-				result.WithObject(ToAws(key_text), value);
-			}
+			// Nulls stay in the decoded tree: a sparse map's nulls are part of the payload.
+			// The shape-aware canonicalization pass drops them for dense containers.
+			result.WithObject(ToAws(key_text), value);
 		};
 		if (info == 31) {
 			while (!reader.AtBreak()) {
