@@ -1,0 +1,80 @@
+[
+  {
+    "description": "Timestamps beyond int64 encode as tag-1 doubles (smithy-rpc-v2-cbor)",
+    "metadata": {
+      "protocol": "smithy-rpc-v2-cbor",
+      "protocols": [
+        "smithy-rpc-v2-cbor"
+      ],
+      "targetPrefix": "RangeSvc",
+      "apiVersion": "2024-01-01"
+    },
+    "shapes": {
+      "RangeRequest": {
+        "type": "structure",
+        "members": {
+          "at": {
+            "shape": "Timestamp"
+          }
+        }
+      },
+      "Timestamp": {
+        "type": "timestamp"
+      }
+    },
+    "cases": [
+      {
+        "id": "RpcV2CborHugeTimestampIsDouble",
+        "given": {
+          "name": "RangeOp",
+          "http": {
+            "method": "POST",
+            "requestUri": "/"
+          },
+          "input": {
+            "shape": "RangeRequest"
+          }
+        },
+        "description": "An epoch value past 2^63 is not integral-testable by an int64 cast; it encodes as a double",
+        "params": {
+          "at": 1e+30
+        },
+        "serialized": {
+          "method": "POST",
+          "uri": "/service/RangeSvc/operation/RangeOp",
+          "body": "oWJhdMH7Rik+WTmgjOo=",
+          "headers": {
+            "Content-Type": "application/cbor",
+            "smithy-protocol": "rpc-v2-cbor"
+          }
+        }
+      },
+      {
+        "id": "RpcV2CborWholeTimestampIsInteger",
+        "given": {
+          "name": "RangeOp",
+          "http": {
+            "method": "POST",
+            "requestUri": "/"
+          },
+          "input": {
+            "shape": "RangeRequest"
+          }
+        },
+        "description": "A whole in-range epoch value encodes as an integer, as botocore does",
+        "params": {
+          "at": 1700000000
+        },
+        "serialized": {
+          "method": "POST",
+          "uri": "/service/RangeSvc/operation/RangeOp",
+          "body": "oWJhdMEaZVPxAA==",
+          "headers": {
+            "Content-Type": "application/cbor",
+            "smithy-protocol": "rpc-v2-cbor"
+          }
+        }
+      }
+    ]
+  }
+]

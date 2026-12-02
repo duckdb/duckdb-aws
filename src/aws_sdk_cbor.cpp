@@ -9,6 +9,7 @@
 //! (typed pages, VARIANT, pagination) is shared.
 
 #include "aws_sdk_cbor.hpp"
+#include "aws_sdk_wire.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -217,7 +218,7 @@ void EncodeShape(string &out, const AwsServiceModel &model, const string &shape_
 		// Tag 1: epoch seconds - an integer when whole (what botocore emits), else a double.
 		out += static_cast<char>(0xC1);
 		auto epoch_seconds = node.AsDouble();
-		if (epoch_seconds == static_cast<double>(static_cast<int64_t>(epoch_seconds))) {
+		if (AwsDoubleIsExactInt64(epoch_seconds)) { // range-checked: the cast is UB past 2^63
 			EmitInt(out, static_cast<int64_t>(epoch_seconds));
 		} else {
 			EmitDouble(out, epoch_seconds);
