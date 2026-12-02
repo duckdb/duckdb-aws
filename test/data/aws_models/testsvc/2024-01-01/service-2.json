@@ -136,6 +136,16 @@
    "output": {
     "shape": "SparseThingRequest"
    }
+  },
+  "HeadThing": {
+   "name": "HeadThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/head-thing"
+   },
+   "output": {
+    "shape": "HeadThingResponse"
+   }
   }
  },
  "shapes": {
@@ -293,6 +303,35 @@
    "value": {
     "shape": "String"
    }
+  },
+  "HeadThingResponse": {
+   "type": "structure",
+   "members": {
+    "lastModified": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-last-modified"
+    },
+    "expiresIso": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-expires-iso",
+     "timestampFormat": "iso8601"
+    },
+    "epochHeader": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-epoch",
+     "timestampFormat": "unixTimestamp"
+    },
+    "rfc822Body": {
+     "shape": "Timestamp",
+     "timestampFormat": "rfc822"
+    }
+   }
+  },
+  "Timestamp": {
+   "type": "timestamp"
   }
  }
 }

@@ -61,6 +61,17 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 		auto &child_type = StructType::GetChildType(type, i);
 		if (member.location == "header") {
 			auto it = call.response_headers.find(member.location_name);
+			// Header timestamps default to RFC822 (IMF-fixdate), which the SQL cast cannot
+			// parse - they must go through the wire-timestamp parser, not DefaultCastAs.
+			auto header_text_to_value = [&](const string &text, const string &element_shape,
+			                                const LogicalType &target) {
+				if (model.RequireShape(element_shape).type == AwsShapeType::TIMESTAMP) {
+					auto epoch_seconds = AwsParseResponseTimestamp(text, member.name);
+					auto micros = static_cast<int64_t>(epoch_seconds * Interval::MICROS_PER_SEC);
+					return Value::TIMESTAMPTZ(timestamp_tz_t(micros)).DefaultCastAs(target);
+				}
+				return Value(text).DefaultCastAs(target);
+			};
 			if (it == call.response_headers.end()) {
 				children.push_back(Value(child_type));
 			} else if (member.json_value) {
@@ -68,13 +79,14 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 				children.push_back(Value(Blob::FromBase64(string_t(it->second))).DefaultCastAs(child_type));
 			} else if (child_type.id() == LogicalTypeId::LIST) {
 				// Header lists are comma-joined on the wire (quotes protect embedded commas).
+				auto &element_shape = model.RequireShape(member.shape).list_member_shape;
 				vector<Value> elements;
 				for (auto &part : AwsSplitHeaderList(it->second)) {
-					elements.push_back(Value(part).DefaultCastAs(ListType::GetChildType(child_type)));
+					elements.push_back(header_text_to_value(part, element_shape, ListType::GetChildType(child_type)));
 				}
 				children.push_back(Value::LIST(ListType::GetChildType(child_type), std::move(elements)));
 			} else {
-				children.push_back(Value(it->second).DefaultCastAs(child_type));
+				children.push_back(header_text_to_value(it->second, member.shape, child_type));
 			}
 			continue;
 		}

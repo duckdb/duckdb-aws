@@ -430,6 +430,27 @@ SELECT aws_sdk_parse_response('testsvc put-sparse-thing', 200, '{}',
 {"output":{"dense":{"y":"v"},"items":["a",null,"b"],"labels":{"x":null,"y":"v"}}}
 
 #===----------------------------------------------------------------------===#
+# Response header timestamps: the DEFAULT wire rendering for headers is RFC822
+# (IMF-fixdate), which the SQL cast cannot parse — typed mode used to throw AFTER
+# a successful call (e.g. s3 head-object's Last-Modified). Headers canonicalize to
+# epoch seconds per their effective format. Regression for round-5 review F3.
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT aws_sdk_parse_response('testsvc head-thing', 200,
+    '{"x-last-modified":"Thu, 02 Dec 2026 15:30:00 GMT","x-expires-iso":"2026-12-02T15:30:00Z","x-epoch":"1796052600"}',
+    '{"rfc822Body":"Thu, 02 Dec 2026 15:30:00 GMT"}', false, 'test/data/aws_models');
+----
+{"output":{"rfc822Body":"Thu, 02 Dec 2026 15:30:00 GMT","epochHeader":1796052600,"expiresIso":1796225400,"lastModified":1796225400}}
+
+# A garbage timestamp header is a clear parse error, not an opaque cast failure.
+statement error
+SELECT aws_sdk_parse_response('testsvc head-thing', 200,
+    '{"x-last-modified":"not a date"}', '{}', false, 'test/data/aws_models');
+----
+cannot parse response timestamp 'not a date' (lastModified)
+
+#===----------------------------------------------------------------------===#
 # The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
 #===----------------------------------------------------------------------===#
 

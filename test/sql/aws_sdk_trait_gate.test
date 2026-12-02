@@ -76,10 +76,12 @@ out:member:eventheader
 out:member:eventpayload
 out:member:location:statusCode
 out:member:timestampFormat:iso8601
+out:member:timestampFormat:rfc822
 out:shape:event
 out:shape:eventstream
 out:shape:locationName
 out:shape:timestampFormat:iso8601
+out:shape:timestampFormat:rfc822
 shape:box
 shape:deprecated
 shape:deprecatedMessage

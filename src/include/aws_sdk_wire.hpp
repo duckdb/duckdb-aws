@@ -59,6 +59,13 @@ Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model,
                                                    Aws::Utils::Json::JsonView node,
                                                    bool keys_are_member_names = false);
 
+//! Parse a response wire timestamp into epoch seconds. The three renderings are disjoint,
+//! so every one is tried: epoch seconds (unixTimestamp), ISO 8601 (via the SQL cast, which
+//! covers offsets and fractional seconds), then RFC822/IMF-fixdate - the DEFAULT rendering
+//! of response header timestamps, which the SQL cast cannot parse. Throws
+//! InvalidInputException naming `what` when nothing parses.
+double AwsParseResponseTimestamp(const string &text, const string &what);
+
 //! One header-located member's wire value: jsonvalue members as base64 of the JSON text,
 //! lists comma-joined (string elements quoted when they carry ',' or '"'), scalars via
 //! AwsJsonScalarToText with the member's timestampFormat.

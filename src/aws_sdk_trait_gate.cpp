@@ -90,10 +90,11 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "in:shape:timestampFormat:rfc822",         //
     "in:shape:timestampFormat:unixTimestamp",  //
     "out:member:timestampFormat:iso8601",      // responses: ISO8601 strings cast cleanly
+    "out:member:timestampFormat:rfc822",       // AwsParseResponseTimestamp parses IMF-fixdate
     "out:shape:timestampFormat:iso8601",       //
-    // out rfc822 / out unixTimestamp-in-XML are NOT implemented yet: the response path
-    // cannot parse them into TIMESTAMPTZ (ProtocolConditional below allows the JSON-wire
-    // unixTimestamp case, which is the protocol default anyway).
+    "out:shape:timestampFormat:rfc822",        //
+    // out unixTimestamp-in-XML is NOT implemented yet (ProtocolConditional below allows
+    // the JSON-wire unixTimestamp case, which is the protocol default anyway).
     // --- member level, either direction ---
     "member:box",                  // metadata
     "member:contextParam",         // endpoint-rules parameter binding (consumed with the ruleset)

@@ -459,6 +459,29 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 // query / rest-xml protocols live in aws_sdk_xml_protocols.cpp)
 //===--------------------------------------------------------------------===//
 
+double AwsParseResponseTimestamp(const string &text, const string &what) {
+	// Epoch seconds (explicit unixTimestamp renderings arrive as bare numbers).
+	char *end = nullptr;
+	auto numeric = std::strtod(text.c_str(), &end);
+	if (end != text.c_str() && end && *end == '\0') {
+		return numeric;
+	}
+	// ISO 8601: the SQL cast covers offsets and fractional seconds.
+	auto cast = Value(text).DefaultTryCastAs(LogicalType::TIMESTAMP_TZ);
+	if (cast && !cast->IsNull()) {
+		return static_cast<double>(cast->GetValue<timestamp_tz_t>().value) / Interval::MICROS_PER_SEC;
+	}
+	// RFC822/IMF-fixdate: the DEFAULT header rendering ("Thu, 02 Dec 2026 15:30:00 GMT"),
+	// which the SQL cast cannot parse.
+	Aws::Utils::DateTime rfc822(ToAws(text), Aws::Utils::DateFormat::RFC822);
+	if (rfc822.WasParseSuccessful()) {
+		return rfc822.SecondsWithMSPrecision();
+	}
+	throw InvalidInputException(
+	    "cannot parse response timestamp '%s' (%s): expected ISO 8601, RFC822/IMF-fixdate or epoch seconds", text,
+	    what);
+}
+
 string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *where, const string &format_override) {
 	if (node.IsString()) {
 		return FromAws(node.AsString());
@@ -2035,6 +2058,17 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 							array[part_idx] = JsonValue().AsString(ToAws(parts[part_idx]));
 						}
 						tree.WithArray(ToAws(member.name), array);
+					} else if (member_shape.type == AwsShapeType::TIMESTAMP) {
+						// Header timestamps default to RFC822; the canonical tree carries
+						// epoch-second numbers like every other timestamp.
+						auto epoch_seconds = AwsParseResponseTimestamp(it->second, member.name);
+						// The range guard keeps the int64 cast defined for hostile header values.
+						if (std::abs(epoch_seconds) < 9.2e18 &&
+						    epoch_seconds == static_cast<double>(static_cast<int64_t>(epoch_seconds))) {
+							tree.WithInt64(ToAws(member.name), static_cast<int64_t>(epoch_seconds));
+						} else {
+							tree.WithDouble(ToAws(member.name), epoch_seconds);
+						}
 					} else {
 						tree.WithString(ToAws(member.name), ToAws(it->second));
 					}
@@ -2210,8 +2244,14 @@ Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, con
 	case AwsShapeType::TIMESTAMP: {
 		if (json.IsString()) {
 			auto text = FromAws(json.AsString());
-			auto ts = Value(text).DefaultCastAs(LogicalType::TIMESTAMP_TZ);
-			return ts;
+			// The SQL cast first (exact micros for ISO 8601); response headers default to
+			// RFC822/IMF-fixdate, which only the fallback parses.
+			auto cast = Value(text).DefaultTryCastAs(LogicalType::TIMESTAMP_TZ);
+			if (cast && !cast->IsNull()) {
+				return *cast;
+			}
+			auto parsed_seconds = AwsParseResponseTimestamp(text, shape.name);
+			return Value::TIMESTAMPTZ(timestamp_tz_t(static_cast<int64_t>(parsed_seconds * Interval::MICROS_PER_SEC)));
 		}
 		auto epoch_seconds = json.AsDouble();
 		auto micros = static_cast<int64_t>(epoch_seconds * Interval::MICROS_PER_SEC);
