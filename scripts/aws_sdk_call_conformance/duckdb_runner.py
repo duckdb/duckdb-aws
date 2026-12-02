@@ -41,6 +41,7 @@ class SetupError(RuntimeError):
 
 def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
     """calls: list of (key, 'service kebab-op', inputs_json_text).
+    models_path None means the baked-in models resolve the service (no models_path option).
     Returns {key: {'request': {...}} | {'error': text, 'kind': 'gated'|'unsupported'|'error'}}.
     """
     lines = [
@@ -63,7 +64,9 @@ def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
         "FROM duckdb_secrets() WHERE name = 'conformance';",
         ".bail off",
     ]
-    options = f"{{dry_run: true, region: {_sql_quote(REGION)}, models_path: {_sql_quote(models_path)}"
+    options = f"{{dry_run: true, region: {_sql_quote(REGION)}"
+    if models_path is not None:
+        options += f", models_path: {_sql_quote(models_path)}"
     if endpoint:
         options += f", endpoint: {_sql_quote(endpoint)}"
     options += "}"

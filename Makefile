@@ -61,11 +61,15 @@ conformance-vectors:
 	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
 	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
+# --baked: the DuckDB side resolves from the baked-in models (no models_path), which is
+# what ships; BOTOCORE_CHECKOUT must match the revision src/aws_models/ was generated
+# from (aws_sdk_models_version() prints it), or diffs are model-revision skew.
 conformance-sweep:
 	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_conformance.py" \
 	    --data "$(BOTOCORE_CHECKOUT)/botocore/data" \
 	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
 	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension" \
+	    --baked \
 	    --report "$(PROJ_DIR)build/conformance_sweep.md"
 
 conformance-endpoints:

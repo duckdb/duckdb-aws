@@ -202,5 +202,8 @@ build is dominated by compiling duckdb itself, which is why the wall clock does 
 on this host the SDK was never the slow part of a clean build; the durable win is the
 binary and the symbol surface, not build time.
 
-(The baked botocore models for six services add ~460 KB of compressed source data; the
-net size win is dominated by the dropped generated clients.)
+(At the time of that measurement six services were baked, ~460 KB of compressed model
+data; since then every botocore service model is baked in - ~455 services, ~4.6 MB
+compressed, ~5 MB on the loadable extension - selectable at compile time with the
+`AWS_BAKED_SERVICES` CMake option, provenance via `aws_sdk_models_version()`. The net
+size win over the SDK's generated clients stands either way.)

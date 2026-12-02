@@ -649,6 +649,29 @@ Signatures:
 - `aws_system_table_families()`
 <!-- /generated -->
 
+## Calling any AWS API: `aws_sdk_call`
+
+Every botocore service model (~455 services) is baked into the extension, so
+`aws_sdk_call('<service> <operation>', ...)` works for any AWS service out of the box -
+no SDK client code, requests are built from the model by an interpreter
+(details: [docs/aws_sdk_call_replacements.md](docs/aws_sdk_call_replacements.md),
+conformance: [docs/aws_sdk_call_coverage.md](docs/aws_sdk_call_coverage.md)). The models
+are stored compressed per service (~4.6 MB total) and decompressed lazily on first use.
+
+- `aws_sdk_models_version()` reports the baked provenance:
+  `STRUCT(botocore_version, botocore_commit, botocore_date, service_count)`.
+- `SET aws_sdk_models_path = '/path/to/botocore/data'` is an **override**, not the way to
+  reach other services: a directory that contains a service shadows its baked model (with
+  a logged warning), e.g. to try a newer model revision. Services absent from both the
+  baked set and the directory are unknown.
+- The baked set is selectable at build time with the CMake option `AWS_BAKED_SERVICES`
+  (semicolon list of botocore service names, or `all`, the default). Wasm builds default
+  to `cloudformation;rds;redshift;redshift-serverless;s3;s3tables` to keep the browser
+  download small; the rest stays reachable via `aws_sdk_models_path`.
+
+The embedded models come from [botocore](https://github.com/boto/botocore) (Apache-2.0);
+see [NOTICE](NOTICE).
+
 ## Tests
 
 - [Redshift test setup](test/sql/redshift/README.md)

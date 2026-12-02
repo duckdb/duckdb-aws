@@ -36,7 +36,8 @@ with the layers as the referee.
   parsed-ruleset cache's identity keying (a model reusing a dead model's address).
 
 **Proves:** the SQL surface and the exact behaviors the repo relies on. **Cannot catch:**
-anything about services that are not baked, or real response bodies.
+real response bodies, or model-specific behavior of the ~450 services the SQL pins do not
+touch (every botocore service model is baked in; the sweep covers them all).
 
 Extend: pin new behavior next to its neighbors; when the implemented-trait table changes,
 re-pin the table block (the test fails loudly until you do).
@@ -94,10 +95,14 @@ absent from the botocore checkout.
 
     make conformance-sweep
 
-`run_conformance.py`: every operation of every service in the checkout (488 services,
-~20,700 operations), deterministic generated inputs, byte-level comparison against the
-captured botocore request (canonicalized; signature-dependent headers stripped). ~15 min,
-offline after the pip install. This is also the crash-freedom fuzz: every operation must
+`run_conformance.py`: every operation of every service in the checkout (488 service
+directories, ~20,700 operations), deterministic generated inputs, byte-level comparison
+against the captured botocore request (canonicalized; signature-dependent headers
+stripped). ~15 min, offline after the pip install. The make target passes `--baked`: the
+DuckDB side resolves from the models baked into the extension - the bits that ship - so
+the sweep also proves the baking/minification pipeline, not just the interpreter
+(BOTOCORE_CHECKOUT must be the revision `src/aws_models/` was generated from;
+`aws_sdk_models_version()` prints it). This is also the crash-freedom fuzz: every operation must
 end PASS, GATED or EXCLUDED - a FAIL names the first differing field, and an abort or an
 internal error anywhere is a bug (one such finding: an unmarked-fallible scalar used to
 invalidate the whole database).

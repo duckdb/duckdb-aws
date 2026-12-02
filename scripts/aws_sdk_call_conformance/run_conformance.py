@@ -74,6 +74,13 @@ def main():
     parser.add_argument("--details", help="write the full per-operation JSON here")
     parser.add_argument("--report", help="write the markdown coverage tables here")
     parser.add_argument("--max-ops", type=int, help="cap operations per service (smoke runs)")
+    parser.add_argument(
+        "--baked",
+        action="store_true",
+        help="resolve models on the DuckDB side from the baked-in set (no models_path); "
+        "--data must be the same botocore checkout the baked models were generated from, "
+        "or differences are model-revision skew, not conformance bugs",
+    )
     args = parser.parse_args()
 
     data_path = os.path.abspath(args.data)
@@ -146,7 +153,7 @@ def main():
         duckdb_results = {}
         if duckdb_calls:
             duckdb_results = __import__("duckdb_runner").run_batch(
-                args.duckdb, os.path.abspath(args.extension), data_path, duckdb_calls
+                args.duckdb, os.path.abspath(args.extension), None if args.baked else data_path, duckdb_calls
             )
 
         for op_name in operations:

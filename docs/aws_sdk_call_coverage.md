@@ -1,11 +1,24 @@
-# aws_sdk_call conformance coverage (round 6)
+# aws_sdk_call conformance coverage (round 6, re-run on the baked set)
 
 The interpreter measured against botocore as the oracle: for every operation of every
-service in a botocore `data` checkout (2026-12-02, 488 service directories), build the
-same request on both sides from a deterministic generated input and diff
-method/URL/headers/body (signature-dependent headers stripped, bodies decoded, query
-sorted). How to run everything: [aws_sdk_call_testing.md](aws_sdk_call_testing.md); the
-harness itself: `scripts/aws_sdk_call_conformance/` (`make conformance`).
+service in a botocore `data` checkout (botocore 1.44.17 @ 68dc87f, 2026-12-01; 488
+service directories), build the same request on both sides from a deterministic generated
+input and diff method/URL/headers/body (signature-dependent headers stripped, bodies
+decoded, query sorted). How to run everything:
+[aws_sdk_call_testing.md](aws_sdk_call_testing.md); the harness itself:
+`scripts/aws_sdk_call_conformance/` (`make conformance`).
+
+**Since the bake-all change, the sweep runs `--baked`:** every botocore service model is
+compiled into the extension (455 services, ~4.6 MB compressed; `aws_sdk_models_version()`
+reports the provenance), and the DuckDB side resolves models from that baked set with no
+`models_path` - the sweep now measures the bits that ship, baking pipeline included. The
+first baked run caught exactly one class of bug the models_path runs structurally could
+not: the generator's documentation-stripping ate shape members literally named `examples`
+(9 FAILs across bedrock, bedrock-agentcore-control, qbusiness, qconnect). With that
+fixed, the baked totals are identical to the round-6 models_path run below: **19,971 PASS
+/ 610 GATED / 114 EXCLUDED / 0 FAIL**. The official protocol vectors re-ran unchanged
+(566 pass / 0 fail / 88 gated / 78 ignored; local vectors 14/14) and the offline suite is
+744 assertions / 24 cases green (a provenance + baked-resolution test was added).
 
 Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
 trait gate refused the operation up front (bind time, dry_run included) because its model
@@ -46,7 +59,7 @@ with the harness's fake credentials (see "Structural blind spots" below).
 | event-stream decoder, crafted + fuzzed frames under ASAN | 13 crafted CRC-valid malformed frames pinned in SQL; 5,013 frames ASAN-clean (round 5's decoder: heap-buffer-overflow READ 65535) |
 | offline stub tests (responses, pagination, retries, event streams) | 77 + 63 + 63 assertions green |
 | moto server-mode integration (one op per protocol + error rows) | 19 assertions green |
-| offline unit suite | 739 assertions / 23 cases green |
+| offline unit suite | 744 assertions / 24 cases green |
 
 ## Structural blind spots (why green is not the whole story)
 

@@ -30,7 +30,12 @@ via the `conformance*` make targets or directly):
   field recorded) / GATED (the trait gate refused up front) / EXCLUDED (request event
   streams, inputs the generator cannot build, operations botocore itself cannot
   serialize). This doubles as the generated-input fuzz: every operation must end in one of
-  those verdicts, never a crash.
+  those verdicts, never a crash. With `--baked` (what `make conformance-sweep` passes) the
+  DuckDB side resolves from the models baked into the extension instead of `models_path` -
+  that is what ships, and it is the only layer that can catch a bug in the baking/
+  minification itself (it did: a strip pass that ate members literally named `examples`).
+  `--data` must then be the checkout the baked models were generated from
+  (`aws_sdk_models_version()` prints it), or diffs are model-revision skew.
 - `run_endpoint_tests.py` — the smithy `endpointTests` vectors (from an aws-sdk-js-v3
   sparse checkout, `codegen/sdk-codegen/aws-models`), driven through
   `aws_sdk_resolve_endpoint()` against the botocore checkout's rulesets.
@@ -40,7 +45,8 @@ via the `conformance*` make targets or directly):
   CLI batch driver, the generator and the canonicalizers.
 
 Oracle notes that cost an afternoon each: point both sides at the SAME checkout
-(AWS_DATA_PATH for botocore, `models_path` for the interpreter) or model revisions drift;
+(AWS_DATA_PATH for botocore, `models_path` for the interpreter - or the baked models'
+source checkout under `--baked`) or model revisions drift;
 botocore treats a non-builtin data path as "customized endpoints.json" and injects the
 legacy endpoint resolution as SDK::Endpoint, overriding the ruleset - the oracle resets
 that builtin; the pip package gzips its data files, so a checkout is required for the
