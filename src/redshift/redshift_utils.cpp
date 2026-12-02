@@ -17,10 +17,11 @@ namespace {
 //! (docs/aws_sdk_call_replacements.md); the context anchors model resolution, the AWS identity
 //! stays the caller-resolved provider.
 AwsCallResult RedshiftCall(ClientContext &context, const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                           const string &region, const char *operation, const Value &inputs) {
+                           const string &region, const char *operation, const Value &inputs, bool paginate = true) {
 	auto op = AwsSdkCall::Resolve(context, string("redshift ") + operation);
 	WarnOnUserModelOverride(context, *op.model);
 	AwsCallOptions options;
+	options.paginate = paginate;
 	return AwsSdkCall::Execute(DatabaseInstance::GetDatabase(context), op, inputs, options, provider, region);
 }
 
@@ -69,25 +70,39 @@ string Redshift::ClusterIdentifierFromNamespace(ClientContext &context,
                                                 const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
                                                 const string &account_id, const string &resource,
                                                 const string &region) {
-	// Unfiltered DescribeClusters; the interpreter follows the Marker paginator to the end.
-	auto call = RedshiftCall(context, provider, region, "describe-clusters", Value());
-	if (!call.status.ok) {
-		throw InvalidConfigurationException(
-		    "DescribeClusters failed while resolving Redshift namespace '%s' in account '%s' and region '%s': %s",
-		    resource, account_id, region, call.status.error_message);
-	}
+	// Unfiltered DescribeClusters, one page per call (manual Marker loop like S3BucketsFun):
+	// return as soon as a page contains the namespace instead of materializing every page first.
 	auto expected_suffix = ":" + account_id + ":" + resource;
-	for (auto &page : call.pages) {
-		auto clusters = StructFieldByName(page, "Clusters");
-		if (clusters.IsNull()) {
-			continue;
+	string marker;
+	while (true) {
+		child_list_t<Value> inputs;
+		if (!marker.empty()) {
+			inputs.emplace_back("Marker", Value(marker));
 		}
-		for (auto &cluster : ListValue::GetChildren(clusters)) {
-			auto namespace_arn = StructFieldString(cluster, "ClusterNamespaceArn");
-			if (StringUtil::EndsWith(namespace_arn, expected_suffix)) {
-				return StructFieldString(cluster, "ClusterIdentifier");
+		auto call = RedshiftCall(context, provider, region, "describe-clusters",
+		                         inputs.empty() ? Value() : Value::STRUCT(std::move(inputs)), false);
+		if (!call.status.ok) {
+			throw InvalidConfigurationException(
+			    "DescribeClusters failed while resolving Redshift namespace '%s' in account '%s' and region '%s': %s",
+			    resource, account_id, region, call.status.error_message);
+		}
+		auto clusters = StructFieldByName(call.output, "Clusters");
+		if (!clusters.IsNull()) {
+			for (auto &cluster : ListValue::GetChildren(clusters)) {
+				auto namespace_arn = StructFieldString(cluster, "ClusterNamespaceArn");
+				if (StringUtil::EndsWith(namespace_arn, expected_suffix)) {
+					return StructFieldString(cluster, "ClusterIdentifier");
+				}
 			}
 		}
+		auto next_marker = StructFieldString(call.output, "Marker");
+		if (next_marker.empty()) {
+			break;
+		}
+		if (next_marker == marker) {
+			throw IOException("Redshift DescribeClusters returned a repeated pagination marker");
+		}
+		marker = next_marker;
 	}
 	throw InvalidConfigurationException("No Redshift cluster found for namespace '%s' in account '%s' and region '%s'",
 	                                    resource, account_id, region);

@@ -31,9 +31,9 @@ dual-marker continuation, DeleteObjects per-key errors, paginated ListBuckets).
         build/reldebug/test/unittest "test/sql/env/aws_sdk_call_xml_stub.test"
 
 test/sql/env/s3tables_interpreter_stub.test additionally runs the typed s3tables_*
-functions BOTH ways (aws_use_model_interpreter off = aws-sdk-cpp, on = the interpreter)
-against this stub and diffs the full results; the SDK path reaches the stub through the
-endpoint env var both paths honor:
+functions against this stub twice and diffs the full results (both legs are the same
+interpreter code since the aws-sdk-cpp service clients were dropped; the diff now pins
+determinism). They reach the stub through the endpoint env var:
 
     AWS_SDK_CALL_STUB_ENDPOINT=http://127.0.0.1:18931 \
     AWS_ENDPOINT_URL_S3TABLES=http://127.0.0.1:18931 \

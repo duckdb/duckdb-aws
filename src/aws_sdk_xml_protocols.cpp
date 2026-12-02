@@ -271,8 +271,15 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 		return result;
 	}
 	case AwsShapeType::MAP: {
-		// <entry><key>..</key><value>..</value></entry>* (wrapped form; flattened maps repeat
-		// the entry elements under the parent, which lands here as the node's own children).
+		// <entry><key>..</key><value>..</value></entry>* (wrapped form only). A FLATTENED map's
+		// entries repeat under the PARENT element, so this node-scoped parser would see a single
+		// entry and no 'entry' children - an empty map, silently. No baked service models a
+		// flattened XML map; refuse loudly (the request serializer does the same for XML maps)
+		// rather than drop data for a user-supplied aws_sdk_models_path service.
+		if (shape.flattened) {
+			throw NotImplementedException("rest-xml response parsing of a flattened XML map ('%s') is not supported",
+			                              shape.name);
+		}
 		JsonValue result;
 		result.AsObject(JsonValue());
 		auto key_name = shape.map_key_location_name.empty() ? "key" : shape.map_key_location_name;

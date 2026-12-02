@@ -17,3 +17,9 @@ test/scripts/__pycache__/
 # Generated fixture environments; resource identifiers and the AWS profile name, never secrets
 test/sql/s3/s3.env
 test/sql/s3tables/s3tables.env
+
+# Local test/measurement scratch output
+stubtest.log
+suite_time.txt
+*.log
+.cache/

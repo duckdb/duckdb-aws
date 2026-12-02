@@ -98,7 +98,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "(<service>/<api-version>/service-2.json). Services found there become callable "
 	                        "through aws_sdk_call in addition to the built-in ones; a directory that contains "
 	                        "a built-in service overrides its baked model - including for the typed functions "
-	                        "when aws_use_model_interpreter is on, which logs a warning.",
+	                        "- and the override logs a warning naming the directory.",
 	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
 	// DEPRECATED, kept so existing `SET aws_use_model_interpreter = ...` statements do not
 	// error: since round 4 the model-driven interpreter is the ONLY call path (the aws-sdk-cpp
