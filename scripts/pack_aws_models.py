@@ -244,6 +244,34 @@ def emit_support(data_dir, out_dir, provenance, service_count):
     return len(partitions_packed), len(partitions_raw)
 
 
+def read_manifest_services(out_dir):
+    """The AWS_ALL_BAKED_SERVICES list of an existing baked_manifest.cmake, or None."""
+    path = os.path.join(out_dir, "baked_manifest.cmake")
+    if not os.path.exists(path):
+        return None
+    services = []
+    with open(path) as f:
+        in_list = False
+        for line in f:
+            if line.startswith("set(AWS_ALL_BAKED_SERVICES"):
+                in_list = True
+            elif in_list and line.startswith(")"):
+                in_list = False
+            elif in_list:
+                services.append(line.strip())
+    return services
+
+
+def read_generated_count(out_dir):
+    """BAKED_AWS_GENERATED_SERVICE_COUNT from an existing aws_baked_support.cpp, or None."""
+    path = os.path.join(out_dir, "aws_baked_support.cpp")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        match = re.search(r"BAKED_AWS_GENERATED_SERVICE_COUNT = (\d+);", f.read())
+    return int(match.group(1)) if match else None
+
+
 def emit_manifest(services, out_dir):
     lines = [f"# {GENERATED_BANNER}", "# The full set of baked services, sorted.", ""]
     lines.append("set(AWS_ALL_BAKED_SERVICES")
@@ -272,7 +300,8 @@ def main():
         "--services",
         default="",
         help="comma-separated set to bake (default: every service with a service-2.json); "
-        "a partial run regenerates only those units and leaves the manifest untouched "
+        "a partial run regenerates only those units, leaves the manifest untouched and "
+        "keeps writing the MANIFEST set's count into the generated units, "
         "unless --write-manifest is passed",
     )
     parser.add_argument(
@@ -310,7 +339,27 @@ def main():
         idents[ident] = service
 
     provenance = botocore_provenance(data_dir)
-    service_count = len(discovered)
+    full_run = not args.services
+    if full_run or args.write_manifest:
+        service_count = len(discovered)
+    else:
+        # A partial run regenerates a few units in place; the baked-set COUNT written into
+        # the generated headers and aws_baked_support.cpp must keep describing the full
+        # manifest set, not the subset of this run, or the models-version test breaks on
+        # the next partial regen.
+        manifest = read_manifest_services(out_dir)
+        if manifest is None:
+            raise SystemExit(
+                "--services without --write-manifest needs an existing baked_manifest.cmake "
+                "to take the baked-set count from"
+            )
+        outside = {s for s, _ in discovered} - set(manifest)
+        if outside:
+            raise SystemExit(
+                f"services not in baked_manifest.cmake: {', '.join(sorted(outside))} "
+                "(pass --write-manifest to grow the baked set)"
+            )
+        service_count = len(manifest)
     total_packed = 0
     total_raw = 0
     for service, version in discovered:
@@ -320,13 +369,12 @@ def main():
         total_raw += raw
     partitions_packed, partitions_raw = emit_support(data_dir, out_dir, provenance, service_count)
 
-    full_run = not args.services
     if full_run or args.write_manifest:
         emit_manifest([s for s, _ in discovered], out_dir)
         manifest_state = "written"
     else:
-        # A partial run regenerates a few units in place; the manifest keeps naming the
-        # full baked set, or stale entries would evict services from every build.
+        # The manifest keeps naming the full baked set, or stale entries would evict
+        # services from every build.
         manifest_state = "untouched (pass --write-manifest to rewrite)"
 
     removed = []
@@ -345,22 +393,23 @@ def main():
             removed.append(entry)
 
     manifest_path = os.path.join(out_dir, "baked_manifest.cmake")
-    manifest_services = 0
-    manifest_bytes = 0
-    if os.path.exists(manifest_path):
-        manifest_bytes = os.path.getsize(manifest_path)
-        with open(manifest_path) as f:
-            in_list = False
-            for line in f:
-                if line.startswith("set(AWS_ALL_BAKED_SERVICES"):
-                    in_list = True
-                elif in_list and line.startswith(")"):
-                    in_list = False
-                elif in_list:
-                    manifest_services += 1
+    manifest_list = read_manifest_services(out_dir) or []
+    manifest_services = len(manifest_list)
+    manifest_bytes = os.path.getsize(manifest_path) if os.path.exists(manifest_path) else 0
+
+    # The invariant every run must leave behind, full or partial: the count compiled into
+    # aws_baked_support.cpp names the manifest set (what a default build bakes), never the
+    # subset of one regen. aws_sdk_models_version() exposes it and the models-version test
+    # pins the two against each other.
+    generated_count = read_generated_count(out_dir)
+    if generated_count != manifest_services:
+        raise SystemExit(
+            f"aws_baked_support.cpp says {generated_count} services but baked_manifest.cmake "
+            f"lists {manifest_services} - the generated tree is inconsistent"
+        )
 
     print(
-        f"baked {service_count} services into {out_dir}: "
+        f"generated {len(discovered)} service unit(s) into {out_dir}: "
         f"{total_packed} bytes compressed / {total_raw} bytes minified "
         f"(+ partitions {partitions_packed}/{partitions_raw}); "
         f"botocore {provenance[0]} @ {provenance[1][:12]} ({provenance[2]})"
