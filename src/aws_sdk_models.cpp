@@ -178,6 +178,12 @@ void CollectOperationGateTokens(AwsOperation &op, JsonView def) {
 			for (const auto &sub : entry.second.GetAllObjects()) {
 				tokens.insert("op:endpoint." + FromAws(sub.first));
 			}
+		} else if (key == "endpointdiscovery") {
+			// Optional discovery (botocore default: off) has no wire effect; required
+			// discovery changes the endpoint and is gated separately.
+			bool discovery_required = entry.second.IsObject() && entry.second.KeyExists("required") &&
+			                          entry.second.GetBool("required");
+			tokens.insert(discovery_required ? "op:endpointdiscovery.required" : "op:endpointdiscovery");
 		} else if (key == "authtype") {
 			tokens.insert("op:authtype:" + FromAws(entry.second.AsString()));
 		} else if (key == "auth" && entry.second.IsListType()) {
@@ -197,7 +203,24 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	AwsShape shape;
 	shape.name = name;
 	shape.type = ParseShapeType(FromAws(def.GetString("type")), name);
+	if (def.KeyExists("document") && def.GetBool("document")) {
+		// Document shapes are usually spelled {"type":"structure","members":{},"document":true};
+		// they carry arbitrary JSON, exactly like type "document".
+		shape.type = AwsShapeType::DOCUMENT;
+	}
 	shape.is_union = def.KeyExists("union") && def.GetBool("union");
+	shape.sparse = def.KeyExists("sparse") && def.GetBool("sparse");
+	if (def.KeyExists("locationName")) {
+		shape.shape_location_name = FromAws(def.GetString("locationName"));
+	}
+	if (def.KeyExists("xmlNamespace")) {
+		auto ns = def.GetObject("xmlNamespace");
+		if (ns.IsObject() && ns.KeyExists("uri")) {
+			shape.shape_xml_namespace = FromAws(ns.GetString("uri"));
+		} else if (ns.IsString()) {
+			shape.shape_xml_namespace = FromAws(ns.AsString());
+		}
+	}
 	shape.exception = def.KeyExists("exception") && def.GetBool("exception");
 	if (def.KeyExists("error")) {
 		auto error = def.GetObject("error");
@@ -254,14 +277,20 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				if (entry.second.KeyExists("timestampFormat")) {
 					member.timestamp_format = FromAws(entry.second.GetString("timestampFormat"));
 				}
+				member.idempotency_token =
+				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
+				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
+				member.json_value = entry.second.KeyExists("jsonvalue") && entry.second.GetBool("jsonvalue");
 				member.required = required.count(member.name) > 0;
 				shape.members.push_back(std::move(member));
 			}
 		}
-		if (def.KeyExists("memberOrder")) {
+		if (def.KeyExists("memberOrder") || def.KeyExists("xmlOrder")) {
 			// The model-file member order, kept SEPARATE from `members` (whose alphabetical order
 			// is pinned behavior for columns mode): only the rest-xml body writer follows it.
-			auto order = def.GetArray("memberOrder");
+			// "memberOrder" is what pack_aws_models.py bakes; "xmlOrder" is botocore's own key
+			// for shapes whose XML order differs from the member listing.
+			auto order = def.GetArray(def.KeyExists("xmlOrder") ? "xmlOrder" : "memberOrder");
 			for (size_t i = 0; i < order.GetLength(); i++) {
 				auto name = FromAws(order[i].AsString());
 				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
@@ -357,6 +386,7 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	model->endpoint_prefix = get_meta("endpointPrefix");
 	model->signing_name = get_meta("signingName");
 	model->service_id = get_meta("serviceId");
+	model->query_compatible = metadata.KeyExists("awsQueryCompatible");
 
 	for (const auto &entry : view.GetObject("shapes").GetAllObjects()) {
 		auto name = FromAws(entry.first);
@@ -393,7 +423,29 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			if (checksum.KeyExists("requestChecksumRequired") && checksum.GetBool("requestChecksumRequired")) {
 				op.checksum_required = true;
 			}
+			if (checksum.KeyExists("requestAlgorithmMember")) {
+				op.checksum_algorithm_member = FromAws(checksum.GetString("requestAlgorithmMember"));
+			}
 		}
+		if (def.KeyExists("endpoint")) {
+			auto endpoint = def.GetObject("endpoint");
+			if (endpoint.KeyExists("hostPrefix")) {
+				op.host_prefix = FromAws(endpoint.GetString("hostPrefix"));
+			}
+		}
+		if (def.KeyExists("authtype")) {
+			auto authtype = FromAws(def.GetString("authtype"));
+			op.auth_none = authtype == "none";
+		}
+		if (def.KeyExists("auth") && def.GetObject("auth").IsListType()) {
+			auto auth = def.GetArray("auth");
+			for (size_t i = 0; i < auth.GetLength(); i++) {
+				if (FromAws(auth[i].AsString()) == "smithy.api#noAuth") {
+					op.auth_none = true;
+				}
+			}
+		}
+		op.endpoint_operation = def.KeyExists("endpointoperation") && def.GetBool("endpointoperation");
 		CollectOperationGateTokens(op, def);
 		model->operations[op.name] = std::move(op);
 	}

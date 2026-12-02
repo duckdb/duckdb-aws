@@ -40,12 +40,30 @@ struct UnsignedRequest {
 string AwsJsonScalarToText(Aws::Utils::Json::JsonView node, const AwsShape &shape, const char *where,
                            const string &format_override = string());
 
-//! json/rest-json bodies carry timestamps as epoch-second numbers unless an explicit
-//! timestampFormat demands a string rendering; this walks the canonical tree alongside the
-//! shape and rewrites every such timestamp.
-Aws::Utils::Json::JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const string &shape_name,
-                                                           Aws::Utils::Json::JsonView node,
-                                                           const string &member_format = string());
+//! Canonical tree (member-name keys, epoch-number timestamps) -> the JSON wire body:
+//! keys renamed to their locationName (botocore's JSON serializer semantics for 'json'
+//! and 'rest-json' alike), explicit-format timestamps rendered as strings, sparse
+//! list/map nulls preserved.
+Aws::Utils::Json::JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &model, const string &shape_name,
+                                                     Aws::Utils::Json::JsonView node,
+                                                     const string &member_format = string());
+
+//! The reverse: a JSON wire response body -> the canonical tree keyed by member names.
+//! Wire keys no member maps to are kept verbatim (VARIANT mode preserves them).
+Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name,
+                                                   Aws::Utils::Json::JsonView node);
+
+//! One header-located member's wire value: jsonvalue members as base64 of the JSON text,
+//! lists comma-joined (string elements quoted when they carry ',' or '"'), scalars via
+//! AwsJsonScalarToText with the member's timestampFormat.
+string AwsHeaderValue(const AwsServiceModel &model, const AwsMember &member, const AwsShape &member_shape,
+                      Aws::Utils::Json::JsonView node);
+
+//! Append one querystring-located member to `query`: a scalar as one parameter, a list as
+//! one parameter per element, a map as one parameter per entry (per element for list
+//! values), matching botocore's rest serializers.
+void AwsAppendQueryMember(const AwsServiceModel &model, const AwsMember &member, const AwsShape &member_shape,
+                          Aws::Utils::Json::JsonView node, vector<pair<string, string>> &query);
 
 //! Split a requestUri template into literal parts and {label} / {label+} placeholder values.
 void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape, Aws::Utils::Json::JsonView inputs,
@@ -77,8 +95,11 @@ Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, c
 //! <Error><Code>/<Message> - into its parts. False when the body is not one of those shapes.
 bool ParseAwsXmlErrorBody(const string &body, string &code, string &message, string &request_id);
 
-//! Base64 of the big-endian CRC-64/NVMe of `data` - the x-amz-checksum-crc64nvme value the
-//! AWS SDK (1.11.820) computes for checksum-required operations.
+//! Base64 of the big-endian CRC-64/NVMe of `data` - the x-amz-checksum-crc64nvme value.
 string AwsCrc64NvmeBase64(const string &data);
+
+//! Base64 of the named request checksum of `data`: CRC32, CRC32C, SHA1, SHA256 or
+//! CRC64NVME (the x-amz-checksum-<algorithm> header value). Throws on unknown algorithms.
+string AwsChecksumBase64(const string &algorithm, const string &data);
 
 } // namespace duckdb

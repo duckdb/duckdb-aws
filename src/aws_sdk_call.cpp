@@ -480,6 +480,10 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	// The calls have side effects on the service; never constant-fold or reorder them away.
 	two_args.SetStability(FunctionStability::VOLATILE);
 	three_args.SetStability(FunctionStability::VOLATILE);
+	// Resolution/validation/serialization errors are thrown at execution time; an unmarked
+	// throwing scalar escalates to an InternalException that invalidates the whole database.
+	two_args.SetFallible();
+	three_args.SetFallible();
 	// NULL inputs are legal (an operation without required members); only a NULL op short-circuits.
 	two_args.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	three_args.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);

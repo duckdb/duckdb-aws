@@ -31,6 +31,8 @@ CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI
 query I
 SELECT trait FROM aws_sdk_implemented_traits() ORDER BY trait;
 ----
+in:member:hostLabel
+in:member:idempotencyToken
 in:member:timestampFormat:iso8601
 in:member:timestampFormat:rfc822
 in:member:timestampFormat:unixTimestamp
@@ -48,9 +50,13 @@ member:location:querystring
 member:location:uri
 member:locationName
 member:xmlNamespace:payload
+op:auth:smithy.api#noAuth
+op:authtype:none
 op:deprecated
 op:deprecatedMessage
 op:deprecatedSince
+op:endpoint.hostPrefix
+op:endpointdiscovery
 op:endpointoperation
 op:http.method:DELETE
 op:http.method:GET
@@ -65,12 +71,16 @@ op:idempotent
 op:operationContextParams
 op:readonly
 op:staticContextParams
+out:member:location:statusCode
+out:member:queryName
 out:member:timestampFormat:iso8601
+out:shape:locationName
 out:shape:timestampFormat:iso8601
 shape:box
 shape:deprecated
 shape:deprecatedMessage
 shape:deprecatedSince
+shape:document
 shape:enum
 shape:error
 shape:exception
@@ -84,31 +94,11 @@ shape:sensitive
 shape:synthetic
 shape:union
 shape:wrapper
+shape:xmlOrder
 
 #===----------------------------------------------------------------------===#
 # Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass)
 #===----------------------------------------------------------------------===#
-
-# endpoint.hostPrefix: sending to the un-prefixed host would be a wrong request.
-statement error
-FROM aws_sdk_call('testsvc host-prefix-thing',
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
-----
-operation HostPrefixThing uses model trait 'op:endpoint.hostPrefix' which aws_sdk_call does not implement yet
-
-# idempotencyToken: without the auto-filled token a retried create can duplicate a resource.
-statement error
-FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
-----
-operation CreateTokenThing uses model trait 'in:member:idempotencyToken' which aws_sdk_call does not implement yet
-
-# jsonvalue headers must be base64-wrapped JSON, not the raw string.
-statement error
-FROM aws_sdk_call('testsvc json-value-thing',
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
-----
-operation JsonValueThing uses model trait 'in:member:jsonvalue' which aws_sdk_call does not implement yet
 
 # An eventstream output needs the vnd.amazon.eventstream decoder; several traits gate at
 # once and the message names them all.
@@ -118,12 +108,53 @@ FROM aws_sdk_call('testsvc stream-things',
 ----
 operation StreamThings uses model traits 'out:shape:event', 'out:shape:eventstream' which aws_sdk_call does not implement yet
 
-# The gate runs before input validation: even a call with no inputs at all is refused.
+# The gate runs before input validation and before any credentials are touched.
 statement error
-FROM aws_sdk_call('testsvc create-token-thing',
+FROM aws_sdk_call('testsvc stream-things',
                   options := {models_path: 'test/data/aws_models'});
 ----
 which aws_sdk_call does not implement yet
+
+#===----------------------------------------------------------------------===#
+# Implemented traits, pinned behavior
+#===----------------------------------------------------------------------===#
+
+# endpoint.hostPrefix: the prefix lands in front of the endpoint host (and is covered by
+# the signature via the Host header).
+query I
+SELECT call_request.url
+FROM aws_sdk_call('testsvc host-prefix-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+https://data-testsvc.example.com/host-prefix-thing
+
+# idempotencyToken: auto-filled when absent; deterministic under dry_run, and an explicit
+# value is passed through untouched.
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"clientToken":"00000000-0000-4000-8000-000000000000","name":"x"}
+
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x', clientToken: 'my-token'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"clientToken":"my-token","name":"x"}
+
+# jsonvalue headers carry base64 of the JSON text ('"x1"' -> IngxIg==).
+query I
+SELECT call_request.headers['x-test-meta']
+FROM aws_sdk_call('testsvc json-value-thing', inputs := {meta: 'x1'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+IngxIg==
 
 #===----------------------------------------------------------------------===#
 # Non-gated operations of the same service still bind and dry_run fine

@@ -8,6 +8,9 @@
 #include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
@@ -42,7 +45,8 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> ResolveProvider(ClientContext
 }
 
 //! One page's modelled output as a Value typed by the output shape: body members from the
-//! response JSON, header-located members from the response headers.
+//! response JSON (canonical, keyed by member names), header-located members from the
+//! response headers, statusCode members from the HTTP status.
 Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, const LogicalType &type,
                   const AwsSdkCallResult &call) {
 	D_ASSERT(type.id() == LogicalTypeId::STRUCT);
@@ -53,8 +57,33 @@ Value PageToValue(const AwsServiceModel &model, const AwsShape &output_shape, co
 		auto &child_type = StructType::GetChildType(type, i);
 		if (member.location == "header") {
 			auto it = call.response_headers.find(member.location_name);
-			children.push_back(it == call.response_headers.end() ? Value(child_type)
-			                                                     : Value(it->second).DefaultCastAs(child_type));
+			if (it == call.response_headers.end()) {
+				children.push_back(Value(child_type));
+			} else if (member.json_value) {
+				// jsonvalue headers arrive as base64 of the JSON text.
+				children.push_back(Value(Blob::FromBase64(string_t(it->second))).DefaultCastAs(child_type));
+			} else {
+				children.push_back(Value(it->second).DefaultCastAs(child_type));
+			}
+			continue;
+		}
+		if (member.location == "headers") {
+			// A header prefix map: every response header under the prefix becomes an entry.
+			child_list_t<Value> entries;
+			vector<Value> keys, values;
+			for (auto &header : call.response_headers) {
+				if (StringUtil::CIEquals(header.first.substr(0, member.location_name.size()), member.location_name)) {
+					keys.emplace_back(header.first.substr(member.location_name.size()));
+					values.emplace_back(header.second);
+				}
+			}
+			children.push_back(Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys),
+			                              std::move(values))
+			                       .DefaultCastAs(child_type));
+			continue;
+		}
+		if (member.location == "statusCode") {
+			children.push_back(Value::INTEGER(call.status.http_status).DefaultCastAs(child_type));
 			continue;
 		}
 		auto key = ToAws(member.name);
@@ -102,6 +131,26 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 
 	auto endpoint = ResolveAwsSdkEndpoint(model, options, region);
 	auto inputs_json = NormalizeAwsSdkInputs(model, operation, inputs);
+
+	// idempotencyToken members auto-fill with a fresh UUID when the caller left them out
+	// (the token is what makes a retried create NOT duplicate the resource). One token per
+	// Execute: every retry attempt and page re-signs the same value, like the SDKs. dry_run
+	// uses a fixed value so its output is deterministic.
+	if (!operation.input_shape.empty()) {
+		for (auto &member : model.RequireShape(operation.input_shape).members) {
+			if (!member.idempotency_token) {
+				continue;
+			}
+			auto key = ToAws(member.name);
+			auto view = inputs_json.View();
+			if (view.KeyExists(key) && !view.GetObject(key).IsNull()) {
+				continue;
+			}
+			auto token = options.dry_run ? string("00000000-0000-4000-8000-000000000000")
+			                             : UUID::ToString(UUID::GenerateRandomUUID());
+			inputs_json.WithString(key, ToAws(token));
+		}
+	}
 
 	AwsCallResult result;
 	if (options.dry_run) {

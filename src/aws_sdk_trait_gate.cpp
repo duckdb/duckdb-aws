@@ -43,10 +43,14 @@ namespace {
 //! KEEP SORTED within each group; the accessor sorts the flattened list for the tests.
 const char *const IMPLEMENTED_TRAITS[] = {
     // --- operation level ---
+    "op:auth:smithy.api#noAuth",               // the request goes out unsigned
+    "op:authtype:none",                        // same, the legacy spelling
     "op:deprecated",                           // metadata
     "op:deprecatedMessage",                    // metadata
     "op:deprecatedSince",                      // metadata
-    "op:endpointoperation",                    // metadata: marks the endpoint-discovery op itself
+    "op:endpoint.hostPrefix",                  // host prefix expanded from hostLabel members
+    "op:endpointdiscovery",                    // OPTIONAL discovery: off by default, like botocore
+    "op:endpointoperation",                    // the DescribeEndpoints op: x-amz-api-version header
     "op:http.method:DELETE",                   //
     "op:http.method:GET",                      //
     "op:http.method:HEAD",                     //
@@ -60,6 +64,7 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "op:readonly",                             // metadata
     // --- shape level, either direction ---
     "shape:box",               // metadata: SQL values are nullable regardless
+    "shape:document",          // document:true structures are DOCUMENT shapes (arbitrary JSON)
     "shape:deprecated",        // metadata
     "shape:deprecatedMessage", // metadata
     "shape:deprecatedSince",   // metadata
@@ -76,6 +81,7 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "shape:synthetic",         // metadata
     "shape:union",             // exactly-one-member input validation; UNION output values
     "shape:wrapper",           // query protocol result wrapper (operation.resultWrapper drives it)
+    "shape:xmlOrder",          // explicit XML member order; parsed like the baked memberOrder
     // --- timestampFormat (see AwsJsonScalarToText / AwsTransformJsonBodyTimestamps) ---
     "in:member:timestampFormat:iso8601",       // honored in every request context
     "in:member:timestampFormat:rfc822",        //
@@ -96,10 +102,16 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "member:deprecatedSince",      // metadata
     "member:location:header",      // request headers; response headers into output members
     "member:location:headers",     // header prefix maps, both directions
-    "member:location:querystring", // query-string members (scalar, list, map)
+    "member:location:querystring", // query-string members (scalar, list, map, map-of-list)
     "member:location:uri",         // requestUri template labels
     "member:locationName",         // wire names everywhere the serializers look
     "member:xmlNamespace:payload", // xmlns on the payload root element (rest-xml)
+    // --- member level, direction-specific ---
+    "in:member:hostLabel",              // fills the operation's endpoint.hostPrefix labels
+    "in:member:idempotencyToken",       // auto-filled UUID when absent (fixed under dry_run)
+    "out:member:location:statusCode",   // filled from the HTTP status
+    "out:member:queryName",             // an input-only trait; no effect on responses
+    "out:shape:locationName",           // response parsing matches member names; inert
     // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
     "op:operationContextParams", // endpoint-rules parameter binding
     "op:staticContextParams",    // endpoint-rules parameter binding
@@ -139,10 +151,30 @@ bool ProtocolConditional(const string &token, const string &protocol, bool &impl
 		implemented = !xml_responses; // the XML reader does not surface attributes yet
 		return true;
 	}
-	// Shape-level locationName renames XML elements (list entries, structure roots); it has
-	// no effect on JSON wires.
-	if (token == "in:shape:locationName" || token == "out:shape:locationName") {
-		implemented = !xml_requests && !xml_responses;
+	// Shape-level locationName renames XML elements (list entries, structure roots); the
+	// XML request writer does not follow it yet. No effect on JSON wires or on response
+	// parsing (which matches member locationNames).
+	if (token == "in:shape:locationName") {
+		implemented = !xml_requests;
+		return true;
+	}
+	// jsonvalue headers (base64 of the JSON text): implemented for the JSON protocols'
+	// request path; response decoding is protocol-agnostic.
+	if (token == "in:member:jsonvalue") {
+		implemented = !xml_requests;
+		return true;
+	}
+	if (token == "out:member:jsonvalue") {
+		implemented = true;
+		return true;
+	}
+	// sparse lists/maps keep their nulls on JSON wires; the XML writer/reader do not.
+	if (token == "in:shape:sparse") {
+		implemented = !xml_requests && protocol != "query";
+		return true;
+	}
+	if (token == "out:shape:sparse") {
+		implemented = !xml_responses;
 		return true;
 	}
 	// Response timestamps: an explicit unixTimestamp is the JSON-wire default (numbers parse

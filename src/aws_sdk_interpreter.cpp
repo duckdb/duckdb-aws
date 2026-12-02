@@ -17,9 +17,12 @@
 #include <aws/core/http/URI.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 #include <aws/core/utils/DateTime.h>
+#include <aws/core/utils/HashingUtils.h>
+#include <aws/core/utils/StringUtils.h>
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
 
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace duckdb {
@@ -222,6 +225,13 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 		auto &children = ListValue::GetChildren(value);
 		Aws::Utils::Array<JsonValue> array(children.size());
 		for (idx_t i = 0; i < children.size(); i++) {
+			if (children[i].IsNull()) {
+				if (!shape.sparse) {
+					throw InvalidInputException("list '%s' does not allow NULL elements", shape.name);
+				}
+				array[i] = JsonValue(); // sparse: the null is part of the payload
+				continue;
+			}
 			array[i] = ValueToJson(model, shape.list_member_shape, children[i]);
 		}
 		return result.AsArray(array);
@@ -231,7 +241,13 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 		if (value.type().id() == LogicalTypeId::MAP) {
 			for (auto &entry : MapValue::GetChildren(value)) {
 				auto &kv = StructValue::GetChildren(entry);
-				if (kv[0].IsNull() || kv[1].IsNull()) {
+				if (kv[0].IsNull()) {
+					continue;
+				}
+				if (kv[1].IsNull()) {
+					if (shape.sparse) {
+						result.WithObject(ToAws(kv[0].ToString()), JsonValue());
+					}
 					continue;
 				}
 				result.WithObject(ToAws(kv[0].ToString()), ValueToJson(model, shape.map_value_shape, kv[1]));
@@ -240,6 +256,10 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 			auto &children = StructValue::GetChildren(value);
 			for (idx_t i = 0; i < children.size(); i++) {
 				if (children[i].IsNull()) {
+					if (shape.sparse) {
+						result.WithObject(ToAws(StructType::GetChildName(value.type(), i).GetIdentifierName()),
+						                  JsonValue());
+					}
 					continue;
 				}
 				result.WithObject(ToAws(StructType::GetChildName(value.type(), i).GetIdentifierName()),
@@ -324,6 +344,10 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 		auto source = json.AsArray();
 		Aws::Utils::Array<JsonValue> array(source.GetLength());
 		for (size_t i = 0; i < source.GetLength(); i++) {
+			if (source[i].IsNull() && shape.sparse) {
+				array[i] = JsonValue();
+				continue;
+			}
 			array[i] = JsonToCanonicalJson(model, shape.list_member_shape, source[i]);
 		}
 		return result.AsArray(array);
@@ -334,6 +358,12 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 		}
 		result.AsObject(JsonValue());
 		for (const auto &entry : json.GetAllObjects()) {
+			if (entry.second.IsNull()) {
+				if (shape.sparse) {
+					result.WithObject(entry.first, JsonValue());
+				}
+				continue;
+			}
 			result.WithObject(entry.first, JsonToCanonicalJson(model, shape.map_value_shape, entry.second));
 		}
 		return result;
@@ -427,6 +457,22 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 		// The trait gate refuses unknown timestampFormat values before serialization.
 		throw NotImplementedException("timestampFormat '%s' of '%s' is not supported", format, shape.name);
 	}
+	if (shape.type == AwsShapeType::FLOAT || shape.type == AwsShapeType::DOUBLE ||
+	    shape.type == AwsShapeType::BIG_DECIMAL) {
+		// Rendered the way botocore's serializers do (python str()): an integral float keeps
+		// its ".0", specials spell out.
+		auto value = node.AsDouble();
+		if (std::isnan(value)) {
+			return "NaN";
+		}
+		if (std::isinf(value)) {
+			return value > 0 ? "Infinity" : "-Infinity";
+		}
+		if (value == static_cast<double>(static_cast<int64_t>(value))) {
+			return std::to_string(static_cast<int64_t>(value)) + ".0";
+		}
+		return FromAws(JsonValue().AsDouble(value).View().WriteCompact());
+	}
 	if (node.IsIntegerType()) {
 		return std::to_string(node.AsInt64());
 	}
@@ -436,8 +482,39 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 	throw InvalidInputException("cannot serialize member '%s' into the request %s", shape.name, where);
 }
 
-JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const string &shape_name, JsonView node,
-                                         const string &member_format) {
+string AwsHeaderValue(const AwsServiceModel &model, const AwsMember &member, const AwsShape &member_shape,
+                      JsonView node) {
+	if (member.json_value) {
+		// jsonvalue headers carry a JSON document: base64 of its compact text.
+		return Blob::ToBase64(string_t(FromAws(node.Materialize().View().WriteCompact())));
+	}
+	if (node.IsListType() && member_shape.type == AwsShapeType::LIST) {
+		// Header lists are comma-joined; string elements are quoted when they carry a comma
+		// or a quote (botocore's _escape_header_list_string).
+		auto &element_shape = model.RequireShape(member_shape.list_member_shape);
+		auto array = node.AsArray();
+		string result;
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			if (array[i].IsNull()) {
+				continue;
+			}
+			auto text = AwsJsonScalarToText(array[i], element_shape, "header");
+			if ((element_shape.type == AwsShapeType::STRING || element_shape.type == AwsShapeType::CHARACTER) &&
+			    (text.find(',') != string::npos || text.find('"') != string::npos)) {
+				text = "\"" + StringUtil::Replace(text, "\"", "\\\"") + "\"";
+			}
+			if (!result.empty()) {
+				result += ",";
+			}
+			result += text;
+		}
+		return result;
+	}
+	return AwsJsonScalarToText(node, member_shape, "header", member.timestamp_format);
+}
+
+JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node,
+                                   const string &member_format) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::TIMESTAMP: {
@@ -459,8 +536,11 @@ JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const str
 			if (!node.KeyExists(key)) {
 				continue;
 			}
+			// botocore's JSON serializer (shared by 'json' and 'rest-json') writes body keys
+			// by their locationName when the member has one.
 			result.WithObject(
-			    key, AwsTransformJsonBodyTimestamps(model, member.shape, node.GetObject(key), member.timestamp_format));
+			    ToAws(member.location_name),
+			    AwsJsonBodyFromCanonical(model, member.shape, node.GetObject(key), member.timestamp_format));
 		}
 		return result;
 	}
@@ -471,7 +551,7 @@ JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const str
 		auto source = node.AsArray();
 		Aws::Utils::Array<JsonValue> array(source.GetLength());
 		for (size_t i = 0; i < source.GetLength(); i++) {
-			array[i] = AwsTransformJsonBodyTimestamps(model, shape.list_member_shape, source[i]);
+			array[i] = AwsJsonBodyFromCanonical(model, shape.list_member_shape, source[i]);
 		}
 		return JsonValue().AsArray(array);
 	}
@@ -482,13 +562,101 @@ JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const str
 		JsonValue result;
 		result.AsObject(JsonValue());
 		for (const auto &entry : node.GetAllObjects()) {
-			result.WithObject(entry.first, AwsTransformJsonBodyTimestamps(model, shape.map_value_shape, entry.second));
+			result.WithObject(entry.first, AwsJsonBodyFromCanonical(model, shape.map_value_shape, entry.second));
 		}
 		return result;
 	}
 	default:
 		return node.Materialize();
 	}
+}
+
+JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		if (!node.IsObject() || node.IsListType()) {
+			return node.Materialize();
+		}
+		JsonValue result;
+		result.AsObject(JsonValue());
+		set<string> consumed;
+		for (auto &member : shape.members) {
+			if (!member.location.empty()) {
+				continue; // header/statusCode members never appear in the body
+			}
+			auto wire_key = ToAws(member.location_name);
+			if (!node.KeyExists(wire_key) || node.GetObject(wire_key).IsNull()) {
+				continue;
+			}
+			consumed.insert(member.location_name);
+			result.WithObject(ToAws(member.name), AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key)));
+		}
+		// Keys the model does not know pass through untouched, for VARIANT mode.
+		for (const auto &entry : node.GetAllObjects()) {
+			if (!consumed.count(FromAws(entry.first))) {
+				result.WithObject(entry.first, entry.second.Materialize());
+			}
+		}
+		return result;
+	}
+	case AwsShapeType::LIST: {
+		if (!node.IsListType()) {
+			return node.Materialize();
+		}
+		auto source = node.AsArray();
+		Aws::Utils::Array<JsonValue> array(source.GetLength());
+		for (size_t i = 0; i < source.GetLength(); i++) {
+			array[i] = AwsJsonBodyToCanonical(model, shape.list_member_shape, source[i]);
+		}
+		return JsonValue().AsArray(array);
+	}
+	case AwsShapeType::MAP: {
+		if (!node.IsObject() || node.IsListType()) {
+			return node.Materialize();
+		}
+		JsonValue result;
+		result.AsObject(JsonValue());
+		for (const auto &entry : node.GetAllObjects()) {
+			result.WithObject(entry.first, AwsJsonBodyToCanonical(model, shape.map_value_shape, entry.second));
+		}
+		return result;
+	}
+	default:
+		return node.Materialize();
+	}
+}
+
+void AwsAppendQueryMember(const AwsServiceModel &model, const AwsMember &member, const AwsShape &member_shape,
+                          JsonView node, vector<pair<string, string>> &query) {
+	if (node.IsListType()) {
+		auto array = node.AsArray();
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			query.emplace_back(member.location_name,
+			                   AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
+			                                       "querystring"));
+		}
+		return;
+	}
+	if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
+		auto &value_shape = model.RequireShape(member_shape.map_value_shape);
+		for (const auto &entry : node.GetAllObjects()) {
+			if (entry.second.IsListType() && value_shape.type == AwsShapeType::LIST) {
+				// A map of lists fans out to one parameter per element under the entry's key.
+				auto &element_shape = model.RequireShape(value_shape.list_member_shape);
+				auto array = entry.second.AsArray();
+				for (size_t i = 0; i < array.GetLength(); i++) {
+					query.emplace_back(FromAws(entry.first),
+					                   AwsJsonScalarToText(array[i], element_shape, "querystring"));
+				}
+				continue;
+			}
+			query.emplace_back(FromAws(entry.first), AwsJsonScalarToText(entry.second, value_shape, "querystring"));
+		}
+		return;
+	}
+	query.emplace_back(member.location_name,
+	                   AwsJsonScalarToText(node, member_shape, "querystring", member.timestamp_format));
 }
 
 void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs,
@@ -547,6 +715,15 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 
 namespace {
 
+bool HasHeader(const UnsignedRequest &request, const char *name) {
+	for (auto &header : request.headers) {
+		if (StringUtil::CIEquals(header.first, name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
 	UnsignedRequest request;
 	request.method = operation.http_method;
@@ -580,7 +757,8 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 		for (auto &kv : StringUtil::Split(static_query, '&')) {
 			auto eq = kv.find('=');
 			if (eq == string::npos) {
-				request.query.emplace_back(kv, "");
+				// "?delete"-style subresource keys are sent (and signed) bare, no '='.
+				request.bare_query_keys.push_back(kv);
 			} else {
 				request.query.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
 			}
@@ -600,37 +778,15 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 				continue; // consumed by the template
 			}
 			if (member.location == "querystring") {
-				if (!present) {
-					continue;
-				}
-				auto node = inputs.GetObject(key);
-				if (node.IsListType()) {
-					auto array = node.AsArray();
-					for (size_t i = 0; i < array.GetLength(); i++) {
-						request.query.emplace_back(
-						    member.location_name,
-						    AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
-						                        "querystring"));
-					}
-				} else if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
-					for (const auto &entry : node.GetAllObjects()) {
-						request.query.emplace_back(FromAws(entry.first),
-						                           AwsJsonScalarToText(entry.second,
-						                                               model.RequireShape(member_shape.map_value_shape),
-						                                               "querystring"));
-					}
-				} else {
-					request.query.emplace_back(
-					    member.location_name,
-					    AwsJsonScalarToText(node, member_shape, "querystring", member.timestamp_format));
+				if (present) {
+					AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
 				}
 				continue;
 			}
 			if (member.location == "header") {
 				if (present) {
-					request.headers.emplace_back(
-					    member.location_name,
-					    AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header", member.timestamp_format));
+					request.headers.emplace_back(member.location_name,
+					                             AwsHeaderValue(model, member, member_shape, inputs.GetObject(key)));
 				}
 				continue;
 			}
@@ -665,14 +821,14 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 						request.body = Blob::FromBase64(string_t(request.body));
 					}
 				} else {
-					auto transformed =
-					    AwsTransformJsonBodyTimestamps(model, member.shape, node, member.timestamp_format);
+					auto transformed = AwsJsonBodyFromCanonical(model, member.shape, node, member.timestamp_format);
 					request.body = FromAws(transformed.View().WriteCompact());
 				}
 				request.has_body = true;
 			} else {
-				body.WithObject(key, AwsTransformJsonBodyTimestamps(model, member.shape, inputs.GetObject(key),
-				                                                    member.timestamp_format));
+				body.WithObject(ToAws(member.location_name),
+				                AwsJsonBodyFromCanonical(model, member.shape, inputs.GetObject(key),
+				                                         member.timestamp_format));
 				body_has_members = true;
 			}
 		}
@@ -695,8 +851,12 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 		    "operation %s sends a request body on HTTP %s, which aws_sdk_call does not support yet", operation.name,
 		    request.method);
 	}
-	// The SDK's rest-json clients send Content-Type on every request, body or not.
-	request.headers.emplace_back("content-type", "application/json");
+	// Content-Type goes with a body; a body-less rest-json request carries none (botocore
+	// semantics - the aws-sdk-cpp clients sent it unconditionally, which AWS tolerates, but
+	// the conformance oracle is botocore). A header member that set one explicitly wins.
+	if (request.has_body && !HasHeader(request, "content-type")) {
+		request.headers.emplace_back("content-type", "application/json");
+	}
 	return request;
 }
 
@@ -710,14 +870,14 @@ UnsignedRequest BuildJsonRpcRequest(const AwsServiceModel &model, const AwsOpera
 	if (operation.input_shape.empty()) {
 		request.body = "{}";
 	} else {
-		auto transformed = AwsTransformJsonBodyTimestamps(model, operation.input_shape, inputs);
+		auto transformed = AwsJsonBodyFromCanonical(model, operation.input_shape, inputs);
 		request.body = FromAws(transformed.View().WriteCompact());
 	}
 	request.has_body = true;
 	return request;
 }
 
-UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+UnsignedRequest BuildProtocolRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
                                      const string &endpoint_url, const string &region) {
 	if (model.protocol == "json") {
 		return BuildJsonRpcRequest(model, operation, inputs);
@@ -734,6 +894,175 @@ UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOper
 	throw NotImplementedException("protocol '%s' (service '%s') is not supported yet: aws_sdk_call interprets "
 	                              "'json', 'rest-json', 'query' and 'rest-xml'",
 	                              model.protocol, model.service_name);
+}
+
+} // namespace
+
+string AwsChecksumBase64(const string &algorithm, const string &data) {
+	auto upper = StringUtil::Upper(algorithm);
+	Aws::String payload(data.data(), data.size());
+	if (upper == "CRC32") {
+		auto buffer = Aws::Utils::HashingUtils::CalculateCRC32(payload);
+		return FromAws(Aws::Utils::HashingUtils::Base64Encode(buffer));
+	}
+	if (upper == "CRC32C") {
+		auto buffer = Aws::Utils::HashingUtils::CalculateCRC32C(payload);
+		return FromAws(Aws::Utils::HashingUtils::Base64Encode(buffer));
+	}
+	if (upper == "SHA1") {
+		auto buffer = Aws::Utils::HashingUtils::CalculateSHA1(payload);
+		return FromAws(Aws::Utils::HashingUtils::Base64Encode(buffer));
+	}
+	if (upper == "SHA256") {
+		auto buffer = Aws::Utils::HashingUtils::CalculateSHA256(payload);
+		return FromAws(Aws::Utils::HashingUtils::Base64Encode(buffer));
+	}
+	if (upper == "CRC64NVME") {
+		return AwsCrc64NvmeBase64(data);
+	}
+	throw NotImplementedException("request checksum algorithm '%s' is not supported by aws_sdk_call", algorithm);
+}
+
+namespace {
+
+//! The operation's endpoint.hostPrefix with its {label}s filled from hostLabel input
+//! members (by member name, the smithy rule). Values must be valid host labels.
+string ExpandHostPrefix(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	optional_ptr<const AwsShape> shape;
+	if (!operation.input_shape.empty()) {
+		shape = &model.RequireShape(operation.input_shape);
+	}
+	string result;
+	const auto &prefix = operation.host_prefix;
+	for (idx_t i = 0; i < prefix.size();) {
+		if (prefix[i] != '{') {
+			result += prefix[i++];
+			continue;
+		}
+		auto end = prefix.find('}', i);
+		if (end == string::npos) {
+			throw InvalidInputException("malformed endpoint.hostPrefix '%s'", prefix);
+		}
+		auto label = prefix.substr(i + 1, end - i - 1);
+		const AwsMember *member = nullptr;
+		if (shape) {
+			for (auto &candidate : shape->members) {
+				if (candidate.name == label) {
+					member = &candidate;
+					break;
+				}
+			}
+		}
+		if (!member) {
+			throw InvalidInputException("endpoint.hostPrefix label '{%s}' has no matching input member", label);
+		}
+		auto key = ToAws(member->name);
+		if (!inputs.KeyExists(key) || inputs.GetObject(key).IsNull()) {
+			throw InvalidInputException("input member '%s' is required: it fills the '{%s}' part of the endpoint host",
+			                            member->name, label);
+		}
+		auto text = AwsJsonScalarToText(inputs.GetObject(key), model.RequireShape(member->shape), "host");
+		for (auto c : text) {
+			if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '-') {
+				throw InvalidInputException("input member '%s' must be a valid host label to fill '{%s}', got '%s'",
+				                            member->name, label, text);
+			}
+		}
+		if (text.empty()) {
+			throw InvalidInputException("input member '%s' must not be empty: it fills the '{%s}' part of the "
+			                            "endpoint host",
+			                            member->name, label);
+		}
+		result += text;
+		i = end + 1;
+	}
+	return result;
+}
+
+UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+                                     const string &endpoint_url, const string &region) {
+	auto request = BuildProtocolRequest(model, operation, inputs, endpoint_url, region);
+	// endpoint.hostPrefix: the expanded prefix text goes in front of the endpoint host
+	// (botocore applies it on custom endpoints too). S3 virtual-host addressing set
+	// host_prefix to "<bucket>" + "."; an operation never carries both.
+	if (!operation.host_prefix.empty()) {
+		D_ASSERT(request.host_prefix.empty());
+		request.host_prefix = ExpandHostPrefix(model, operation, inputs);
+	}
+
+	// Request checksums (httpChecksum / httpChecksumRequired), protocol-independent: the
+	// caller-chosen algorithm member decides; absent, the default is CRC32 - botocore's
+	// 'when_required' behavior, which also fills the algorithm member's header.
+	if (operation.checksum_required || !operation.checksum_algorithm_member.empty()) {
+		string algorithm;
+		const AwsMember *algorithm_member = nullptr;
+		if (!operation.checksum_algorithm_member.empty() && !operation.input_shape.empty()) {
+			for (auto &member : model.RequireShape(operation.input_shape).members) {
+				if (member.name == operation.checksum_algorithm_member) {
+					algorithm_member = &member;
+					break;
+				}
+			}
+		}
+		if (algorithm_member) {
+			auto key = ToAws(algorithm_member->name);
+			if (inputs.KeyExists(key) && inputs.GetObject(key).IsString()) {
+				algorithm = FromAws(inputs.GetObject(key).AsString());
+			}
+		}
+		if (algorithm.empty() && operation.checksum_required) {
+			algorithm = "CRC32";
+			// botocore also announces the defaulted algorithm through the member's header.
+			if (algorithm_member && algorithm_member->location == "header" &&
+			    !HasHeader(request, algorithm_member->location_name.c_str())) {
+				request.headers.emplace_back(algorithm_member->location_name, algorithm);
+			}
+		}
+		if (!algorithm.empty()) {
+			auto header_name = "x-amz-checksum-" + StringUtil::Lower(algorithm);
+			if (!HasHeader(request, header_name.c_str())) {
+				request.headers.emplace_back(header_name, AwsChecksumBase64(algorithm, request.body));
+			}
+		}
+	}
+
+	// awsQueryCompatible services (a query service moved to json/cbor): the header asks the
+	// service for the legacy query error codes, as botocore sends on every request.
+	if (model.query_compatible) {
+		request.headers.emplace_back("x-amzn-query-mode", "true");
+	}
+
+	// botocore-parity service customizations (botocore handlers.py): without these the
+	// request is refused by the service even though the model alone does not demand them.
+	if (model.endpoint_prefix == "glacier" && !HasHeader(request, "x-amz-glacier-version")) {
+		request.headers.emplace_back("x-amz-glacier-version", model.api_version);
+	}
+	if (operation.endpoint_operation && !HasHeader(request, "x-amz-api-version")) {
+		// The DescribeEndpoints operation of an endpoint-discovery service.
+		request.headers.emplace_back("x-amz-api-version", model.api_version);
+	}
+	// apigateway only - apigatewayv2 shares the endpoint prefix but botocore registers the
+	// Accept customization for the original service alone.
+	if (model.service_name == "apigateway" && !HasHeader(request, "accept")) {
+		request.headers.emplace_back("accept", "application/json");
+	}
+	if (model.endpoint_prefix == "cloudsearchdomain" && request.method == "GET" && !request.query.empty()) {
+		// botocore's change_get_to_post: the search query moves into a form-encoded POST body
+		// (search strings can exceed URL length limits).
+		string body;
+		for (auto &param : request.query) {
+			if (!body.empty()) {
+				body += "&";
+			}
+			body += param.first + "=" + FromAws(Aws::Utils::StringUtils::URLEncode(param.second.c_str()));
+		}
+		request.query.clear();
+		request.method = "POST";
+		request.body = std::move(body);
+		request.has_body = true;
+		request.headers.emplace_back("content-type", "application/x-www-form-urlencoded");
+	}
+	return request;
 }
 
 Aws::Http::HttpMethod ParseHttpMethod(const string &method) {
@@ -1043,7 +1372,7 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	if (!unsigned_request.host_prefix.empty()) {
 		auto scheme_end = effective_endpoint.find("://");
 		D_ASSERT(scheme_end != string::npos);
-		effective_endpoint.insert(scheme_end + 3, unsigned_request.host_prefix + ".");
+		effective_endpoint.insert(scheme_end + 3, unsigned_request.host_prefix);
 	}
 
 	// The URI is assembled through the same AddPathSegment(s) API the SDK's generated clients
@@ -1093,15 +1422,20 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		request->SetContentLength(Aws::Utils::StringUtils::to_string(unsigned_request.body.size()));
 	}
 
-	// S3's signer must not re-escape the already-encoded path (the SDK's S3 clients construct
-	// their signer with urlEscapePath = false); every other service double-escapes per SigV4.
-	bool url_escape_path = model.SigningName() != "s3";
-	Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region),
-	                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
-	                                    url_escape_path);
-	if (!signer.SignRequest(*request)) {
-		throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
-		                  operation.name);
+	if (operation.auth_none) {
+		// authtype none / smithy.api#noAuth (e.g. sts AssumeRoleWithWebIdentity): the request
+		// must go out unsigned - credentials may not even exist for these calls.
+	} else {
+		// S3's signer must not re-escape the already-encoded path (the SDK's S3 clients construct
+		// their signer with urlEscapePath = false); every other service double-escapes per SigV4.
+		bool url_escape_path = model.SigningName() != "s3";
+		Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(model.SigningName()).c_str(), ToAws(region),
+		                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
+		                                    url_escape_path);
+		if (!signer.SignRequest(*request)) {
+			throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
+			                  operation.name);
+		}
 	}
 
 	AwsSdkSignedRequest result;
@@ -1299,6 +1633,10 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 			status.error_code = "SerializationError";
 			status.error_message =
 			    "could not parse the response body as JSON: " + FromAws(result.body.GetErrorMessage());
+		} else if (!operation.output_shape.empty()) {
+			// Wire keys use locationName (botocore's JSON protocols both directions); the
+			// canonical tree is keyed by member names. Unknown keys pass through for VARIANT.
+			result.body = AwsJsonBodyToCanonical(model, operation.output_shape, result.body.View());
 		}
 	}
 	return result;

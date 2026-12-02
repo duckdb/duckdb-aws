@@ -63,6 +63,12 @@ struct AwsMember {
 	//! default apply in that order after it)
 	string timestamp_format;
 	bool required = false;
+	//! Auto-filled with a UUID when absent (deterministic under dry_run)
+	bool idempotency_token = false;
+	//! Fills a {label} of the operation's endpoint.hostPrefix
+	bool host_label = false;
+	//! Header members carrying a JSON document: base64(JSON text) on the wire
+	bool json_value = false;
 };
 
 struct AwsShape {
@@ -91,6 +97,12 @@ struct AwsShape {
 	string list_member_location_name;
 	//! list/map (query/rest-xml): flattened = entries repeat under the parent, no wrapper element
 	bool flattened = false;
+	//! list/map (JSON protocols): null entries are kept as JSON null instead of dropped
+	bool sparse = false;
+	//! The shape's own XML element name (rest-xml roots without a payload, some list entries)
+	string shape_location_name;
+	//! The xmlns the shape's root element declares (rest-xml inputs without a payload)
+	string shape_xml_namespace;
 	//! map: key and value shapes
 	string map_key_shape;
 	string map_value_shape;
@@ -125,6 +137,14 @@ struct AwsOperation {
 	//! The operation requires a request checksum (httpChecksumRequired, or
 	//! httpChecksum.requestChecksumRequired); S3's Put/DeleteObjects ops carry this
 	bool checksum_required = false;
+	//! httpChecksum.requestAlgorithmMember: the input member naming the checksum algorithm
+	string checksum_algorithm_member;
+	//! endpoint.hostPrefix: "{label}"s are filled from hostLabel input members
+	string host_prefix;
+	//! authtype none / auth [smithy.api#noAuth]: the request is sent unsigned
+	bool auth_none = false;
+	//! endpointoperation: the DescribeEndpoints op itself; botocore adds x-amz-api-version
+	bool endpoint_operation = false;
 	//! Trait-gate tokens: operation-level C2J keys beyond the structural skeleton
 	//! (aws_sdk_trait_gate.cpp), e.g. "op:endpoint.hostPrefix", "op:http.method:PATCH".
 	vector<string> gate_tokens;
@@ -142,6 +162,9 @@ public:
 	string endpoint_prefix;
 	string signing_name;
 	string service_id;
+	//! metadata awsQueryCompatible: a query-origin service now speaking json/cbor; requests
+	//! carry x-amzn-query-mode: true so errors keep the legacy query error codes
+	bool query_compatible = false;
 	//! The models_path directory this model was read from; empty for a baked-in model.
 	string source_path;
 	case_insensitive_map_t<AwsOperation> operations;
