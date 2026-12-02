@@ -44,6 +44,13 @@ Aws::String ToAws(const string &s) {
 	return {s.data(), s.size()};
 }
 
+//! A real JSON null node. A default-constructed JsonValue carries no payload: the cJSON
+//! wrapper drops it from arrays and renders it as an empty object in maps, which silently
+//! loses the nulls of sparse lists/maps (they are part of the payload).
+JsonValue AwsJsonNullNode() {
+	return JsonValue(Aws::String("null"));
+}
+
 //! Member-name matching is forgiving about case and separators: the model's own casing,
 //! snake_case and kebab-case all address the same member.
 string NormalizeMemberKey(const string &name) {
@@ -233,7 +240,7 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 				if (!shape.sparse) {
 					throw InvalidInputException("list '%s' does not allow NULL elements", shape.name);
 				}
-				array[i] = JsonValue(); // sparse: the null is part of the payload
+				array[i] = AwsJsonNullNode(); // sparse: the null is part of the payload
 				continue;
 			}
 			array[i] = ValueToJson(model, shape.list_member_shape, children[i]);
@@ -250,7 +257,7 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 				}
 				if (kv[1].IsNull()) {
 					if (shape.sparse) {
-						result.WithObject(ToAws(kv[0].ToString()), JsonValue());
+						result.WithObject(ToAws(kv[0].ToString()), AwsJsonNullNode());
 					}
 					continue;
 				}
@@ -262,7 +269,7 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 				if (children[i].IsNull()) {
 					if (shape.sparse) {
 						result.WithObject(ToAws(StructType::GetChildName(value.type(), i).GetIdentifierName()),
-						                  JsonValue());
+						                  AwsJsonNullNode());
 					}
 					continue;
 				}
@@ -357,7 +364,7 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 		Aws::Utils::Array<JsonValue> array(source.GetLength());
 		for (size_t i = 0; i < source.GetLength(); i++) {
 			if (source[i].IsNull() && shape.sparse) {
-				array[i] = JsonValue();
+				array[i] = AwsJsonNullNode();
 				continue;
 			}
 			array[i] = JsonToCanonicalJson(model, shape.list_member_shape, source[i]);
@@ -372,7 +379,7 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 		for (const auto &entry : json.GetAllObjects()) {
 			if (entry.second.IsNull()) {
 				if (shape.sparse) {
-					result.WithObject(entry.first, JsonValue());
+					result.WithObject(entry.first, AwsJsonNullNode());
 				}
 				continue;
 			}
@@ -539,6 +546,10 @@ string AwsHeaderValue(const AwsServiceModel &model, const AwsMember &member, con
 JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node,
                                    const string &member_format) {
 	auto &shape = model.RequireShape(shape_name);
+	if (node.IsNull()) {
+		// A sparse list/map null in the canonical tree goes on the wire as a JSON null.
+		return AwsJsonNullNode();
+	}
 	switch (shape.type) {
 	case AwsShapeType::TIMESTAMP: {
 		auto format = member_format.empty() ? shape.timestamp_format : member_format;
@@ -672,7 +683,8 @@ JsonValue AwsJsonResponseBodyToCanonical(const AwsServiceModel &model, const Aws
 	return AwsJsonBodyToCanonical(model, operation.output_shape, parsed.View());
 }
 
-JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node) {
+JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name, JsonView node,
+                                 bool keys_are_member_names) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
@@ -686,18 +698,19 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 			if (!member.location.empty()) {
 				continue; // header/statusCode members never appear in the body
 			}
-			auto wire_key = ToAws(member.location_name);
+			auto member_wire_name = keys_are_member_names ? member.name : member.location_name;
+			auto wire_key = ToAws(member_wire_name);
 			if (!node.KeyExists(wire_key)) {
 				continue;
 			}
 			// A null member is absent in the canonical tree, but it IS consumed - it must not
 			// leak through the unknown-key passthrough below.
-			consumed.insert(member.location_name);
+			consumed.insert(member_wire_name);
 			if (node.GetObject(wire_key).IsNull()) {
 				continue;
 			}
-			result.WithObject(ToAws(member.name),
-			                  AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key)));
+			result.WithObject(ToAws(member.name), AwsJsonBodyToCanonical(model, member.shape, node.GetObject(wire_key),
+			                                                             keys_are_member_names));
 		}
 		// Keys the model does not know pass through untouched, for VARIANT mode.
 		for (const auto &entry : node.GetAllObjects()) {
@@ -714,7 +727,12 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 		auto source = node.AsArray();
 		Aws::Utils::Array<JsonValue> array(source.GetLength());
 		for (size_t i = 0; i < source.GetLength(); i++) {
-			array[i] = AwsJsonBodyToCanonical(model, shape.list_member_shape, source[i]);
+			if (source[i].IsNull()) {
+				// Sparse lists carry their nulls into the canonical tree as real nulls.
+				array[i] = AwsJsonNullNode();
+				continue;
+			}
+			array[i] = AwsJsonBodyToCanonical(model, shape.list_member_shape, source[i], keys_are_member_names);
 		}
 		return JsonValue().AsArray(array);
 	}
@@ -725,7 +743,16 @@ JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &sha
 		JsonValue result;
 		result.AsObject(JsonValue());
 		for (const auto &entry : node.GetAllObjects()) {
-			result.WithObject(entry.first, AwsJsonBodyToCanonical(model, shape.map_value_shape, entry.second));
+			if (entry.second.IsNull()) {
+				// Sparse maps keep their nulls; dense maps drop them (clients SHOULD skip a
+				// null value in a dense map - smithy's DeserializesDenseSetMapAndSkipsNull).
+				if (shape.sparse) {
+					result.WithObject(entry.first, AwsJsonNullNode());
+				}
+				continue;
+			}
+			result.WithObject(entry.first,
+			                  AwsJsonBodyToCanonical(model, shape.map_value_shape, entry.second, keys_are_member_names));
 		}
 		return result;
 	}

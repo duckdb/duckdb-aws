@@ -396,6 +396,40 @@ SELECT aws_sdk_call_variant('s3tables list-table-buckets', NULL,
 false
 
 #===----------------------------------------------------------------------===#
+# Sparse lists/maps: NULLs are part of the payload — they must reach the JSON wire
+# as nulls (positions matter: dropping one shifts every later element), and wire
+# nulls must survive parsing. Dense maps drop wire nulls (clients skip them).
+# Regression for round-5 review F1. Vector form: test/aws_sdk_call_vectors/.
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc put-sparse-thing',
+                  inputs := {items: ['a', NULL, 'b'], labels: MAP {'x': NULL, 'y': 'v'}, dense: MAP {'x': NULL, 'y': 'v'}},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
+----
+{"dense":{"y":"v"},"items":["a",null,"b"],"labels":{"x":null,"y":"v"}}
+
+# The --cli-input-json path serializes sparse nulls the same way.
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc put-sparse-thing',
+                  inputs := '{"items":["a",null,"b"],"labels":{"x":null,"y":"v"},"dense":{"x":null,"y":"v"}}',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
+----
+{"dense":{"y":"v"},"items":["a",null,"b"],"labels":{"x":null,"y":"v"}}
+
+# Response direction: sparse containers keep wire nulls, the dense map drops its entry.
+query I
+SELECT aws_sdk_parse_response('testsvc put-sparse-thing', 200, '{}',
+    '{"items":["a",null,"b"],"labels":{"x":null,"y":"v"},"dense":{"x":null,"y":"v"}}',
+    false, 'test/data/aws_models');
+----
+{"output":{"dense":{"y":"v"},"items":["a",null,"b"],"labels":{"x":null,"y":"v"}}}
+
+#===----------------------------------------------------------------------===#
 # The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
 #===----------------------------------------------------------------------===#
 

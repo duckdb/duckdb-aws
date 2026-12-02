@@ -123,6 +123,19 @@
    "output": {
     "shape": "ThingResponse"
    }
+  },
+  "PutSparseThing": {
+   "name": "PutSparseThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/sparse-things"
+   },
+   "input": {
+    "shape": "SparseThingRequest"
+   },
+   "output": {
+    "shape": "SparseThingRequest"
+   }
   }
  },
  "shapes": {
@@ -239,6 +252,46 @@
     "events": {
      "shape": "ThingEventStream"
     }
+   }
+  },
+  "SparseThingRequest": {
+   "type": "structure",
+   "members": {
+    "items": {
+     "shape": "SparseStringList"
+    },
+    "labels": {
+     "shape": "SparseStringMap"
+    },
+    "dense": {
+     "shape": "DenseStringMap"
+    }
+   }
+  },
+  "SparseStringList": {
+   "type": "list",
+   "member": {
+    "shape": "String"
+   },
+   "sparse": true
+  },
+  "SparseStringMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   },
+   "sparse": true
+  },
+  "DenseStringMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
    }
   }
  }

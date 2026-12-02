@@ -51,9 +51,13 @@ Aws::Utils::Json::JsonValue AwsJsonBodyFromCanonical(const AwsServiceModel &mode
                                                      const string &member_format = string());
 
 //! The reverse: a JSON wire response body -> the canonical tree keyed by member names.
-//! Wire keys no member maps to are kept verbatim (VARIANT mode preserves them).
+//! Wire keys no member maps to are kept verbatim (VARIANT mode preserves them). Null
+//! members of structures and null entries of dense maps are dropped (clients skip wire
+//! nulls there); sparse maps keep theirs. `keys_are_member_names` is the rpc-v2-cbor
+//! decode, whose wire keys are the member names themselves (locationName has no meaning).
 Aws::Utils::Json::JsonValue AwsJsonBodyToCanonical(const AwsServiceModel &model, const string &shape_name,
-                                                   Aws::Utils::Json::JsonView node);
+                                                   Aws::Utils::Json::JsonView node,
+                                                   bool keys_are_member_names = false);
 
 //! One header-located member's wire value: jsonvalue members as base64 of the JSON text,
 //! lists comma-joined (string elements quoted when they carry ',' or '"'), scalars via

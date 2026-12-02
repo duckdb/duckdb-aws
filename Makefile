@@ -56,6 +56,10 @@ conformance-vectors:
 	    --vectors "$(BOTOCORE_CHECKOUT)/tests/unit/protocols" \
 	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
 	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
+	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_protocol_vectors.py" \
+	    --vectors "$(PROJ_DIR)test/aws_sdk_call_vectors" \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
 conformance-sweep:
 	python3 "$(PROJ_DIR)scripts/aws_sdk_call_conformance/run_conformance.py" \
