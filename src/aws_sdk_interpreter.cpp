@@ -1042,7 +1042,10 @@ UnsignedRequest BuildCborRequest(const AwsServiceModel &model, const AwsOperatio
 	request.path_parts.emplace_back(PathPartKind::LITERAL,
 	                                "/service/" + model.target_prefix + "/operation/" + operation.name);
 	request.headers.emplace_back("smithy-protocol", "rpc-v2-cbor");
-	request.headers.emplace_back("accept", "application/cbor");
+	// An event-stream response is accepted as such; everything else as CBOR.
+	request.headers.emplace_back("accept", AwsEventStreamOutputMember(model, operation).empty()
+	                                           ? "application/cbor"
+	                                           : "application/vnd.amazon.eventstream");
 	// X-Amz-Target is forbidden on this protocol; an operation WITHOUT an input shape sends
 	// no body and no Content-Type, one WITH an input shape always sends a CBOR body (an
 	// empty structure encodes as an empty map).
