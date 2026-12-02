@@ -92,6 +92,16 @@ shared_ptr<const ParsedRuleset> GetParsedRuleset(const AwsServiceModel &model) {
 struct Scope {
 	unordered_map<string, JsonValue> values;
 
+	//! Undo journal: each Set records what it replaced, so a rule's condition assignments
+	//! can be rolled back when the rule finishes instead of deep-copying the whole scope
+	//! per rule (S3's ruleset evaluates hundreds of rules per resolution).
+	struct JournalEntry {
+		string name;
+		bool had_previous;
+		JsonValue previous;
+	};
+	vector<JournalEntry> journal;
+
 	bool IsSet(const string &name) const {
 		return values.count(name) > 0;
 	}
@@ -99,8 +109,40 @@ struct Scope {
 		return values.at(name).View();
 	}
 	void Set(const string &name, JsonValue value) {
-		values[name] = std::move(value);
+		auto it = values.find(name);
+		if (it == values.end()) {
+			journal.push_back(JournalEntry {name, false, JsonValue()});
+			values.emplace(name, std::move(value));
+		} else {
+			journal.push_back(JournalEntry {name, true, std::move(it->second)});
+			it->second = std::move(value);
+		}
 	}
+	idx_t Mark() const {
+		return journal.size();
+	}
+	void Rollback(idx_t mark) {
+		while (journal.size() > mark) {
+			auto &entry = journal.back();
+			if (entry.had_previous) {
+				values[entry.name] = std::move(entry.previous);
+			} else {
+				values.erase(entry.name);
+			}
+			journal.pop_back();
+		}
+	}
+};
+
+//! Rolls a rule's assignments back when it goes out of scope (also on error-rule throws).
+struct ScopeFrame {
+	explicit ScopeFrame(Scope &scope_p) : scope(scope_p), mark(scope_p.Mark()) {
+	}
+	~ScopeFrame() {
+		scope.Rollback(mark);
+	}
+	Scope &scope;
+	idx_t mark;
 };
 
 //! An evaluation result: a JsonValue plus "unset".
@@ -201,10 +243,10 @@ EvalResult AwsPartition(const string &region) {
 		}
 	}
 	for (auto &entry : Partitions()) {
-		if (!entry.regions.empty() || true) {
-			if (std::regex_match(region, entry.region_regex)) {
-				return EvalResult::Of(entry.outputs.View().Materialize());
-			}
+		// A partition without a regionRegex has a default-constructed regex, which matches
+		// nothing - no guard needed.
+		if (std::regex_match(region, entry.region_regex)) {
+			return EvalResult::Of(entry.outputs.View().Materialize());
 		}
 	}
 	if (fallback) {
@@ -660,9 +702,10 @@ bool EvalConditions(JsonView rule, Scope &scope) {
 
 bool EvalRules(JsonView rules, Scope &scope, AwsResolvedEndpoint &result);
 
-bool EvalRule(JsonView rule, Scope scope, AwsResolvedEndpoint &result) {
-	// The scope is copied per rule: condition assignments are visible to this rule's
-	// endpoint/error/subtree but not to its siblings.
+bool EvalRule(JsonView rule, Scope &scope, AwsResolvedEndpoint &result) {
+	// Condition assignments are visible to this rule's endpoint/error/subtree but not to
+	// its siblings: the frame rolls them back when the rule is done.
+	ScopeFrame frame(scope);
 	if (!EvalConditions(rule, scope)) {
 		return false;
 	}
