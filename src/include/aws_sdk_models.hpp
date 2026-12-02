@@ -71,6 +71,8 @@ struct AwsMember {
 	bool json_value = false;
 	//! contextParam: the endpoint-rules parameter this member's value binds to ("" for none)
 	string context_param;
+	//! ec2 protocol: the form-key name ("" -> upper-first locationName, else the member name)
+	string query_name;
 };
 
 struct AwsShape {

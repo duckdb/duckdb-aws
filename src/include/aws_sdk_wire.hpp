@@ -73,9 +73,12 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 //! https://<endpointPrefix>.<region>.<partition dnsSuffix>
 string AwsDefaultEndpoint(const AwsServiceModel &model, const string &region);
 
-//! 'query' protocol: POST /, Action/Version plus the C2J-flattened input as a form-encoded body.
+//! 'query' protocol: POST /, Action/Version plus the C2J-flattened input as a form-encoded
+//! body. ec2_variant switches to the ec2 naming rules: form keys prefer queryName, then the
+//! locationName with its first letter upper-cased, then the member name; lists always
+//! serialize as Key.N with no 'member' infix.
 UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOperation &operation,
-                                     Aws::Utils::Json::JsonView inputs);
+                                     Aws::Utils::Json::JsonView inputs, bool ec2_variant = false);
 
 //! 'rest-xml' protocol: uri/querystring/header members like rest-json, XML payload body,
 //! request checksum where the operation demands one, S3 virtual-host addressing when

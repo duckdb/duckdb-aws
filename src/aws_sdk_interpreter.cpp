@@ -1,6 +1,7 @@
 #include "aws_sdk_interpreter.hpp"
 
 #include "aws_http_client.hpp"
+#include "aws_sdk_cbor.hpp"
 #include "aws_sdk_endpoint_rules.hpp"
 #include "aws_sdk_wire.hpp"
 #include "utils/utils.hpp"
@@ -10,6 +11,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -883,6 +885,25 @@ UnsignedRequest BuildJsonRpcRequest(const AwsServiceModel &model, const AwsOpera
 	return request;
 }
 
+//! smithy-rpc-v2-cbor: POST /service/<targetPrefix>/operation/<Name>, CBOR body.
+UnsignedRequest BuildCborRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+	UnsignedRequest request;
+	request.method = "POST";
+	request.path_parts.emplace_back(PathPartKind::LITERAL,
+	                                "/service/" + model.target_prefix + "/operation/" + operation.name);
+	request.headers.emplace_back("smithy-protocol", "rpc-v2-cbor");
+	request.headers.emplace_back("accept", "application/cbor");
+	// X-Amz-Target is forbidden on this protocol; an operation WITHOUT an input shape sends
+	// no body and no Content-Type, one WITH an input shape always sends a CBOR body (an
+	// empty structure encodes as an empty map).
+	if (!operation.input_shape.empty()) {
+		request.body = AwsCborFromCanonical(model, operation.input_shape, inputs);
+		request.has_body = true;
+		request.headers.emplace_back("content-type", "application/cbor");
+	}
+	return request;
+}
+
 UnsignedRequest BuildProtocolRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
                                      const string &endpoint_url, const string &region) {
 	if (model.protocol == "json") {
@@ -894,11 +915,17 @@ UnsignedRequest BuildProtocolRequest(const AwsServiceModel &model, const AwsOper
 	if (model.protocol == "query") {
 		return BuildAwsQueryRequest(model, operation, inputs);
 	}
+	if (model.protocol == "ec2") {
+		return BuildAwsQueryRequest(model, operation, inputs, /*ec2_variant=*/true);
+	}
 	if (model.protocol == "rest-xml") {
 		return BuildAwsRestXmlRequest(model, operation, inputs, endpoint_url, region);
 	}
+	if (model.protocol == "smithy-rpc-v2-cbor") {
+		return BuildCborRequest(model, operation, inputs);
+	}
 	throw NotImplementedException("protocol '%s' (service '%s') is not supported yet: aws_sdk_call interprets "
-	                              "'json', 'rest-json', 'query' and 'rest-xml'",
+	                              "'json', 'rest-json', 'query', 'ec2', 'rest-xml' and 'smithy-rpc-v2-cbor'",
 	                              model.protocol, model.service_name);
 }
 
@@ -1615,6 +1642,21 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	};
 
 	AwsRawHttpResponse response;
+	// Error bodies arrive in the protocol's own encoding; CBOR ones are decoded to JSON text
+	// first so the shared error-field extraction (__type / message) applies.
+	auto parse_error_info = [&](const AwsRawHttpResponse &raw, AwsCallStatus &into) {
+		if (model.protocol == "smithy-rpc-v2-cbor" && !raw.body.empty()) {
+			try {
+				auto decoded = AwsCborToJson(raw.body);
+				AwsRawHttpResponse translated = raw;
+				translated.body = FromAws(decoded.View().WriteCompact());
+				ParseErrorInfo(translated, into);
+				return;
+			} catch (std::exception &) { // fall through to the raw body
+			}
+		}
+		ParseErrorInfo(raw, into);
+	};
 	idx_t attempt = 0;
 	while (true) {
 		attempt++;
@@ -1632,7 +1674,7 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		}
 		status.error_code.clear();
 		status.error_message.clear();
-		ParseErrorInfo(response, status);
+		parse_error_info(response, status);
 		if (!IsRetryable(response, status.error_code)) {
 			break;
 		}
@@ -1663,7 +1705,7 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	status.http_status = response.status;
 	if (response.status >= 300) {
 		status.ok = false;
-		ParseErrorInfo(response, status);
+		parse_error_info(response, status);
 		if (status.error_code.empty()) {
 			status.error_code = "HTTP" + std::to_string(response.status);
 		}
@@ -1673,7 +1715,16 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	status.ok = true;
 	if (response.body.empty()) {
 		result.body = JsonValue(Aws::String("{}"));
-	} else if (model.protocol == "query" || model.protocol == "rest-xml") {
+	} else if (model.protocol == "smithy-rpc-v2-cbor") {
+		// CBOR decodes straight into the canonical tree (map keys are member names).
+		try {
+			result.body = AwsCborToJson(response.body);
+		} catch (std::exception &ex) {
+			status.ok = false;
+			status.error_code = "SerializationError";
+			status.error_message = string("could not parse the response body as CBOR: ") + ex.what();
+		}
+	} else if (model.protocol == "query" || model.protocol == "rest-xml" || model.protocol == "ec2") {
 		// The XML protocols: the canonical JSON tree comes from the model-driven conversion.
 		// It also feeds VARIANT mode - XML has no faithful model-free JSON rendering (a
 		// single-element list is indistinguishable from a nested object), so unlike the JSON
@@ -1699,6 +1750,88 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		}
 	}
 	return result;
+}
+
+JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t status,
+                              const case_insensitive_map_t<string> &headers, const string &body,
+                              const string &models_path) {
+	auto resolved_op = ResolveAwsSdkOp(context, op, models_path); // the trait gate applies here too
+	auto &model = *resolved_op.model;
+	auto &operation = *resolved_op.operation;
+	JsonValue reply;
+
+	if (status >= 300) {
+		AwsRawHttpResponse response;
+		response.request_made = true;
+		response.status = status;
+		response.headers = headers;
+		response.body = body;
+		if (model.protocol == "smithy-rpc-v2-cbor" && !body.empty()) {
+			try {
+				response.body = FromAws(AwsCborToJson(body).View().WriteCompact());
+			} catch (std::exception &) { // keep the raw body
+			}
+		}
+		AwsCallStatus call_status;
+		ParseErrorInfo(response, call_status);
+		reply.WithString("error_code", ToAws(call_status.error_code.empty() ? "HTTP" + std::to_string(status)
+		                                                                    : call_status.error_code));
+		reply.WithString("error_message", ToAws(call_status.error_message));
+		return reply;
+	}
+
+	JsonValue tree;
+	if (body.empty()) {
+		tree = JsonValue(Aws::String("{}"));
+	} else if (model.protocol == "smithy-rpc-v2-cbor") {
+		tree = AwsCborToJson(body);
+	} else if (model.protocol == "query" || model.protocol == "rest-xml" || model.protocol == "ec2") {
+		tree = AwsXmlResponseToJson(model, operation, body);
+	} else {
+		tree = JsonValue(ToAws(body));
+		if (!tree.WasParseSuccessful()) {
+			throw InvalidInputException("could not parse the response body as JSON");
+		}
+		if (!operation.output_shape.empty()) {
+			tree = AwsJsonBodyToCanonical(model, operation.output_shape, tree.View());
+		}
+	}
+
+	// Non-body output members, like PageToValue fills them for Execute.
+	if (!operation.output_shape.empty()) {
+		auto &output_shape = model.RequireShape(operation.output_shape);
+		for (auto &member : output_shape.members) {
+			if (member.location == "header") {
+				auto it = headers.find(member.location_name);
+				if (it != headers.end()) {
+					if (member.json_value) {
+						tree.WithObject(ToAws(member.name),
+						                JsonValue().AsString(ToAws(Blob::FromBase64(string_t(it->second)))));
+					} else {
+						tree.WithString(ToAws(member.name), ToAws(it->second));
+					}
+				}
+			} else if (member.location == "headers") {
+				JsonValue map;
+				map.AsObject(JsonValue());
+				bool any = false;
+				for (auto &header : headers) {
+					if (StringUtil::CIEquals(header.first.substr(0, member.location_name.size()),
+					                         member.location_name)) {
+						map.WithString(ToAws(header.first.substr(member.location_name.size())), ToAws(header.second));
+						any = true;
+					}
+				}
+				if (any) {
+					tree.WithObject(ToAws(member.name), map);
+				}
+			} else if (member.location == "statusCode") {
+				tree.WithInteger(ToAws(member.name), status);
+			}
+		}
+	}
+	reply.WithObject("output", tree);
+	return reply;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1729,7 +1862,13 @@ Value AwsCallRequestValue(const AwsSdkSignedRequest &request) {
 	children.emplace_back("url", Value(request.url));
 	children.emplace_back("headers",
 	                      Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)));
-	children.emplace_back("body", Value(request.body));
+	// A binary body (CBOR) cannot live in a VARCHAR; expose it as base64 (the Content-Type
+	// header tells readers which bodies are encoded this way).
+	if (Utf8Proc::IsValid(request.body.data(), request.body.size())) {
+		children.emplace_back("body", Value(request.body));
+	} else {
+		children.emplace_back("body", Value(Blob::ToBase64(string_t(request.body))));
+	}
 	return Value::STRUCT(std::move(children));
 }
 

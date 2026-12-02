@@ -283,6 +283,9 @@ AwsShape ParseShape(const string &name, JsonView def) {
 						member.context_param = FromAws(context.GetString("name"));
 					}
 				}
+				if (entry.second.KeyExists("queryName")) {
+					member.query_name = FromAws(entry.second.GetString("queryName"));
+				}
 				member.idempotency_token =
 				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
 				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
@@ -578,6 +581,22 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	};
 	model->api_version = get_meta("apiVersion");
 	model->protocol = get_meta("protocol");
+	if (metadata.KeyExists("protocols") && metadata.GetObject("protocols").IsListType()) {
+		// Dual-protocol services: resolve by botocore's priority order, so the interpreter
+		// speaks what botocore (and the current AWS SDKs) would speak.
+		static const char *const priority[] = {"json", "rest-json", "rest-xml", "smithy-rpc-v2-cbor", "query", "ec2"};
+		auto protocols = metadata.GetArray("protocols");
+		set<string> advertised;
+		for (size_t i = 0; i < protocols.GetLength(); i++) {
+			advertised.insert(FromAws(protocols[i].AsString()));
+		}
+		for (auto candidate : priority) {
+			if (advertised.count(candidate)) {
+				model->protocol = candidate;
+				break;
+			}
+		}
+	}
 	model->json_version = get_meta("jsonVersion");
 	model->target_prefix = get_meta("targetPrefix");
 	model->endpoint_prefix = get_meta("endpointPrefix");

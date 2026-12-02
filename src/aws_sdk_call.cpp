@@ -8,6 +8,8 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/function_set.hpp"
@@ -405,7 +407,12 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 				headers_json.WithString(ToAws(header.first), ToAws(header.second));
 			}
 			request_json.WithObject("headers", headers_json);
-			request_json.WithString("body", ToAws(call.request.body));
+			// Binary (CBOR) bodies are base64 in the JSON tree, like the columns form.
+			if (Utf8Proc::IsValid(call.request.body.data(), call.request.body.size())) {
+				request_json.WithString("body", ToAws(call.request.body));
+			} else {
+				request_json.WithString("body", ToAws(Blob::ToBase64(string_t(call.request.body))));
+			}
 			tree.WithObject("call_request", request_json);
 		} else {
 			if (call.status.ok) {
@@ -463,6 +470,49 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 			reply = JsonValue();
 			reply.WithString("error", ToAws(error.RawMessage()));
 		}
+		result.SetValue(i, Value(FromAws(reply.View().WriteCompact())));
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// aws_sdk_parse_response: the response path as a scalar (the protocol vectors'
+// output direction, and offline response debugging)
+//===--------------------------------------------------------------------===//
+
+void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto count = args.size();
+	for (idx_t i = 0; i < count; i++) {
+		auto op = args.data[0].GetValue(i);
+		auto status = args.data[1].GetValue(i);
+		auto headers_json = args.data[2].GetValue(i);
+		auto body = args.data[3].GetValue(i);
+		auto body_is_base64 = args.data[4].GetValue(i);
+		auto models_path = args.ColumnCount() > 5 ? args.data[5].GetValue(i) : Value();
+		if (op.IsNull() || status.IsNull()) {
+			result.SetValue(i, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		case_insensitive_map_t<string> headers;
+		if (!headers_json.IsNull()) {
+			JsonValue parsed(ToAws(StringValue::Get(headers_json)));
+			if (!parsed.WasParseSuccessful()) {
+				throw InvalidInputException("aws_sdk_parse_response: headers must be a JSON object");
+			}
+			for (const auto &entry : parsed.View().GetAllObjects()) {
+				headers[FromAws(entry.first)] = FromAws(entry.second.AsString());
+			}
+		}
+		string body_text;
+		if (!body.IsNull()) {
+			body_text = StringValue::Get(body);
+			if (!body_is_base64.IsNull() && BooleanValue::Get(body_is_base64)) {
+				body_text = Blob::FromBase64(string_t(body_text));
+			}
+		}
+		auto reply = AwsSdkParseResponse(context, StringValue::Get(op),
+		                                 status.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>(), headers,
+		                                 body_text, models_path.IsNull() ? string() : StringValue::Get(models_path));
 		result.SetValue(i, Value(FromAws(reply.View().WriteCompact())));
 	}
 }
@@ -540,6 +590,21 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	variant_set.AddFunction(two_args);
 	variant_set.AddFunction(three_args);
 	loader.RegisterFunction(variant_set);
+
+	ScalarFunctionSet parse_set("aws_sdk_parse_response");
+	ScalarFunction parse_five(
+	    "aws_sdk_parse_response",
+	    {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
+	    LogicalType::VARCHAR, ParseResponseExec);
+	ScalarFunction parse_six("aws_sdk_parse_response",
+	                         {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                          LogicalType::BOOLEAN, LogicalType::VARCHAR},
+	                         LogicalType::VARCHAR, ParseResponseExec);
+	parse_five.SetFallible();
+	parse_six.SetFallible();
+	parse_set.AddFunction(parse_five);
+	parse_set.AddFunction(parse_six);
+	loader.RegisterFunction(parse_set);
 
 	ScalarFunctionSet resolve_set("aws_sdk_resolve_endpoint");
 	ScalarFunction resolve_two("aws_sdk_resolve_endpoint", {LogicalType::VARCHAR, LogicalType::VARCHAR},

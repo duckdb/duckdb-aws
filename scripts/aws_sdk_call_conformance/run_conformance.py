@@ -155,11 +155,18 @@ def main():
             if record.get("verdict") is None:
                 result = duckdb_results.get(op_name, {"error": "(missing)", "kind": "error"})
                 if "request" in result:
+                    actual_headers = result["request"].get("headers", {})
+                    actual_body = result["request"].get("body", "")
+                    content_type = next((v for k, v in actual_headers.items() if k.lower() == "content-type"), "")
+                    if "cbor" in content_type.lower() and actual_body:
+                        # Binary bodies are base64 in call_request.body.
+                        import base64 as _b64
+                        actual_body = _b64.b64decode(actual_body)
                     diffs = compare_requests(expected, {
                         "method": result["request"]["method"],
                         "url": result["request"]["url"],
-                        "headers": result["request"].get("headers", {}),
-                        "body": result["request"].get("body", ""),
+                        "headers": actual_headers,
+                        "body": actual_body,
                     })
                     if not diffs:
                         record["verdict"] = "PASS"

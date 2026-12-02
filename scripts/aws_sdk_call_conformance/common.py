@@ -25,7 +25,7 @@ RECURSION_CAP = 3
 
 # botocore's protocol resolution order (botocore.PRIORITY_ORDERED_SUPPORTED_PROTOCOLS):
 # when metadata carries a "protocols" list, the first supported one wins.
-PROTOCOL_PRIORITY = ["smithy-rpc-v2-cbor", "json", "rest-json", "rest-xml", "query", "ec2"]
+PROTOCOL_PRIORITY = ["json", "rest-json", "rest-xml", "smithy-rpc-v2-cbor", "query", "ec2"]
 
 # Headers that depend on signing, the transport, or the SDK build - not on the model.
 VOLATILE_HEADERS = {

@@ -59,6 +59,15 @@ string ResolveAwsSdkEndpointOverride(const AwsServiceModel &model, const AwsCall
 void ApplyAwsInputCustomizations(const AwsServiceModel &model, const AwsOperation &operation,
                                  Aws::Utils::Json::JsonValue &inputs);
 
+//! Parse-only entry (the protocol conformance vectors, and response debugging): interpret a
+//! response the way Execute would - the operation's protocol decides how `body` becomes the
+//! canonical output tree; header-, headers- and statusCode-located output members are
+//! injected from `headers`/`status`. Success returns {"output": tree}; an error status
+//! returns {"error_code", "error_message"} the way call_status would report them.
+Aws::Utils::Json::JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t status,
+                                                const case_insensitive_map_t<string> &headers, const string &body,
+                                                const string &models_path);
+
 //! One finished HTTP exchange: the status fields plus the parsed body and response headers.
 struct AwsSdkCallResult {
 	AwsCallStatus status;

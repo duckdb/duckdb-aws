@@ -49,6 +49,7 @@ member:location:headers
 member:location:querystring
 member:location:uri
 member:locationName
+member:queryName
 member:xmlNamespace:payload
 op:auth:smithy.api#noAuth
 op:authtype:none
@@ -72,7 +73,6 @@ op:operationContextParams
 op:readonly
 op:staticContextParams
 out:member:location:statusCode
-out:member:queryName
 out:member:timestampFormat:iso8601
 out:shape:locationName
 out:shape:timestampFormat:iso8601

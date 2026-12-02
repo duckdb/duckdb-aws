@@ -40,8 +40,22 @@ Aws::String ToAws(const string &s) {
 // and the SDK's generated query clients implement)
 //===--------------------------------------------------------------------===//
 
+//! The ec2 protocol's form-key for a member: queryName, else locationName with its first
+//! letter upper-cased, else the member name.
+string Ec2QueryKey(const AwsMember &member) {
+	if (!member.query_name.empty()) {
+		return member.query_name;
+	}
+	auto name = member.location_name; // defaults to the member name
+	if (!name.empty()) {
+		name[0] = StringUtil::CharacterToUpper(name[0]);
+	}
+	return name;
+}
+
 void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, JsonView node, const string &prefix,
-                        vector<pair<string, string>> &params, const string &member_format = string()) {
+                        vector<pair<string, string>> &params, bool ec2_variant,
+                        const string &member_format = string()) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
@@ -50,8 +64,10 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
 				continue;
 			}
-			auto child_prefix = prefix.empty() ? member.location_name : prefix + "." + member.location_name;
-			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params, member.timestamp_format);
+			auto wire_name = ec2_variant ? Ec2QueryKey(member) : member.location_name;
+			auto child_prefix = prefix.empty() ? wire_name : prefix + "." + wire_name;
+			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params, ec2_variant,
+			                   member.timestamp_format);
 		}
 		break;
 	}
@@ -63,7 +79,10 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 			break;
 		}
 		string list_prefix;
-		if (shape.flattened) {
+		if (ec2_variant) {
+			// ec2 lists always serialize as Key.N - no 'member' infix, flattened or not.
+			list_prefix = prefix;
+		} else if (shape.flattened) {
 			// Flattened: entries hang off the parent; a locationName on the list's member
 			// replaces the last path segment.
 			list_prefix = prefix;
@@ -78,7 +97,7 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 		}
 		for (size_t i = 0; i < array.GetLength(); i++) {
 			SerializeQueryNode(model, shape.list_member_shape, array[i], list_prefix + "." + std::to_string(i + 1),
-			                   params);
+			                   params, ec2_variant);
 		}
 		break;
 	}
@@ -90,7 +109,8 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 		for (const auto &entry : node.GetAllObjects()) {
 			auto base = full_prefix + "." + std::to_string(i++);
 			params.emplace_back(base + "." + key_name, FromAws(entry.first));
-			SerializeQueryNode(model, shape.map_value_shape, entry.second, base + "." + value_name, params);
+			SerializeQueryNode(model, shape.map_value_shape, entry.second, base + "." + value_name, params,
+			                   ec2_variant);
 		}
 		break;
 	}
@@ -311,7 +331,8 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 // Public entry points (aws_sdk_wire.hpp)
 //===--------------------------------------------------------------------===//
 
-UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
+UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
+                                     bool ec2_variant) {
 	UnsignedRequest request;
 	request.method = operation.http_method.empty() ? "POST" : operation.http_method;
 	// Legacy query models ("?Operation=CancelJob" on importexport) carry a query string in
@@ -326,7 +347,7 @@ UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOper
 	vector<pair<string, string>> params;
 	params.emplace_back("Action", operation.name);
 	if (!operation.input_shape.empty()) {
-		SerializeQueryNode(model, operation.input_shape, inputs, string(), params);
+		SerializeQueryNode(model, operation.input_shape, inputs, string(), params, ec2_variant);
 	}
 	params.emplace_back("Version", model.api_version);
 
@@ -547,6 +568,16 @@ bool ParseAwsXmlErrorBody(const string &body, string &code, string &message, str
 		// S3's rest-xml: <Error><Code/><Message/><RequestId/></Error>
 		error = root.get();
 		request_id = root->ChildText("RequestId");
+	} else if (root->name == "Response") {
+		// The ec2 protocol: <Response><Errors><Error><Code/><Message/></Error></Errors><RequestID/>
+		auto errors = root->Child("Errors");
+		if (errors) {
+			error = errors->Child("Error");
+		}
+		request_id = root->ChildText("RequestID");
+		if (request_id.empty()) {
+			request_id = root->ChildText("RequestId");
+		}
 	}
 	if (!error) {
 		return false;

@@ -110,7 +110,7 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "in:member:hostLabel",            // fills the operation's endpoint.hostPrefix labels
     "in:member:idempotencyToken",     // auto-filled UUID when absent (fixed under dry_run)
     "out:member:location:statusCode", // filled from the HTTP status
-    "out:member:queryName",           // an input-only trait; no effect on responses
+    "member:queryName",               // the ec2 protocol's form-key name; inert elsewhere
     "out:shape:locationName",         // response parsing matches member names; inert
     // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
     "op:operationContextParams", // endpoint-rules parameter binding
@@ -121,7 +121,7 @@ const char *const IMPLEMENTED_TRAITS[] = {
 //! (token, protocol) pair is decided here; nullopt-style fallthrough returns `decided=false`.
 bool ProtocolConditional(const string &token, const string &protocol, bool &implemented) {
 	bool xml_requests = protocol == "rest-xml";
-	bool xml_responses = protocol == "rest-xml" || protocol == "query";
+	bool xml_responses = protocol == "rest-xml" || protocol == "query" || protocol == "ec2";
 	// Flattened XML maps: the XML reader/writer refuse them; the query form-encoder and the
 	// JSON protocols (where the trait has no wire meaning) handle them.
 	if (token == "in:shape:flattenedMap") {
