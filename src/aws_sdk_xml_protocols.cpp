@@ -306,7 +306,7 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 		// flattened XML map; refuse loudly (the request serializer does the same for XML maps)
 		// rather than drop data for a user-supplied aws_sdk_models_path service.
 		if (shape.flattened) {
-			throw NotImplementedException("rest-xml response parsing of a flattened XML map ('%s') is not supported",
+			throw NotImplementedException("XML response parsing of a flattened XML map ('%s') is not supported",
 			                              shape.name);
 		}
 		JsonValue result;
@@ -325,7 +325,7 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 	}
 	case AwsShapeType::LIST:
 		// Reached only when a list element is itself a list; C2J does not produce this.
-		throw NotImplementedException("rest-xml response parsing of a nested bare list ('%s') is not supported",
+		throw NotImplementedException("XML response parsing of a nested bare list ('%s') is not supported",
 		                              shape.name);
 	default:
 		return XmlScalarToJson(shape, node.text);
