@@ -64,19 +64,21 @@ SELECT lower(call_request.headers['content-type']),
 FROM aws_sdk_call('rds describe-db-instances', inputs := {DBInstanceIdentifier: 'db1'},
                   options := {dry_run: true, region: 'eu-central-1', endpoint: 'https://rds.eu-central-1.amazonaws.com'});
 ----
-application/x-www-form-urlencoded	true
+application/x-www-form-urlencoded; charset=utf-8	true
 
 # rest-xml: the XML payload body (xmlNamespace, model-order members, wrapped TagSet list),
-# S3's always-present content type, the bare '?tagging' subresource key, the
-# crc64nvme request checksum of checksum-required operations, and virtual-host
-# addressing on the model's default endpoint.
-query IIII
-SELECT call_request.method, call_request.url, call_request.body, call_request.headers['x-amz-checksum-crc64nvme']
+# the bare '?tagging' subresource key, the CRC32 request checksum of checksum-required
+# operations (announced through x-amz-sdk-checksum-algorithm, exactly like botocore), and
+# virtual-host addressing on the model's default endpoint. No default Content-Type:
+# botocore's rest-xml serializer sends none.
+query IIIII
+SELECT call_request.method, call_request.url, call_request.body,
+       call_request.headers['x-amz-checksum-crc32'], call_request.headers['x-amz-sdk-checksum-algorithm']
 FROM aws_sdk_call('s3 put-bucket-tagging',
                   inputs := {Bucket: 'my-bucket', Tagging: {TagSet: [{Key: 'team', Value: 'data'}]}},
                   options := {dry_run: true, region: 'us-east-1'});
 ----
-PUT	https://my-bucket.s3.us-east-1.amazonaws.com?tagging	<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>	oeojE6gV+GA=
+PUT	https://my-bucket.s3.us-east-1.amazonaws.com?tagging	<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><TagSet><Tag><Key>team</Key><Value>data</Value></Tag></TagSet></Tagging>	2KmdEA==	CRC32
 
 # rest-xml flattened request lists: Delete.Objects serializes as repeated <Object> elements.
 query II

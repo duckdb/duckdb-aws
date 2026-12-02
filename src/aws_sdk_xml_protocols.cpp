@@ -335,7 +335,7 @@ UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOper
 	}
 	request.body = std::move(body);
 	request.has_body = true;
-	request.headers.emplace_back("content-type", "application/x-www-form-urlencoded");
+	request.headers.emplace_back("content-type", "application/x-www-form-urlencoded; charset=utf-8");
 	return request;
 }
 
@@ -370,7 +370,8 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 		if (inputs.KeyExists("Bucket") && inputs.GetObject("Bucket").IsString()) {
 			auto bucket = FromAws(inputs.GetObject("Bucket").AsString());
 			if (DnsCompatibleBucketName(bucket)) {
-				request.host_prefix = bucket;
+				// host_prefix is the literal text spliced in front of the endpoint host.
+				request.host_prefix = bucket + ".";
 				uri_template = uri_template.substr(strlen("/{Bucket}"));
 				if (uri_template.empty()) {
 					uri_template = "/";
@@ -406,37 +407,15 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 				continue;
 			}
 			if (member.location == "querystring") {
-				if (!present) {
-					continue;
-				}
-				auto node = inputs.GetObject(key);
-				if (node.IsListType()) {
-					auto array = node.AsArray();
-					for (size_t i = 0; i < array.GetLength(); i++) {
-						request.query.emplace_back(
-						    member.location_name,
-						    AwsJsonScalarToText(array[i], model.RequireShape(member_shape.list_member_shape),
-						                        "querystring"));
-					}
-				} else if (node.IsObject() && member_shape.type == AwsShapeType::MAP) {
-					for (const auto &entry : node.GetAllObjects()) {
-						request.query.emplace_back(FromAws(entry.first),
-						                           AwsJsonScalarToText(entry.second,
-						                                               model.RequireShape(member_shape.map_value_shape),
-						                                               "querystring"));
-					}
-				} else {
-					request.query.emplace_back(
-					    member.location_name,
-					    AwsJsonScalarToText(node, member_shape, "querystring", member.timestamp_format));
+				if (present) {
+					AwsAppendQueryMember(model, member, member_shape, inputs.GetObject(key), request.query);
 				}
 				continue;
 			}
 			if (member.location == "header") {
 				if (present) {
-					request.headers.emplace_back(
-					    member.location_name,
-					    AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header", member.timestamp_format));
+					request.headers.emplace_back(member.location_name,
+					                             AwsHeaderValue(model, member, member_shape, inputs.GetObject(key)));
 				}
 				continue;
 			}
@@ -487,15 +466,9 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 		}
 	}
 
-	// The SDK's rest-xml clients send Content-Type on every request, body or not.
-	request.headers.emplace_back("content-type", "application/xml");
-	if (request.has_body) {
-		if (operation.checksum_required) {
-			// What the AWS SDK (1.11.820) computes for checksum-required operations when the
-			// caller picked no algorithm: CRC-64/NVMe of the payload, base64, in this header.
-			request.headers.emplace_back("x-amz-checksum-crc64nvme", AwsCrc64NvmeBase64(request.body));
-		}
-	}
+	// No default Content-Type: botocore's rest-xml serializer adds none (a modelled
+	// ContentType header member provides one when the caller sets it). Request checksums
+	// are added protocol-independently by BuildUnsignedRequest.
 	if (request.has_body && request.method != "POST" && request.method != "PUT") {
 		// Same transport + SigV4 constraint the rest-json serializer documents.
 		throw NotImplementedException(
