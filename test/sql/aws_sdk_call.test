@@ -308,13 +308,14 @@ FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, retr
 ----
 duration out of range
 
-# Unsupported wire features are loud NotImplemented errors, not misleading transport-error
-# rows: PATCH (DuckDB's HTTP layer has no PATCH verb) ...
+# Unsupported wire features are loud NotImplemented errors at bind time (the trait gate,
+# test/sql/aws_sdk_trait_gate.test), not misleading transport-error rows: PATCH (DuckDB's
+# HTTP layer has no PATCH verb) ...
 statement error
 FROM aws_sdk_call('testsvc patch-thing', inputs := {name: 'x'},
                   options := {models_path: 'test/data/aws_models', dry_run: true});
 ----
-HTTP PATCH
+op:http.method:PATCH
 
 # ... and a modelled body on a method the transport sends without one (the signature would
 # cover a payload that never goes on the wire).

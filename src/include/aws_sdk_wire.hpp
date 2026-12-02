@@ -34,8 +34,18 @@ struct UnsignedRequest {
 };
 
 //! Serialize one canonical-JSON scalar for a uri/querystring/header slot or a form value.
-//! `where` picks the timestamp format (RFC822 in headers, ISO8601 elsewhere).
-string AwsJsonScalarToText(Aws::Utils::Json::JsonView node, const AwsShape &shape, const char *where);
+//! Timestamps follow `format_override` (the member's timestampFormat), else the shape's
+//! timestampFormat, else the location default `where` implies (RFC822 in headers, ISO8601
+//! elsewhere).
+string AwsJsonScalarToText(Aws::Utils::Json::JsonView node, const AwsShape &shape, const char *where,
+                           const string &format_override = string());
+
+//! json/rest-json bodies carry timestamps as epoch-second numbers unless an explicit
+//! timestampFormat demands a string rendering; this walks the canonical tree alongside the
+//! shape and rewrites every such timestamp.
+Aws::Utils::Json::JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const string &shape_name,
+                                                           Aws::Utils::Json::JsonView node,
+                                                           const string &member_format = string());
 
 //! Split a requestUri template into literal parts and {label} / {label+} placeholder values.
 void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape, Aws::Utils::Json::JsonView inputs,

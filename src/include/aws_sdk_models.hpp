@@ -59,6 +59,9 @@ struct AwsMember {
 	string location_name;
 	//! rest-xml: the xmlns URI the member's XML element declares ("" for none)
 	string xml_namespace;
+	//! Member-level timestampFormat override ("" for none; shape-level and the location
+	//! default apply in that order after it)
+	string timestamp_format;
 	bool required = false;
 };
 
@@ -94,6 +97,10 @@ struct AwsShape {
 	//! map (query): the wire names of one entry's key/value; "" means "key"/"value"
 	string map_key_location_name;
 	string map_value_location_name;
+	//! Trait-gate tokens: every C2J key this shape (and its immediate member entries) carries
+	//! beyond the structural skeleton, in the gate's token syntax (aws_sdk_trait_gate.cpp).
+	//! The gate walks an operation's shapes and refuses anything not in the implemented set.
+	vector<string> gate_tokens;
 };
 
 struct AwsPaginator {
@@ -118,6 +125,9 @@ struct AwsOperation {
 	//! The operation requires a request checksum (httpChecksumRequired, or
 	//! httpChecksum.requestChecksumRequired); S3's Put/DeleteObjects ops carry this
 	bool checksum_required = false;
+	//! Trait-gate tokens: operation-level C2J keys beyond the structural skeleton
+	//! (aws_sdk_trait_gate.cpp), e.g. "op:endpoint.hostPrefix", "op:http.method:PATCH".
+	vector<string> gate_tokens;
 };
 
 class AwsServiceModel {
@@ -159,5 +169,23 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 
 //! The DNS suffix for a region, from the baked partitions.json ("amazonaws.com", "amazonaws.com.cn", ...).
 string AwsDnsSuffixForRegion(const string &region);
+
+//===--------------------------------------------------------------------===//
+// The trait gate (aws_sdk_trait_gate.cpp)
+//
+// A C2J model can carry traits the interpreter does not implement; serializing such an
+// operation best-effort would put a silently non-conformant request on the wire. The gate
+// walks an operation's input/output shapes transitively, collects every model key beyond
+// the structural skeleton as a token, and refuses the operation up front (bind time; dry_run
+// is not a bypass) unless every token is in the single implemented-set table.
+//===--------------------------------------------------------------------===//
+
+//! The implemented-set table, sorted: for the introspection function and tests.
+const vector<string> &AwsSdkImplementedTraits();
+//! All gate tokens an operation's model carries ("op:" level plus "in:"/"out:"-prefixed
+//! shape and member tokens of the input/output shape trees), sorted and de-duplicated.
+vector<string> AwsSdkCollectOpTraits(const AwsServiceModel &model, const AwsOperation &operation);
+//! Throws NotImplementedException naming the operation and every unimplemented trait.
+void CheckAwsSdkTraitGate(const AwsServiceModel &model, const AwsOperation &operation);
 
 } // namespace duckdb

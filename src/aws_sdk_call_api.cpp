@@ -95,6 +95,9 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 	D_ASSERT(op.model && op.operation);
 	auto &model = *op.model;
 	auto &operation = *op.operation;
+	// Resolve() already gated; this entry takes a caller-resolved op, so gate again here -
+	// no path may serialize an operation whose model traits are not implemented.
+	CheckAwsSdkTraitGate(model, operation);
 	AwsInstanceBinding aws_binding(db);
 
 	auto endpoint = ResolveAwsSdkEndpoint(model, options, region);

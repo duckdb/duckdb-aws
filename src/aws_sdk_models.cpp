@@ -94,6 +94,105 @@ AwsShapeType ParseShapeType(const string &type, const string &shape_name) {
 	throw NotImplementedException("AWS model shape '%s' has unsupported type '%s'", shape_name, type);
 }
 
+//! Gate-token collection (see aws_sdk_trait_gate.cpp): every key beyond the structural
+//! skeleton becomes a token; a few keys carry their value so the gate can discriminate
+//! (location, timestampFormat, authtype). Keys documentation-stripping removes from baked
+//! models still appear in raw botocore directories, so they are skeleton here.
+bool IsStructuralShapeKey(const string &key) {
+	static const char *const keys[] = {"type",  "members", "required",    "member",       "key",
+	                                   "value", "payload", "memberOrder", "documentation"};
+	for (auto k : keys) {
+		if (key == k) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CollectMemberGateTokens(JsonView member_def, const string &member_name, const string &payload_name,
+                             set<string> &tokens) {
+	for (const auto &entry : member_def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (key == "shape" || key == "documentation") {
+			continue;
+		}
+		if (key == "location") {
+			tokens.insert("member:location:" + FromAws(entry.second.AsString()));
+		} else if (key == "timestampFormat") {
+			tokens.insert("member:timestampFormat:" + FromAws(entry.second.AsString()));
+		} else if (key == "xmlNamespace" && !member_name.empty() && member_name == payload_name) {
+			// The xmlns of a payload root element is implemented; distinguish it from a
+			// namespace on a nested member, which the XML writer does not emit yet.
+			tokens.insert("member:xmlNamespace:payload");
+		} else {
+			tokens.insert("member:" + key);
+		}
+	}
+}
+
+void CollectShapeGateTokens(AwsShape &shape, JsonView def) {
+	set<string> tokens;
+	for (const auto &entry : def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (IsStructuralShapeKey(key)) {
+			continue;
+		}
+		if (key == "timestampFormat") {
+			tokens.insert("shape:timestampFormat:" + FromAws(entry.second.AsString()));
+		} else if (key == "flattened" && shape.type == AwsShapeType::MAP) {
+			// Flattened lists and flattened maps have different implementation status.
+			tokens.insert("shape:flattenedMap");
+		} else {
+			tokens.insert("shape:" + key);
+		}
+	}
+	if (def.KeyExists("members")) {
+		for (const auto &entry : def.GetObject("members").GetAllObjects()) {
+			CollectMemberGateTokens(entry.second, FromAws(entry.first), shape.payload, tokens);
+		}
+	}
+	for (auto key : {"member", "key", "value"}) {
+		if (def.KeyExists(key) && def.GetObject(key).IsObject()) {
+			CollectMemberGateTokens(def.GetObject(key), string(), shape.payload, tokens);
+		}
+	}
+	shape.gate_tokens.assign(tokens.begin(), tokens.end());
+}
+
+void CollectOperationGateTokens(AwsOperation &op, JsonView def) {
+	set<string> tokens;
+	for (const auto &entry : def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (key == "name" || key == "input" || key == "output" || key == "errors" || key == "documentation" ||
+		    key == "documentationUrl" || key == "examples" || key == "smoke") {
+			continue;
+		}
+		if (key == "http") {
+			continue; // method token below; requestUri/responseCode are skeleton
+		}
+		if (key == "httpChecksum" && entry.second.IsObject()) {
+			for (const auto &sub : entry.second.GetAllObjects()) {
+				tokens.insert("op:httpChecksum." + FromAws(sub.first));
+			}
+		} else if (key == "endpoint" && entry.second.IsObject()) {
+			for (const auto &sub : entry.second.GetAllObjects()) {
+				tokens.insert("op:endpoint." + FromAws(sub.first));
+			}
+		} else if (key == "authtype") {
+			tokens.insert("op:authtype:" + FromAws(entry.second.AsString()));
+		} else if (key == "auth" && entry.second.IsListType()) {
+			auto values = entry.second.AsArray();
+			for (size_t i = 0; i < values.GetLength(); i++) {
+				tokens.insert("op:auth:" + FromAws(values[i].AsString()));
+			}
+		} else {
+			tokens.insert("op:" + key);
+		}
+	}
+	tokens.insert("op:http.method:" + op.http_method);
+	op.gate_tokens.assign(tokens.begin(), tokens.end());
+}
+
 AwsShape ParseShape(const string &name, JsonView def) {
 	AwsShape shape;
 	shape.name = name;
@@ -152,6 +251,9 @@ AwsShape ParseShape(const string &name, JsonView def) {
 						member.xml_namespace = FromAws(ns.AsString());
 					}
 				}
+				if (entry.second.KeyExists("timestampFormat")) {
+					member.timestamp_format = FromAws(entry.second.GetString("timestampFormat"));
+				}
 				member.required = required.count(member.name) > 0;
 				shape.members.push_back(std::move(member));
 			}
@@ -196,6 +298,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	default:
 		break;
 	}
+	CollectShapeGateTokens(shape, def);
 	return shape;
 }
 
@@ -291,6 +394,7 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 				op.checksum_required = true;
 			}
 		}
+		CollectOperationGateTokens(op, def);
 		model->operations[op.name] = std::move(op);
 	}
 	if (!paginators_json.empty()) {

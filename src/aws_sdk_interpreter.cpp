@@ -399,7 +399,7 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 // query / rest-xml protocols live in aws_sdk_xml_protocols.cpp)
 //===--------------------------------------------------------------------===//
 
-string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *where) {
+string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *where, const string &format_override) {
 	if (node.IsString()) {
 		return FromAws(node.AsString());
 	}
@@ -407,9 +407,25 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 		return node.AsBool() ? "true" : "false";
 	}
 	if (shape.type == AwsShapeType::TIMESTAMP) {
-		Aws::Utils::DateTime dt(node.AsDouble());
-		return FromAws(dt.ToGmtString(StringUtil::CIEquals(where, "header") ? Aws::Utils::DateFormat::RFC822
-		                                                                    : Aws::Utils::DateFormat::ISO_8601));
+		// Effective format: the member's timestampFormat, the shape's, then the location default.
+		auto format = format_override.empty() ? shape.timestamp_format : format_override;
+		if (format.empty()) {
+			format = StringUtil::CIEquals(where, "header") ? "rfc822" : "iso8601";
+		}
+		auto epoch_seconds = node.AsDouble();
+		if (format == "unixTimestamp") {
+			// botocore truncates to whole seconds (int(calendar.timegm(...))).
+			return std::to_string(static_cast<int64_t>(epoch_seconds));
+		}
+		Aws::Utils::DateTime dt(epoch_seconds);
+		if (format == "rfc822") {
+			return FromAws(dt.ToGmtString(Aws::Utils::DateFormat::RFC822));
+		}
+		if (format == "iso8601") {
+			return FromAws(dt.ToGmtString(Aws::Utils::DateFormat::ISO_8601));
+		}
+		// The trait gate refuses unknown timestampFormat values before serialization.
+		throw NotImplementedException("timestampFormat '%s' of '%s' is not supported", format, shape.name);
 	}
 	if (node.IsIntegerType()) {
 		return std::to_string(node.AsInt64());
@@ -418,6 +434,61 @@ string AwsJsonScalarToText(JsonView node, const AwsShape &shape, const char *whe
 		return FromAws(JsonValue().AsDouble(node.AsDouble()).View().WriteCompact());
 	}
 	throw InvalidInputException("cannot serialize member '%s' into the request %s", shape.name, where);
+}
+
+JsonValue AwsTransformJsonBodyTimestamps(const AwsServiceModel &model, const string &shape_name, JsonView node,
+                                         const string &member_format) {
+	auto &shape = model.RequireShape(shape_name);
+	switch (shape.type) {
+	case AwsShapeType::TIMESTAMP: {
+		auto format = member_format.empty() ? shape.timestamp_format : member_format;
+		if (format.empty() || format == "unixTimestamp") {
+			// The protocol default for JSON bodies: epoch-second numbers stay numbers.
+			return node.Materialize();
+		}
+		return JsonValue().AsString(ToAws(AwsJsonScalarToText(node, shape, "body", format)));
+	}
+	case AwsShapeType::STRUCTURE: {
+		if (!node.IsObject()) {
+			return node.Materialize();
+		}
+		JsonValue result;
+		result.AsObject(JsonValue());
+		for (auto &member : shape.members) {
+			auto key = ToAws(member.name);
+			if (!node.KeyExists(key)) {
+				continue;
+			}
+			result.WithObject(
+			    key, AwsTransformJsonBodyTimestamps(model, member.shape, node.GetObject(key), member.timestamp_format));
+		}
+		return result;
+	}
+	case AwsShapeType::LIST: {
+		if (!node.IsListType()) {
+			return node.Materialize();
+		}
+		auto source = node.AsArray();
+		Aws::Utils::Array<JsonValue> array(source.GetLength());
+		for (size_t i = 0; i < source.GetLength(); i++) {
+			array[i] = AwsTransformJsonBodyTimestamps(model, shape.list_member_shape, source[i]);
+		}
+		return JsonValue().AsArray(array);
+	}
+	case AwsShapeType::MAP: {
+		if (!node.IsObject()) {
+			return node.Materialize();
+		}
+		JsonValue result;
+		result.AsObject(JsonValue());
+		for (const auto &entry : node.GetAllObjects()) {
+			result.WithObject(entry.first, AwsTransformJsonBodyTimestamps(model, shape.map_value_shape, entry.second));
+		}
+		return result;
+	}
+	default:
+		return node.Materialize();
+	}
 }
 
 void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape, JsonView inputs,
@@ -459,8 +530,8 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 			throw InvalidInputException("input member '%s' is required: it fills the '{%s}' part of the request path",
 			                            member->name, label);
 		}
-		auto text =
-		    AwsJsonScalarToText(inputs.GetObject(ToAws(member->name)), model.RequireShape(member->shape), "uri");
+		auto text = AwsJsonScalarToText(inputs.GetObject(ToAws(member->name)), model.RequireShape(member->shape), "uri",
+		                                member->timestamp_format);
 		if (text.empty()) {
 			throw InvalidInputException("input member '%s' must not be empty: it fills the '{%s}' part of the "
 			                            "request path",
@@ -549,15 +620,17 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 						                                               "querystring"));
 					}
 				} else {
-					request.query.emplace_back(member.location_name,
-					                           AwsJsonScalarToText(node, member_shape, "querystring"));
+					request.query.emplace_back(
+					    member.location_name,
+					    AwsJsonScalarToText(node, member_shape, "querystring", member.timestamp_format));
 				}
 				continue;
 			}
 			if (member.location == "header") {
 				if (present) {
-					request.headers.emplace_back(member.location_name,
-					                             AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header"));
+					request.headers.emplace_back(
+					    member.location_name,
+					    AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header", member.timestamp_format));
 				}
 				continue;
 			}
@@ -592,11 +665,14 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 						request.body = Blob::FromBase64(string_t(request.body));
 					}
 				} else {
-					request.body = FromAws(node.Materialize().View().WriteCompact());
+					auto transformed =
+					    AwsTransformJsonBodyTimestamps(model, member.shape, node, member.timestamp_format);
+					request.body = FromAws(transformed.View().WriteCompact());
 				}
 				request.has_body = true;
 			} else {
-				body.WithObject(key, inputs.GetObject(key).Materialize());
+				body.WithObject(key, AwsTransformJsonBodyTimestamps(model, member.shape, inputs.GetObject(key),
+				                                                    member.timestamp_format));
 				body_has_members = true;
 			}
 		}
@@ -634,7 +710,8 @@ UnsignedRequest BuildJsonRpcRequest(const AwsServiceModel &model, const AwsOpera
 	if (operation.input_shape.empty()) {
 		request.body = "{}";
 	} else {
-		request.body = FromAws(inputs.WriteCompact());
+		auto transformed = AwsTransformJsonBodyTimestamps(model, operation.input_shape, inputs);
+		request.body = FromAws(transformed.View().WriteCompact());
 	}
 	request.has_body = true;
 	return request;
@@ -826,6 +903,9 @@ AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string 
 	AwsSdkOp result;
 	result.model = LoadAwsServiceModel(context, service, models_path);
 	result.operation = &result.model->RequireOperation(op_name);
+	// The trait gate: refuse an operation whose model carries traits the interpreter does
+	// not implement - at bind time, before anything could go on the wire (dry_run included).
+	CheckAwsSdkTraitGate(*result.model, *result.operation);
 	return result;
 }
 

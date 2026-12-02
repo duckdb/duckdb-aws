@@ -417,6 +417,36 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 	VectorOperations::DefaultCast(json_vec, result, count);
 }
 
+//===--------------------------------------------------------------------===//
+// aws_sdk_implemented_traits: the trait-gate table as rows
+//===--------------------------------------------------------------------===//
+
+struct TraitsState : public GlobalTableFunctionState {
+	idx_t cursor = 0;
+};
+
+unique_ptr<FunctionData> TraitsBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                    vector<Identifier> &names) {
+	names.emplace_back("trait");
+	return_types.push_back(LogicalType::VARCHAR);
+	return nullptr;
+}
+
+unique_ptr<GlobalTableFunctionState> TraitsInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<TraitsState>();
+}
+
+void TraitsExec(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<TraitsState>();
+	auto &traits = AwsSdkImplementedTraits();
+	idx_t to_emit = MinValue<idx_t>(traits.size() - state.cursor, STANDARD_VECTOR_SIZE);
+	for (idx_t i = 0; i < to_emit; i++) {
+		output.data[0].SetValue(i, Value(traits[state.cursor + i]));
+	}
+	output.SetCardinality(to_emit);
+	state.cursor += to_emit;
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -456,6 +486,14 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	variant_set.AddFunction(two_args);
 	variant_set.AddFunction(three_args);
 	loader.RegisterFunction(variant_set);
+
+	TableFunction traits_fn("aws_sdk_implemented_traits", {}, TraitsExec, TraitsBind, TraitsInit);
+	loader.RegisterFunction(Documented(
+	    std::move(traits_fn),
+	    "Lists the C2J model traits the aws_sdk_call interpreter implements (the trait gate's single table, "
+	    "src/aws_sdk_trait_gate.cpp). An operation whose model carries any trait outside this set is refused at "
+	    "bind time instead of serializing a best-effort, non-conformant request.",
+	    "FROM aws_sdk_implemented_traits()", "aws_sdk"));
 }
 
 } // namespace duckdb

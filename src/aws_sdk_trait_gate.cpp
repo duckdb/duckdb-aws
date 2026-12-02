@@ -1,0 +1,242 @@
+//! The aws_sdk_call trait gate.
+//!
+//! A C2J model expresses wire behavior through traits (keys) on operations, shapes and
+//! members. A trait the interpreter does not implement must never be silently ignored: a
+//! best-effort request would reach AWS non-conformant (wrong host for endpoint.hostPrefix,
+//! a duplicated resource for a missing idempotencyToken, a wrong timestamp encoding, ...).
+//! So resolving an operation walks its model transitively, collects every trait as a token,
+//! and REFUSES the operation up front - before anything is sent, dry_run included - unless
+//! every token is in the IMPLEMENTED table below.
+//!
+//! This file is the single place that says what the interpreter implements. Grow the table
+//! only together with the code that implements the trait; the conformance harness
+//! (scripts/aws_sdk_call_conformance/) counts gated operations separately from pass/fail,
+//! and test/sql/aws_sdk_trait_gate.test pins the table's exact contents.
+//!
+//! Token syntax (collection: aws_sdk_models.cpp):
+//!   op:<key>                         operation-level key ("op:idempotent")
+//!   op:http.method:<M>               the operation's HTTP method
+//!   op:httpChecksum.<sub>            one httpChecksum entry
+//!   op:endpoint.<sub>                one endpoint entry (hostPrefix)
+//!   op:authtype:<v> / op:auth:<v>    auth modes, value-qualified
+//!   in:/out: + shape:<key>           shape-level key in the input/output tree
+//!   in:/out: + shape:timestampFormat:<v>
+//!   in:/out: + member:<key>          member-level key
+//!   in:/out: + member:location:<v>   value-qualified member location
+//!   in:/out: + member:xmlNamespace:payload   xmlns on a payload root (vs a nested member)
+//! A handful of tokens are implemented for some protocols only; that conditional logic is
+//! ProtocolConditional() below, kept next to the table.
+
+#include "aws_sdk_models.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/set.hpp"
+#include "duckdb/common/string_util.hpp"
+
+#include <algorithm>
+
+namespace duckdb {
+
+namespace {
+
+//! Everything the interpreter implements (or that has no wire effect, marked "metadata").
+//! KEEP SORTED within each group; the accessor sorts the flattened list for the tests.
+const char *const IMPLEMENTED_TRAITS[] = {
+    // --- operation level ---
+    "op:deprecated",                           // metadata
+    "op:deprecatedMessage",                    // metadata
+    "op:deprecatedSince",                      // metadata
+    "op:endpointoperation",                    // metadata: marks the endpoint-discovery op itself
+    "op:http.method:DELETE",                   //
+    "op:http.method:GET",                      //
+    "op:http.method:HEAD",                     //
+    "op:http.method:POST",                     //
+    "op:http.method:PUT",                      //
+    "op:httpChecksum.requestAlgorithmMember",  // caller-chosen checksum algorithm member
+    "op:httpChecksum.requestChecksumRequired", // x-amz-checksum header on the request body
+    "op:httpChecksum.responseAlgorithms",      // metadata: which checksums the response may carry
+    "op:httpChecksumRequired",                 // legacy spelling of requestChecksumRequired
+    "op:idempotent",                           // metadata: retry safety, no wire effect
+    "op:readonly",                             // metadata
+    // --- shape level, either direction ---
+    "shape:box",               // metadata: SQL values are nullable regardless
+    "shape:deprecated",        // metadata
+    "shape:deprecatedMessage", // metadata
+    "shape:deprecatedSince",   // metadata
+    "shape:enum",              // input values validated against the enum
+    "shape:error",             // error-shape metadata (code); generic error path reads the wire
+    "shape:exception",         // error-shape marker
+    "shape:fault",             // error-shape marker (server fault)
+    "shape:flattened",         // flattened LISTS: query + rest-xml, requests and responses
+    "shape:max",               // validation metadata the interpreter does not enforce
+    "shape:min",               // validation metadata
+    "shape:pattern",           // validation metadata
+    "shape:retryable",         // error-shape metadata
+    "shape:sensitive",         // metadata (values are never logged by the interpreter)
+    "shape:synthetic",         // metadata
+    "shape:union",             // exactly-one-member input validation; UNION output values
+    "shape:wrapper",           // query protocol result wrapper (operation.resultWrapper drives it)
+    // --- timestampFormat (see AwsJsonScalarToText / AwsTransformJsonBodyTimestamps) ---
+    "in:member:timestampFormat:iso8601",       // honored in every request context
+    "in:member:timestampFormat:rfc822",        //
+    "in:member:timestampFormat:unixTimestamp", //
+    "in:shape:timestampFormat:iso8601",        //
+    "in:shape:timestampFormat:rfc822",         //
+    "in:shape:timestampFormat:unixTimestamp",  //
+    "out:member:timestampFormat:iso8601",      // responses: ISO8601 strings cast cleanly
+    "out:shape:timestampFormat:iso8601",       //
+    // out rfc822 / out unixTimestamp-in-XML are NOT implemented yet: the response path
+    // cannot parse them into TIMESTAMPTZ (ProtocolConditional below allows the JSON-wire
+    // unixTimestamp case, which is the protocol default anyway).
+    // --- member level, either direction ---
+    "member:box",                  // metadata
+    "member:contextParam",         // endpoint-rules parameter binding (consumed with the ruleset)
+    "member:deprecated",           // metadata
+    "member:deprecatedMessage",    // metadata
+    "member:deprecatedSince",      // metadata
+    "member:location:header",      // request headers; response headers into output members
+    "member:location:headers",     // header prefix maps, both directions
+    "member:location:querystring", // query-string members (scalar, list, map)
+    "member:location:uri",         // requestUri template labels
+    "member:locationName",         // wire names everywhere the serializers look
+    "member:xmlNamespace:payload", // xmlns on the payload root element (rest-xml)
+    // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
+    "op:operationContextParams", // endpoint-rules parameter binding
+    "op:staticContextParams",    // endpoint-rules parameter binding
+};
+
+//! Tokens whose implementation status depends on the protocol. Returns true/false when the
+//! (token, protocol) pair is decided here; nullopt-style fallthrough returns `decided=false`.
+bool ProtocolConditional(const string &token, const string &protocol, bool &implemented) {
+	bool xml_requests = protocol == "rest-xml";
+	bool xml_responses = protocol == "rest-xml" || protocol == "query";
+	// Flattened XML maps: the XML reader/writer refuse them; the query form-encoder and the
+	// JSON protocols (where the trait has no wire meaning) handle them.
+	if (token == "in:shape:flattenedMap") {
+		implemented = !xml_requests;
+		return true;
+	}
+	if (token == "out:shape:flattenedMap") {
+		implemented = !xml_responses;
+		return true;
+	}
+	// xmlNamespace / xmlAttribute matter only where XML is on the wire; for JSON and
+	// form-encoded bodies they have no effect.
+	if (token == "in:member:xmlNamespace" || token == "in:shape:xmlNamespace") {
+		implemented = !xml_requests; // nested-member/shape xmlns is not written yet
+		return true;
+	}
+	if (token == "out:member:xmlNamespace" || token == "out:shape:xmlNamespace") {
+		// Response parsing matches local element names; the declaration itself is inert.
+		implemented = true;
+		return true;
+	}
+	if (token == "in:member:xmlAttribute") {
+		implemented = !xml_requests;
+		return true;
+	}
+	if (token == "out:member:xmlAttribute") {
+		implemented = !xml_responses; // the XML reader does not surface attributes yet
+		return true;
+	}
+	// Shape-level locationName renames XML elements (list entries, structure roots); it has
+	// no effect on JSON wires.
+	if (token == "in:shape:locationName" || token == "out:shape:locationName") {
+		implemented = !xml_requests && !xml_responses;
+		return true;
+	}
+	// Response timestamps: an explicit unixTimestamp is the JSON-wire default (numbers parse
+	// natively) but arrives as a bare number string in XML, which the response path does not
+	// convert to TIMESTAMPTZ yet.
+	if (token == "out:shape:timestampFormat:unixTimestamp" || token == "out:member:timestampFormat:unixTimestamp") {
+		implemented = !xml_responses;
+		return true;
+	}
+	return false;
+}
+
+bool TraitImplemented(const string &token, const string &protocol) {
+	bool conditional_result = false;
+	if (ProtocolConditional(token, protocol, conditional_result)) {
+		return conditional_result;
+	}
+	// Entries may be direction-qualified ("in:shape:timestampFormat:rfc822") or shared by
+	// both directions ("member:locationName"); check the full token, then the stripped one.
+	auto stripped = token;
+	if (StringUtil::StartsWith(stripped, "in:")) {
+		stripped = stripped.substr(3);
+	} else if (StringUtil::StartsWith(stripped, "out:")) {
+		stripped = stripped.substr(4);
+	}
+	for (auto implemented : IMPLEMENTED_TRAITS) {
+		if (token == implemented || stripped == implemented) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void WalkShapeTree(const AwsServiceModel &model, const string &shape_name, const char *direction, set<string> &tokens,
+                   set<string> &visited) {
+	if (shape_name.empty() || !visited.insert(shape_name).second) {
+		return;
+	}
+	auto it = model.shapes.find(shape_name);
+	if (it == model.shapes.end()) {
+		return; // RequireShape reports dangling references with a better message later
+	}
+	auto &shape = it->second;
+	for (auto &token : shape.gate_tokens) {
+		tokens.insert(direction + token);
+	}
+	for (auto &member : shape.members) {
+		WalkShapeTree(model, member.shape, direction, tokens, visited);
+	}
+	WalkShapeTree(model, shape.list_member_shape, direction, tokens, visited);
+	WalkShapeTree(model, shape.map_key_shape, direction, tokens, visited);
+	WalkShapeTree(model, shape.map_value_shape, direction, tokens, visited);
+}
+
+} // namespace
+
+const vector<string> &AwsSdkImplementedTraits() {
+	static const vector<string> traits = [] {
+		vector<string> result;
+		for (auto trait : IMPLEMENTED_TRAITS) {
+			result.emplace_back(trait);
+		}
+		std::sort(result.begin(), result.end());
+		return result;
+	}();
+	return traits;
+}
+
+vector<string> AwsSdkCollectOpTraits(const AwsServiceModel &model, const AwsOperation &operation) {
+	set<string> tokens;
+	for (auto &token : operation.gate_tokens) {
+		tokens.insert(token);
+	}
+	set<string> visited_in, visited_out;
+	WalkShapeTree(model, operation.input_shape, "in:", tokens, visited_in);
+	WalkShapeTree(model, operation.output_shape, "out:", tokens, visited_out);
+	// Error shapes are NOT walked: the error path reads code/message/requestId generically
+	// off the wire and never serializes an error shape, so their traits have no effect here.
+	return vector<string>(tokens.begin(), tokens.end());
+}
+
+void CheckAwsSdkTraitGate(const AwsServiceModel &model, const AwsOperation &operation) {
+	vector<string> unimplemented;
+	for (auto &token : AwsSdkCollectOpTraits(model, operation)) {
+		if (!TraitImplemented(token, model.protocol)) {
+			unimplemented.push_back(token);
+		}
+	}
+	if (unimplemented.empty()) {
+		return;
+	}
+	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet",
+	                              operation.name, unimplemented.size() == 1 ? "" : "s",
+	                              StringUtil::Join(unimplemented, "', '"));
+}
+
+} // namespace duckdb

@@ -1,75 +1,224 @@
 {
-  "version": "2.0",
-  "metadata": {
-    "apiVersion": "2024-01-01",
-    "endpointPrefix": "testsvc",
-    "protocol": "rest-json",
-    "protocols": ["rest-json"],
-    "serviceFullName": "Test Service for aws_sdk_call",
-    "serviceId": "TestSvc",
-    "signatureVersion": "v4",
-    "uid": "testsvc-2024-01-01"
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "testsvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Test Service for aws_sdk_call",
+  "serviceId": "TestSvc",
+  "signatureVersion": "v4",
+  "uid": "testsvc-2024-01-01"
+ },
+ "operations": {
+  "PatchThing": {
+   "name": "PatchThing",
+   "http": {
+    "method": "PATCH",
+    "requestUri": "/things/{name}"
+   },
+   "input": {
+    "shape": "PatchThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
   },
-  "operations": {
-    "PatchThing": {
-      "name": "PatchThing",
-      "http": {"method": "PATCH", "requestUri": "/things/{name}"},
-      "input": {"shape": "PatchThingRequest"},
-      "output": {"shape": "ThingResponse"}
-    },
-    "GetThingWithBody": {
-      "name": "GetThingWithBody",
-      "http": {"method": "GET", "requestUri": "/things"},
-      "input": {"shape": "GetThingWithBodyRequest"},
-      "output": {"shape": "ThingResponse"}
-    },
-    "GetUnionThing": {
-      "name": "GetUnionThing",
-      "http": {"method": "GET", "requestUri": "/union-thing"},
-      "output": {"shape": "UnionThing"}
-    },
-    "GetThingWithUnionMember": {
-      "name": "GetThingWithUnionMember",
-      "http": {"method": "GET", "requestUri": "/union-member-thing"},
-      "output": {"shape": "ThingWithUnionResponse"}
-    }
+  "GetThingWithBody": {
+   "name": "GetThingWithBody",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things"
+   },
+   "input": {
+    "shape": "GetThingWithBodyRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
   },
-  "shapes": {
-    "PatchThingRequest": {
-      "type": "structure",
-      "required": ["name"],
-      "members": {
-        "name": {"shape": "String", "location": "uri", "locationName": "name"},
-        "description": {"shape": "String"}
-      }
-    },
-    "GetThingWithBodyRequest": {
-      "type": "structure",
-      "members": {
-        "filter": {"shape": "String"}
-      }
-    },
-    "ThingResponse": {
-      "type": "structure",
-      "members": {
-        "name": {"shape": "String"}
-      }
-    },
-    "UnionThing": {
-      "type": "structure",
-      "union": true,
-      "members": {
-        "asString": {"shape": "String"},
-        "asNumber": {"shape": "Integer"}
-      }
-    },
-    "ThingWithUnionResponse": {
-      "type": "structure",
-      "members": {
-        "thing": {"shape": "UnionThing"}
-      }
-    },
-    "String": {"type": "string"},
-    "Integer": {"type": "integer"}
+  "GetUnionThing": {
+   "name": "GetUnionThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/union-thing"
+   },
+   "output": {
+    "shape": "UnionThing"
+   }
+  },
+  "GetThingWithUnionMember": {
+   "name": "GetThingWithUnionMember",
+   "http": {
+    "method": "GET",
+    "requestUri": "/union-member-thing"
+   },
+   "output": {
+    "shape": "ThingWithUnionResponse"
+   }
+  },
+  "HostPrefixThing": {
+   "name": "HostPrefixThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/host-prefix-thing"
+   },
+   "endpoint": {
+    "hostPrefix": "data-"
+   },
+   "input": {
+    "shape": "GetThingWithBodyRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "CreateTokenThing": {
+   "name": "CreateTokenThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/token-things"
+   },
+   "input": {
+    "shape": "CreateTokenThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "JsonValueThing": {
+   "name": "JsonValueThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/jsonvalue-things"
+   },
+   "input": {
+    "shape": "JsonValueThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "StreamThings": {
+   "name": "StreamThings",
+   "http": {
+    "method": "POST",
+    "requestUri": "/stream-things"
+   },
+   "output": {
+    "shape": "StreamThingsResponse"
+   }
   }
+ },
+ "shapes": {
+  "PatchThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    },
+    "description": {
+     "shape": "String"
+    }
+   }
+  },
+  "GetThingWithBodyRequest": {
+   "type": "structure",
+   "members": {
+    "filter": {
+     "shape": "String"
+    }
+   }
+  },
+  "ThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "UnionThing": {
+   "type": "structure",
+   "union": true,
+   "members": {
+    "asString": {
+     "shape": "String"
+    },
+    "asNumber": {
+     "shape": "Integer"
+    }
+   }
+  },
+  "ThingWithUnionResponse": {
+   "type": "structure",
+   "members": {
+    "thing": {
+     "shape": "UnionThing"
+    }
+   }
+  },
+  "String": {
+   "type": "string"
+  },
+  "Integer": {
+   "type": "integer"
+  },
+  "CreateTokenThingRequest": {
+   "type": "structure",
+   "members": {
+    "clientToken": {
+     "shape": "String",
+     "idempotencyToken": true
+    },
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "JsonValueThingRequest": {
+   "type": "structure",
+   "members": {
+    "meta": {
+     "shape": "String",
+     "jsonvalue": true,
+     "location": "header",
+     "locationName": "x-test-meta"
+    }
+   }
+  },
+  "StreamThingsResponse": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
+    }
+   }
+  },
+  "ThingEventStream": {
+   "type": "structure",
+   "eventstream": true,
+   "members": {
+    "thing": {
+     "shape": "ThingEvent"
+    }
+   }
+  },
+  "ThingEvent": {
+   "type": "structure",
+   "event": true,
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  }
+ }
 }

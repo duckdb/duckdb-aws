@@ -1,0 +1,165 @@
+# name: test/sql/aws_sdk_trait_gate.test
+# description: The aws_sdk_call trait gate: operations whose C2J model carries traits the
+# group: [sql]
+
+#              interpreter does not implement are refused at BIND time with a
+#              NotImplementedException naming the trait - never serialized best-effort.
+#              The implemented set is a single table (src/aws_sdk_trait_gate.cpp); this
+#              test pins its exact contents so it only ever changes deliberately, together
+#              with the code that implements the trait.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+# This test is offline by construction; never skip on an HTTP-looking error message.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials for the dry_run cases; nothing is sent.
+statement ok
+CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY');
+
+#===----------------------------------------------------------------------===#
+# The implemented-trait table, pinned verbatim
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT trait FROM aws_sdk_implemented_traits() ORDER BY trait;
+----
+in:member:timestampFormat:iso8601
+in:member:timestampFormat:rfc822
+in:member:timestampFormat:unixTimestamp
+in:shape:timestampFormat:iso8601
+in:shape:timestampFormat:rfc822
+in:shape:timestampFormat:unixTimestamp
+member:box
+member:contextParam
+member:deprecated
+member:deprecatedMessage
+member:deprecatedSince
+member:location:header
+member:location:headers
+member:location:querystring
+member:location:uri
+member:locationName
+member:xmlNamespace:payload
+op:deprecated
+op:deprecatedMessage
+op:deprecatedSince
+op:endpointoperation
+op:http.method:DELETE
+op:http.method:GET
+op:http.method:HEAD
+op:http.method:POST
+op:http.method:PUT
+op:httpChecksum.requestAlgorithmMember
+op:httpChecksum.requestChecksumRequired
+op:httpChecksum.responseAlgorithms
+op:httpChecksumRequired
+op:idempotent
+op:operationContextParams
+op:readonly
+op:staticContextParams
+out:member:timestampFormat:iso8601
+out:shape:timestampFormat:iso8601
+shape:box
+shape:deprecated
+shape:deprecatedMessage
+shape:deprecatedSince
+shape:enum
+shape:error
+shape:exception
+shape:fault
+shape:flattened
+shape:max
+shape:min
+shape:pattern
+shape:retryable
+shape:sensitive
+shape:synthetic
+shape:union
+shape:wrapper
+
+#===----------------------------------------------------------------------===#
+# Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass)
+#===----------------------------------------------------------------------===#
+
+# endpoint.hostPrefix: sending to the un-prefixed host would be a wrong request.
+statement error
+FROM aws_sdk_call('testsvc host-prefix-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation HostPrefixThing uses model trait 'op:endpoint.hostPrefix' which aws_sdk_call does not implement yet
+
+# idempotencyToken: without the auto-filled token a retried create can duplicate a resource.
+statement error
+FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation CreateTokenThing uses model trait 'in:member:idempotencyToken' which aws_sdk_call does not implement yet
+
+# jsonvalue headers must be base64-wrapped JSON, not the raw string.
+statement error
+FROM aws_sdk_call('testsvc json-value-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation JsonValueThing uses model trait 'in:member:jsonvalue' which aws_sdk_call does not implement yet
+
+# An eventstream output needs the vnd.amazon.eventstream decoder; several traits gate at
+# once and the message names them all.
+statement error
+FROM aws_sdk_call('testsvc stream-things',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation StreamThings uses model traits 'out:shape:event', 'out:shape:eventstream' which aws_sdk_call does not implement yet
+
+# The gate runs before input validation: even a call with no inputs at all is refused.
+statement error
+FROM aws_sdk_call('testsvc create-token-thing',
+                  options := {models_path: 'test/data/aws_models'});
+----
+which aws_sdk_call does not implement yet
+
+#===----------------------------------------------------------------------===#
+# Non-gated operations of the same service still bind and dry_run fine
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('testsvc get-union-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
+----
+https://testsvc.us-east-1.amazonaws.com/union-thing
+
+#===----------------------------------------------------------------------===#
+# Representative operations of the re-pointed typed functions pass the gate: binding
+# (DESCRIBE never sends anything) is where the gate runs.
+#===----------------------------------------------------------------------===#
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets'));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('redshift-serverless get-credentials', inputs := {workgroupName: 'w'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-tagging',
+    inputs := {Bucket: 'b', Tagging: {TagSet: [{Key: 'k', Value: 'v'}]}}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 delete-objects', inputs := {Bucket: 'b', Delete: {Objects: [{Key: 'a'}]}}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('redshift describe-clusters'));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('rds describe-db-instances'));

@@ -32,6 +32,7 @@ set(EXTENSION_SOURCES
     src/aws_sdk_models.cpp
     src/aws_sdk_models_generated.cpp
     src/aws_sdk_reference.cpp
+    src/aws_sdk_trait_gate.cpp
     src/aws_sdk_xml_protocols.cpp
     src/aws_secret.cpp
     src/aws_xml.cpp
