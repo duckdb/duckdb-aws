@@ -325,8 +325,7 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 	}
 	case AwsShapeType::LIST:
 		// Reached only when a list element is itself a list; C2J does not produce this.
-		throw NotImplementedException("XML response parsing of a nested bare list ('%s') is not supported",
-		                              shape.name);
+		throw NotImplementedException("XML response parsing of a nested bare list ('%s') is not supported", shape.name);
 	default:
 		return XmlScalarToJson(shape, node.text);
 	}
