@@ -229,6 +229,31 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		}
 		return string();
 	});
+	RunApiTest(state, "the parsed-ruleset cache never serves a ruleset by model address", [&] {
+		// Round-5 review F5: the cache was keyed by model POINTER, so a model allocated at a
+		// dead model's address inherited its parsed ruleset. Two models built in turn in the
+		// same stack slot reproduce the address reuse deterministically.
+		auto resolve_with = [](const string &url) {
+			AwsServiceModel model;
+			model.service_name = "rulesetcachetest";
+			model.api_version = "2024-01-01";
+			model.endpoint_ruleset_json = R"({"version":"1.0","parameters":{},"rules":[{"type":"endpoint",)"
+			                              R"("conditions":[],"endpoint":{"url":")" +
+			                              url + R"("}}]})";
+			return ResolveAwsEndpointRulesRaw(model, "{}").url;
+		};
+		auto first = resolve_with("https://first.example.com");
+		auto second = resolve_with("https://second.example.com");
+		if (first != "https://first.example.com" || second != "https://second.example.com") {
+			return "resolved " + first + " then " + second;
+		}
+		return string();
+	});
+	RunApiTest(state, "the model cache hands out one stable instance per service", [&] {
+		auto a = AwsSdkCall::Resolve(context, "s3tables list-table-buckets");
+		auto b = AwsSdkCall::Resolve(context, "s3tables get-table-bucket");
+		return a.model.get() == b.model.get() ? string() : string("two instances of one cached model");
+	});
 	RunApiTest(state, "the RDS connect token is a well-formed rds-db presigned URL", [&] {
 		// The shape RDSClient::GeneratePresignedUrl produced, pinned structurally. Byte-level
 		// parity with the SDK helper was proven by the round-4 fixture while the RDS client

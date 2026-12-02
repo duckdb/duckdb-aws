@@ -918,9 +918,12 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		    StringUtil::Join(KnownServices(nullptr, ""), ", "));
 	}
 
+	// First insert wins: two threads that both missed parse the same model, and the loser
+	// adopts the winner's instance - a model, once handed out, is never replaced, so
+	// anything derived from it (or keyed by it) stays valid for the process lifetime.
 	lock_guard<mutex> guard(model_cache_lock);
-	model_cache[cache_key] = model;
-	return model;
+	auto inserted = model_cache.emplace(cache_key, model);
+	return inserted.first->second;
 }
 
 string AwsDnsSuffixForRegion(const string &region) {

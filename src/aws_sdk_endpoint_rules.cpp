@@ -36,36 +36,52 @@ Aws::String ToAws(const string &s) {
 }
 
 //===--------------------------------------------------------------------===//
-// Parsed-ruleset cache (parse the JSON once per model; models live process-long)
+// Parsed-ruleset cache (parse each distinct ruleset once per process)
 //===--------------------------------------------------------------------===//
 
 struct ParsedRuleset {
+	//! The text this entry was parsed from: a hit must match it exactly, so a hash
+	//! collision can never serve another service's ruleset.
+	string source;
 	JsonValue doc;
 };
 
+//! Keyed by stable identity - service, api version and a hash of the ruleset text - never
+//! by model address: a model freed and a new one allocated at the same address must not
+//! inherit its predecessor's parsed ruleset. Bounded by the number of distinct rulesets.
 std::mutex ruleset_cache_mutex;
-unordered_map<const AwsServiceModel *, shared_ptr<const ParsedRuleset>> ruleset_cache;
+unordered_map<string, shared_ptr<const ParsedRuleset>> ruleset_cache;
+
+string RulesetCacheKey(const AwsServiceModel &model) {
+	auto &text = model.endpoint_ruleset_json;
+	return model.service_name + "@" + model.api_version + "#" + std::to_string(std::hash<string>()(text)) + ":" +
+	       std::to_string(text.size());
+}
 
 shared_ptr<const ParsedRuleset> GetParsedRuleset(const AwsServiceModel &model) {
+	auto key = RulesetCacheKey(model);
 	{
 		std::lock_guard<std::mutex> guard(ruleset_cache_mutex);
-		auto it = ruleset_cache.find(&model);
-		if (it != ruleset_cache.end()) {
+		auto it = ruleset_cache.find(key);
+		if (it != ruleset_cache.end() && it->second->source == model.endpoint_ruleset_json) {
 			return it->second;
 		}
 	}
 	auto parsed = make_shared_ptr<ParsedRuleset>();
+	parsed->source = model.endpoint_ruleset_json;
 	parsed->doc = JsonValue(ToAws(model.endpoint_ruleset_json));
 	if (!parsed->doc.WasParseSuccessful()) {
 		throw InvalidInputException("service '%s': failed to parse endpoint-rule-set-1.json: %s", model.service_name,
 		                            FromAws(parsed->doc.GetErrorMessage()));
 	}
 	std::lock_guard<std::mutex> guard(ruleset_cache_mutex);
-	auto it = ruleset_cache.find(&model);
-	if (it != ruleset_cache.end()) {
-		return it->second;
+	auto it = ruleset_cache.find(key);
+	if (it != ruleset_cache.end() && it->second->source == model.endpoint_ruleset_json) {
+		return it->second; // another thread parsed the same ruleset first; first wins
 	}
-	ruleset_cache[&model] = parsed;
+	// Absent, or a (vanishingly unlikely) same-key different-text entry: this text wins
+	// the slot; the displaced entry stays alive for whoever still holds it.
+	ruleset_cache[key] = parsed;
 	return parsed;
 }
 
