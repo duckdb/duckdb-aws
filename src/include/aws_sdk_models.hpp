@@ -48,6 +48,10 @@ struct AwsMember {
 	bool host_label = false;
 	//! Header members carrying a JSON document: base64(JSON text) on the wire
 	bool json_value = false;
+	//! "flattened" on the member REFERENCE: C2J reference resolution merges it into the
+	//! target shape, so the member's list serializes/parses exactly as if the list shape
+	//! carried the trait (S3's *AndOperator Tags/Prefixes members are the known cases)
+	bool flattened = false;
 	//! contextParam: the endpoint-rules parameter this member's value binds to ("" for none)
 	string context_param;
 	//! ec2 protocol: the form-key name ("" -> upper-first locationName, else the member name)

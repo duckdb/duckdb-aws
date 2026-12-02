@@ -1,4 +1,4 @@
-# aws_sdk_call conformance coverage (round 6, re-run on the baked set)
+# aws_sdk_call conformance coverage (round 7: member-level flattened)
 
 The interpreter measured against botocore as the oracle: for every operation of every
 service in a botocore `data` checkout (botocore 1.44.17 @ 68dc87f, 2026-12-01; 488
@@ -15,10 +15,20 @@ reports the provenance), and the DuckDB side resolves models from that baked set
 first baked run caught exactly one class of bug the models_path runs structurally could
 not: the generator's documentation-stripping ate shape members literally named `examples`
 (9 FAILs across bedrock, bedrock-agentcore-control, qbusiness, qconnect). With that
-fixed, the baked totals are identical to the round-6 models_path run below: **19,971 PASS
-/ 610 GATED / 114 EXCLUDED / 0 FAIL**. The official protocol vectors re-ran unchanged
+fixed, the round-6 baked totals were identical to the round-6 models_path run: 19,971
+PASS / 610 GATED / 114 EXCLUDED / 0 FAIL. The official protocol vectors re-ran unchanged
 (566 pass / 0 fail / 88 gated / 78 ignored; local vectors 14/14) and the offline suite is
 744 assertions / 24 cases green (a provenance + baked-resolution test was added).
+
+**Round 7 implemented member-level `flattened`** (`in:/out: member:flattened` - a
+`flattened: true` on a member *reference*, which C2J merges into the target shape; S3's
+`*AndOperator`/`*OrOperator` `Tags`/`Prefixes` members are the real cases). The 17
+operations previously gated by it now PASS, verified by re-running the sweep for the two
+services whose models carry the trait: s3 (13 un-gated: the lifecycle / replication /
+analytics / metrics / intelligent-tiering get+put+list family) now 98 PASS / 17 GATED /
+4 EXCLUDED / 0 FAIL, and sqs (4 un-gated; its json protocol gives the legacy trait no
+wire effect) now 23 PASS / 0 GATED / 0 FAIL. Totals move to **19,988 PASS / 593 GATED /
+114 EXCLUDED / 0 FAIL**; the tables below carry the updated numbers.
 
 Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
 trait gate refused the operation up front (bind time, dry_run included) because its model
@@ -33,12 +43,12 @@ streams). **FAIL** - a real conformance difference; the green condition is FAIL 
 | protocol | services | operations | pass | gated | excluded | fail |
 |---|---|---|---|---|---|---|
 | ec2 | 1 | 862 | 862 | 0 | 0 | 0 |
-| json | 154 | 7,252 | 7,160 | 37 | 55 | 0 |
+| json | 154 | 7,252 | 7,164 | 33 | 55 | 0 |
 | query | 17 | 1,185 | 1,185 | 0 | 0 | 0 |
 | rest-json | 272 | 10,611 | 10,098 | 458 | 55 | 0 |
-| rest-xml | 4 | 466 | 347 | 115 | 4 | 0 |
+| rest-xml | 4 | 466 | 360 | 102 | 4 | 0 |
 | smithy-rpc-v2-cbor | 7 | 319 | 319 | 0 | 0 | 0 |
-| **total** | **455** | **20,695** | **19,971** | **610** | **114** | **0** |
+| **total** | **455** | **20,695** | **19,988** | **593** | **114** | **0** |
 
 (Dual-protocol services count under the protocol botocore resolves - its priority order
 puts json before smithy-rpc-v2-cbor, so the 7 cbor services here are the cbor-only ones;
@@ -53,7 +63,7 @@ with the harness's fake credentials (see "Structural blind spots" below).
 
 | layer | result |
 |---|---|
-| official protocol vectors (input + output, 6 protocols) | 566 pass / **0 fail** / 88 gated / 78 on botocore's own ignore list (round 5: 535 / 119 gated - rfc822 response timestamps left the gate) |
+| official protocol vectors (input + output, 6 protocols) | 583 pass / **0 fail** / 71 gated / 78 on botocore's own ignore list (round 6: 566 / 88 gated; round 7's member-level flattened un-gated 17 cases, all passing) |
 | repo-local protocol vectors (`test/aws_sdk_call_vectors`: sparse nulls json/rest-json/cbor both directions, CBOR timestamps past 2^63) | **14 / 14 pass** |
 | smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass**, URL **and** signing properties: the 811 cases with `authSchemes` expectations assert signingName / signingRegion / disableDoubleEncoding (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
 | event-stream decoder, crafted + fuzzed frames under ASAN | 13 crafted CRC-valid malformed frames pinned in SQL; 5,013 frames ASAN-clean (round 5's decoder: heap-buffer-overflow READ 65535) |
@@ -77,7 +87,7 @@ Still open: generated strings are all `x1` (uri-label encoding is vector-covered
 no layer compares Authorization byte-for-byte with botocore. Growing the generator (one
 NULL per sparse member, reserved characters in one label per op) is the cheapest next step.
 
-## Gated operations by trait (what the 610 are)
+## Gated operations by trait (what the 593 are)
 
 | trait | ops | why it is gated |
 |---|---|---|
@@ -85,7 +95,6 @@ NULL per sparse member, reserved characters in one label per op) is the cheapest
 | rest-xml body members outside a payload | 25 | cloudfront-style `<OperationRequest>` roots: the XML writer only builds payload bodies yet |
 | `op:endpointdiscovery.required` | 32 | timestream-style per-account endpoint discovery (needs a DescribeEndpoints round trip + cache) |
 | `in:/out:` `streaming` (shape or member) | 41 | streaming blob payloads: botocore chunks/trailers them; the transport buffers |
-| `in:/out: member:flattened` | 17 | member-level flattened lists/maps on XML wires |
 | `in:shape:locationName` / `in:shape:xmlNamespace` | 10 | XML element renaming/namespacing the writer does not emit yet |
 | `in:/out: member:xmlAttribute` | 7 | XML attributes (reader surfaces elements only) |
 | `op:authtype:v4-unsigned-body` / `op:unsignedPayload` | 10 | unsigned-payload signing modes |
@@ -116,5 +125,6 @@ linking aws-crt-cpp or hand-rolling ECDSA-P256 SigV4A - documented gap.
 
 Round-4 baseline on this harness (before the gate and the round-5 traits): 7,625 PASS /
 9,704 FAIL. The gate plus the trait work moved everything buildable to PASS or an explicit
-GATE: 19,971 PASS / 0 FAIL (unchanged by round 6, whose fixes sit in the blind spots above). The gated set is the work queue for a future round, in
-exactly the order of the table above.
+GATE: 19,971 PASS / 0 FAIL after round 6 (whose fixes sit in the blind spots above),
+19,988 PASS / 0 FAIL after round 7's member-level flattened. The gated set is the work
+queue for a future round, in exactly the order of the table above.

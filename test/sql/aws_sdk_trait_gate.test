@@ -31,6 +31,7 @@ CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI
 query I
 SELECT trait FROM aws_sdk_implemented_traits() ORDER BY trait;
 ----
+in:member:flattened
 in:member:hostLabel
 in:member:idempotencyToken
 in:member:timestampFormat:iso8601
@@ -74,6 +75,7 @@ op:readonly
 op:staticContextParams
 out:member:eventheader
 out:member:eventpayload
+out:member:flattened
 out:member:location:statusCode
 out:member:timestampFormat:iso8601
 out:member:timestampFormat:rfc822
@@ -200,6 +202,11 @@ FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-tagging',
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('s3 delete-objects', inputs := {Bucket: 'b', Delete: {Objects: [{Key: 'a'}]}}));
+
+# Member-level flattened (LifecycleRuleAndOperator.Tags = {shape: TagSet, flattened: true,
+# locationName: Tag}) passes the gate since in:/out:member:flattened are implemented.
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-lifecycle-configuration', inputs := {Bucket: 'b'}));
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));

@@ -54,8 +54,8 @@ string Ec2QueryKey(const AwsMember &member) {
 }
 
 void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, JsonView node, const string &prefix,
-                        vector<pair<string, string>> &params, bool ec2_variant,
-                        const string &member_format = string()) {
+                        vector<pair<string, string>> &params, bool ec2_variant, const string &member_format = string(),
+                        bool member_flattened = false) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
@@ -67,7 +67,7 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 			auto wire_name = ec2_variant ? Ec2QueryKey(member) : member.location_name;
 			auto child_prefix = prefix.empty() ? wire_name : prefix + "." + wire_name;
 			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params, ec2_variant,
-			                   member.timestamp_format);
+			                   member.timestamp_format, member.flattened);
 		}
 		break;
 	}
@@ -85,9 +85,9 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 		if (ec2_variant) {
 			// ec2 lists always serialize as Key.N - no 'member' infix, flattened or not.
 			list_prefix = prefix;
-		} else if (shape.flattened) {
-			// Flattened: entries hang off the parent; a locationName on the list's member
-			// replaces the last path segment.
+		} else if (shape.flattened || member_flattened) {
+			// Flattened (on the shape or on the member reference): entries hang off the
+			// parent; a locationName on the list's member replaces the last path segment.
 			list_prefix = prefix;
 			if (!shape.list_member_location_name.empty()) {
 				auto dot = prefix.rfind('.');
@@ -105,7 +105,7 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 		break;
 	}
 	case AwsShapeType::MAP: {
-		auto full_prefix = shape.flattened ? prefix : prefix + ".entry";
+		auto full_prefix = (shape.flattened || member_flattened) ? prefix : prefix + ".entry";
 		auto key_name = shape.map_key_location_name.empty() ? "key" : shape.map_key_location_name;
 		auto value_name = shape.map_value_location_name.empty() ? "value" : shape.map_value_location_name;
 		idx_t i = 1;
@@ -135,7 +135,7 @@ void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const Aw
 		auto array = node.AsArray();
 		auto inner_name =
 		    member_shape.list_member_location_name.empty() ? "member" : member_shape.list_member_location_name;
-		if (member_shape.flattened) {
+		if (member_shape.flattened || member.flattened) {
 			// Repeated <locationName> elements straight under the parent.
 			for (size_t i = 0; i < array.GetLength(); i++) {
 				writer.Open(member.location_name);
@@ -273,9 +273,10 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 				continue; // filled from the response headers by the caller
 			}
 			auto &member_shape = model.RequireShape(member.shape);
-			if (member_shape.type == AwsShapeType::LIST && member_shape.flattened) {
-				// Flattened: repeated elements named by the member's locationName (falling back
-				// to the list member's own name) directly under this node.
+			if (member_shape.type == AwsShapeType::LIST && (member_shape.flattened || member.flattened)) {
+				// Flattened (on the shape or on the member reference): repeated elements named by
+				// the member's locationName (falling back to the list member's own name) directly
+				// under this node.
 				auto elements = node.Children(member.location_name);
 				if (elements.empty() && !member_shape.list_member_location_name.empty()) {
 					elements = node.Children(member_shape.list_member_location_name);

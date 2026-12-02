@@ -90,6 +90,33 @@ FROM aws_sdk_call('s3 delete-objects',
 ----
 POST	<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>a</Key></Object><Object><Key>b</Key><VersionId>v2</VersionId></Object><Quiet>true</Quiet></Delete>
 
+# rest-xml MEMBER-level flattened: LifecycleRuleAndOperator.Tags carries flattened on the
+# member REFERENCE ({shape: TagSet, flattened: true, locationName: Tag}), not on the list
+# shape - it must serialize identically: repeated <Tag> elements directly under <And>.
+# The expected body is botocore's own serialization of the same input (and the conformance
+# sweep re-checks every s3 operation the same way).
+query II
+SELECT call_request.method, call_request.body
+FROM aws_sdk_call('s3 put-bucket-lifecycle-configuration',
+                  inputs := {Bucket: 'my-bucket',
+                             LifecycleConfiguration: {Rules: [{
+                                 Expiration: {Days: 30}, ID: 'r1',
+                                 Filter: {'And': {Prefix: 'logs/', Tags: [{Key: 'team', Value: 'data'}, {Key: 'env', Value: 'prod'}]}},
+                                 Status: 'Enabled'}]}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+PUT	<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><Expiration><Days>30</Days></Expiration><ID>r1</ID><Filter><And><Prefix>logs/</Prefix><Tag><Key>team</Key><Value>data</Value></Tag><Tag><Key>env</Key><Value>prod</Value></Tag></And></Filter><Status>Enabled</Status></Rule></LifecycleConfiguration>
+
+# The response direction of the same member-level flattened list: repeated <Tag> elements
+# under <And> parse back into the Tags member (expected value = botocore's parse of the
+# same XML).
+query I
+SELECT aws_sdk_parse_response('s3 get-bucket-lifecycle-configuration', 200, '{}',
+    '<?xml version="1.0" encoding="UTF-8"?><LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><Expiration><Days>30</Days></Expiration><ID>r1</ID><Filter><And><Prefix>logs/</Prefix><Tag><Key>team</Key><Value>data</Value></Tag><Tag><Key>env</Key><Value>prod</Value></Tag></And></Filter><Status>Enabled</Status></Rule></LifecycleConfiguration>',
+    false);
+----
+{"output":{"Rules":[{"Expiration":{"Days":30},"Filter":{"And":{"Prefix":"logs/","Tags":[{"Key":"team","Value":"data"},{"Key":"env","Value":"prod"}]}},"ID":"r1","Status":"Enabled"}]}}
+
 # A dotted bucket name cannot ride the TLS wildcard, so the ruleset keeps it path-style;
 # an endpoint override whose host is an IP literal is path-style too (the ruleset's
 # parseURL(...).isIp branch - what lets the stub harness serve S3 calls).

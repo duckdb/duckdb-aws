@@ -9,6 +9,7 @@
 #include "duckdb/main/database.hpp"
 
 #include <aws/core/utils/json/JsonSerializer.h>
+#include <algorithm>
 #include <regex>
 #include <zlib.h>
 
@@ -279,6 +280,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				if (entry.second.KeyExists("queryName")) {
 					member.query_name = FromAws(entry.second.GetString("queryName"));
 				}
+				member.flattened = entry.second.KeyExists("flattened") && entry.second.GetBool("flattened");
 				member.idempotency_token =
 				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
 				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
@@ -601,6 +603,36 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	for (const auto &entry : view.GetObject("shapes").GetAllObjects()) {
 		auto name = FromAws(entry.first);
 		model->shapes[name] = ParseShape(name, entry.second);
+	}
+	// A member-level "flattened" is collected as the generic gate token "member:flattened"
+	// before the target shapes are known. Refine it now that every shape is parsed: on a
+	// structure member reference C2J merges the trait into the target shape, so the
+	// implementation status is the target's kind - list ("member:flattened", mirroring
+	// "shape:flattened") or map ("member:flattenedMap", mirroring "shape:flattenedMap").
+	// A "flattened" on a list's member or a map's key/value reference keeps its own refused
+	// token: no known model carries one and the serializers do not merge it there. A
+	// "flattened": false is the default wrapped form and gates nothing.
+	for (auto &entry : model->shapes) {
+		auto &shape = entry.second;
+		auto generic = std::find(shape.gate_tokens.begin(), shape.gate_tokens.end(), "member:flattened");
+		if (generic == shape.gate_tokens.end()) {
+			continue;
+		}
+		set<string> tokens(shape.gate_tokens.begin(), shape.gate_tokens.end());
+		tokens.erase("member:flattened");
+		if (shape.type == AwsShapeType::STRUCTURE) {
+			for (auto &member : shape.members) {
+				if (!member.flattened) {
+					continue;
+				}
+				auto target = model->shapes.find(member.shape);
+				bool is_map = target != model->shapes.end() && target->second.type == AwsShapeType::MAP;
+				tokens.insert(is_map ? "member:flattenedMap" : "member:flattened");
+			}
+		} else {
+			tokens.insert("member:ref:flattened");
+		}
+		shape.gate_tokens.assign(tokens.begin(), tokens.end());
 	}
 	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: recovered
 	// from the raw JSON text, because XML request bodies are ordered (xs:sequence).

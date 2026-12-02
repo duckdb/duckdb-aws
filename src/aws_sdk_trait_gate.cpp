@@ -24,6 +24,9 @@
 //!   in:/out: + member:<key>          member-level key
 //!   in:/out: + member:location:<v>   value-qualified member location
 //!   in:/out: + member:xmlNamespace:payload   xmlns on a payload root (vs a nested member)
+//!   in:/out: + member:flattened[Map] flattened on a structure member reference, refined by
+//!                                    the target's kind; member:ref:flattened is the same
+//!                                    key on a list/map member reference (always refused)
 //! A handful of tokens are implemented for some protocols only; that conditional logic is
 //! ProtocolConditional() below, kept next to the table.
 
@@ -108,11 +111,13 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "member:locationName",         // wire names everywhere the serializers look
     "member:xmlNamespace:payload", // xmlns on the payload root element (rest-xml)
     // --- member level, direction-specific ---
+    "in:member:flattened",            // flattened LISTS via a member reference, like shape:flattened
     "in:member:hostLabel",            // fills the operation's endpoint.hostPrefix labels
     "in:member:idempotencyToken",     // auto-filled UUID when absent (fixed under dry_run)
     "out:member:location:statusCode", // filled from the HTTP status
     "member:queryName",               // the ec2 protocol's form-key name; inert elsewhere
     "out:member:eventheader",         // event frame headers land in the per-event row
+    "out:member:flattened",           // response side of member-level flattened lists
     "out:member:eventpayload",        // the event's payload member fills the row
     "out:shape:event",                // response event shapes decode to VARIANT rows
     "out:shape:eventstream",          // response event streams: one row per decoded frame
@@ -134,6 +139,17 @@ bool ProtocolConditional(const string &token, const string &protocol, bool &impl
 		return true;
 	}
 	if (token == "out:shape:flattenedMap") {
+		implemented = !xml_responses;
+		return true;
+	}
+	// Member-level flattened on a MAP target (none exists in the baked models; the token is
+	// refined by aws_sdk_models.cpp once the target shape is known): same status as the
+	// shape-level trait.
+	if (token == "in:member:flattenedMap") {
+		implemented = !xml_requests;
+		return true;
+	}
+	if (token == "out:member:flattenedMap") {
 		implemented = !xml_responses;
 		return true;
 	}
