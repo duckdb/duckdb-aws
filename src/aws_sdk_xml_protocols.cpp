@@ -41,7 +41,7 @@ Aws::String ToAws(const string &s) {
 //===--------------------------------------------------------------------===//
 
 void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, JsonView node, const string &prefix,
-                        vector<pair<string, string>> &params) {
+                        vector<pair<string, string>> &params, const string &member_format = string()) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
@@ -51,7 +51,7 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 				continue;
 			}
 			auto child_prefix = prefix.empty() ? member.location_name : prefix + "." + member.location_name;
-			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params);
+			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params, member.timestamp_format);
 		}
 		break;
 	}
@@ -95,7 +95,7 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 		break;
 	}
 	default:
-		params.emplace_back(prefix, AwsJsonScalarToText(node, shape, "query"));
+		params.emplace_back(prefix, AwsJsonScalarToText(node, shape, "query", member_format));
 	}
 }
 
@@ -103,7 +103,8 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 // rest-xml: request body serialization
 //===--------------------------------------------------------------------===//
 
-void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node);
+void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node,
+                   const string &member_format = string());
 
 void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const AwsMember &member, JsonView node) {
 	auto &member_shape = model.RequireShape(member.shape);
@@ -130,11 +131,12 @@ void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const Aw
 		return;
 	}
 	writer.Open(member.location_name);
-	WriteXmlShape(writer, model, member.shape, node);
+	WriteXmlShape(writer, model, member.shape, node, member.timestamp_format);
 	writer.Close();
 }
 
-void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node) {
+void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node,
+                   const string &member_format) {
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
@@ -168,7 +170,7 @@ void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const str
 		// Lists are serialized by WriteXmlMember, which owns the element naming.
 		throw InternalException("WriteXmlShape reached a bare list shape '%s'", shape.name);
 	default:
-		writer.Text(AwsJsonScalarToText(node, shape, "body"));
+		writer.Text(AwsJsonScalarToText(node, shape, "body", member_format));
 	}
 }
 
@@ -424,15 +426,17 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 						                                               "querystring"));
 					}
 				} else {
-					request.query.emplace_back(member.location_name,
-					                           AwsJsonScalarToText(node, member_shape, "querystring"));
+					request.query.emplace_back(
+					    member.location_name,
+					    AwsJsonScalarToText(node, member_shape, "querystring", member.timestamp_format));
 				}
 				continue;
 			}
 			if (member.location == "header") {
 				if (present) {
-					request.headers.emplace_back(member.location_name,
-					                             AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header"));
+					request.headers.emplace_back(
+					    member.location_name,
+					    AwsJsonScalarToText(inputs.GetObject(key), member_shape, "header", member.timestamp_format));
 				}
 				continue;
 			}
