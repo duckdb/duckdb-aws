@@ -659,7 +659,10 @@ conformance: [docs/aws_sdk_call_coverage.md](docs/aws_sdk_call_coverage.md)). Th
 are stored compressed per service (~4.6 MB total) and decompressed lazily on first use.
 
 - `aws_sdk_models_version()` reports the baked provenance:
-  `STRUCT(botocore_version, botocore_commit, botocore_date, service_count)`.
+  `STRUCT(botocore_version, botocore_commit, botocore_date, service_count,
+  generated_service_count)` - `service_count` is what this build compiled in,
+  `generated_service_count` what the generator emitted (they differ only when
+  `AWS_BAKED_SERVICES` restricts the set).
 - `SET aws_sdk_models_path = '/path/to/botocore/data'` is an **override**, not the way to
   reach other services: a directory that contains a service shadows its baked model (with
   a logged warning), e.g. to try a newer model revision. Services absent from both the

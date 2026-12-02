@@ -11,11 +11,11 @@ require aws
 
 require json
 
-query IIII
-SELECT v.botocore_version, v.botocore_commit, v.botocore_date, v.service_count
+query IIIII
+SELECT v.botocore_version, v.botocore_commit, v.botocore_date, v.service_count, v.generated_service_count
 FROM (SELECT aws_sdk_models_version() AS v);
 ----
-1.44.17	68dc87f17df7e9645bd73eb81db04c4b956ec865	2026-12-01	455
+1.44.17	68dc87f17df7e9645bd73eb81db04c4b956ec865	2026-12-01	455	455
 
 # The baked set resolves without any aws_sdk_models_path: a service far outside the old
 # six-service allowlist binds from the baked models alone (dry_run, nothing sent).

@@ -574,7 +574,10 @@ void ModelsVersionExec(DataChunk &args, ExpressionState &state, Vector &result) 
 	values.emplace_back("botocore_version", Value(BAKED_AWS_BOTOCORE_VERSION));
 	values.emplace_back("botocore_commit", Value(BAKED_AWS_BOTOCORE_COMMIT));
 	values.emplace_back("botocore_date", Value(BAKED_AWS_BOTOCORE_DATE));
+	// service_count is what THIS build compiled in (AWS_BAKED_SERVICES can restrict it);
+	// generated_service_count is what the generator emitted into src/aws_models/.
 	values.emplace_back("service_count", Value::UINTEGER(BAKED_AWS_MODEL_COUNT));
+	values.emplace_back("generated_service_count", Value::UINTEGER(BAKED_AWS_GENERATED_SERVICE_COUNT));
 	result.Reference(Value::STRUCT(std::move(values)), count_t(args.size()));
 }
 
@@ -582,7 +585,8 @@ LogicalType ModelsVersionType() {
 	return LogicalType::STRUCT({{"botocore_version", LogicalType::VARCHAR},
 	                            {"botocore_commit", LogicalType::VARCHAR},
 	                            {"botocore_date", LogicalType::VARCHAR},
-	                            {"service_count", LogicalType::UINTEGER}});
+	                            {"service_count", LogicalType::UINTEGER},
+	                            {"generated_service_count", LogicalType::UINTEGER}});
 }
 
 } // namespace
