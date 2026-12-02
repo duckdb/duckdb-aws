@@ -18,7 +18,6 @@
 #include <aws/core/utils/json/JsonSerializer.h>
 #include <mutex>
 #include <regex>
-#include <zlib.h>
 
 namespace duckdb {
 
@@ -188,24 +187,13 @@ struct PartitionEntry {
 	JsonValue outputs; // {name, dnsSuffix, dualStackDnsSuffix, supportsFIPS, supportsDualStack, implicitGlobalRegion}
 };
 
-string InflateBlob(const BakedAwsBlob &blob) {
-	string result;
-	result.resize(blob.uncompressed_size);
-	uLongf dest_len = blob.uncompressed_size;
-	auto rc = uncompress(reinterpret_cast<Bytef *>(&result[0]), &dest_len, blob.data, blob.compressed_size);
-	if (rc != Z_OK || dest_len != blob.uncompressed_size) {
-		throw InternalException("failed to decompress the baked partitions.json (zlib rc %d)", rc);
-	}
-	return result;
-}
-
 const vector<PartitionEntry> &Partitions() {
 	static std::mutex partitions_mutex;
 	static bool parsed = false;
 	static vector<PartitionEntry> partitions;
 	std::lock_guard<std::mutex> guard(partitions_mutex);
 	if (!parsed) {
-		JsonValue doc(ToAws(InflateBlob(BAKED_AWS_PARTITIONS)));
+		JsonValue doc(ToAws(InflateBakedAwsBlob(BAKED_AWS_PARTITIONS)));
 		if (!doc.WasParseSuccessful()) {
 			throw InternalException("failed to parse the baked partitions.json");
 		}

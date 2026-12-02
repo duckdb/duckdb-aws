@@ -24,14 +24,7 @@ string FromAws(const Aws::String &s) {
 }
 
 string Inflate(const BakedAwsBlob &blob) {
-	string result;
-	result.resize(blob.uncompressed_size);
-	uLongf dest_len = blob.uncompressed_size;
-	auto rc = uncompress(reinterpret_cast<Bytef *>(&result[0]), &dest_len, blob.data, blob.compressed_size);
-	if (rc != Z_OK || dest_len != blob.uncompressed_size) {
-		throw InternalException("failed to decompress a baked AWS service model (zlib rc %d)", rc);
-	}
-	return result;
+	return InflateBakedAwsBlob(blob);
 }
 
 JsonValue ParseJson(const string &text, const char *what) {
@@ -713,8 +706,8 @@ unordered_map<string, shared_ptr<const AwsServiceModel>> model_cache;
 
 optional_ptr<const BakedAwsModel> FindBakedModel(const string &service) {
 	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
-		if (StringUtil::CIEquals(BAKED_AWS_MODELS[i].service, service)) {
-			return &BAKED_AWS_MODELS[i];
+		if (StringUtil::CIEquals(BAKED_AWS_MODELS[i]->service, service)) {
+			return BAKED_AWS_MODELS[i];
 		}
 	}
 	return nullptr;
@@ -743,7 +736,7 @@ string ReadWholeFile(FileSystem &fs, const string &path) {
 vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_path) {
 	vector<string> result;
 	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
-		result.push_back(BAKED_AWS_MODELS[i].service);
+		result.push_back(BAKED_AWS_MODELS[i]->service);
 	}
 	if (fs && !models_path.empty() && fs->DirectoryExists(models_path)) {
 		fs->ListFiles(models_path, [&](const string &name, bool is_dir) {
@@ -756,6 +749,35 @@ vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_p
 }
 
 } // namespace
+
+string InflateBakedAwsBlob(const BakedAwsBlob &blob) {
+	// A blob is split into string-literal chunks (aws_baked_models.hpp explains why), so
+	// stream them through one z_stream rather than reassembling a contiguous buffer.
+	string result;
+	result.resize(blob.uncompressed_size);
+	z_stream zs {};
+	auto rc = inflateInit(&zs);
+	if (rc != Z_OK) {
+		throw InternalException("failed to decompress a baked AWS service model (inflateInit rc %d)", rc);
+	}
+	zs.next_out = reinterpret_cast<Bytef *>(&result[0]);
+	zs.avail_out = blob.uncompressed_size;
+	uint32_t remaining = blob.compressed_size;
+	for (uint32_t i = 0; i < blob.chunk_count && rc == Z_OK; i++) {
+		auto len = MinValue<uint32_t>(remaining, BAKED_AWS_CHUNK_BYTES);
+		// zlib's next_in is non-const unless ZLIB_CONST is defined; inflate never writes it.
+		zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(blob.chunks[i]));
+		zs.avail_in = len;
+		remaining -= len;
+		rc = inflate(&zs, i + 1 == blob.chunk_count ? Z_FINISH : Z_NO_FLUSH);
+	}
+	auto total_out = zs.total_out;
+	inflateEnd(&zs);
+	if (rc != Z_STREAM_END || total_out != blob.uncompressed_size) {
+		throw InternalException("failed to decompress a baked AWS service model (zlib rc %d)", rc);
+	}
+	return result;
+}
 
 //===--------------------------------------------------------------------===//
 // AwsServiceModel
@@ -877,11 +899,11 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		if (baked) {
 			auto service_json = Inflate(baked->service_model);
 			string paginators_json;
-			if (baked->paginators.data) {
+			if (baked->paginators.chunks) {
 				paginators_json = Inflate(baked->paginators);
 			}
 			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json);
-			if (baked->ruleset.data) {
+			if (baked->ruleset.chunks) {
 				parsed->endpoint_ruleset_json = Inflate(baked->ruleset);
 			}
 			model = std::move(parsed);
