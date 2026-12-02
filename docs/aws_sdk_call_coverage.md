@@ -1,4 +1,4 @@
-# aws_sdk_call conformance coverage (round 5)
+# aws_sdk_call conformance coverage (round 6)
 
 The interpreter measured against botocore as the oracle: for every operation of every
 service in a botocore `data` checkout (2026-12-02, 488 service directories), build the
@@ -32,17 +32,37 @@ puts json before smithy-rpc-v2-cbor, so the 7 cbor services here are the cbor-on
 the protocol itself is exercised by 15 + 35 official vector cases both directions and the
 41 dual-protocol services' models parse under both.)
 
-No service has a FAIL; there is no per-service failure table to show.
+No service has a FAIL; there is no per-service failure table to show. Round 6 re-ran the
+sweep after its fixes with an identical result - and, for the first time, actually signed
+with the harness's fake credentials (see "Structural blind spots" below).
 
 ## The other layers
 
 | layer | result |
 |---|---|
-| official protocol vectors (input + output, 6 protocols) | 535 pass / **0 fail** / 119 gated / 78 on botocore's own ignore list |
-| smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass** (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
+| official protocol vectors (input + output, 6 protocols) | 566 pass / **0 fail** / 88 gated / 78 on botocore's own ignore list (round 5: 535 / 119 gated - rfc822 response timestamps left the gate) |
+| repo-local protocol vectors (`test/aws_sdk_call_vectors`: sparse nulls json/rest-json/cbor both directions, CBOR timestamps past 2^63) | **14 / 14 pass** |
+| smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass**, URL **and** signing properties: the 811 cases with `authSchemes` expectations assert signingName / signingRegion / disableDoubleEncoding (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
+| event-stream decoder, crafted + fuzzed frames under ASAN | 13 crafted CRC-valid malformed frames pinned in SQL; 5,013 frames ASAN-clean (round 5's decoder: heap-buffer-overflow READ 65535) |
 | offline stub tests (responses, pagination, retries, event streams) | 77 + 63 + 63 assertions green |
 | moto server-mode integration (one op per protocol + error rows) | 19 assertions green |
-| offline unit suite | 715 assertions / 22 cases green |
+| offline unit suite | 739 assertions / 23 cases green |
+
+## Structural blind spots (why green is not the whole story)
+
+The round-5 review found three real wire bugs in a fully green run, each in a spot no
+layer could see. Round 6 fixed the bugs and closed what it could of the spots:
+
+| blind spot | bug it hid (round 5) | round-6 coverage |
+|---|---|---|
+| the sweep's generator never emits NULLs; the official vectors have zero sparse cases | sparse list/map nulls silently dropped from JSON bodies (rds-data array params shift position) | local vectors, both directions, json/rest-json/cbor; testsvc pins |
+| the sweep strips Authorization; the endpoint runner compared URLs only | s3tables / s3outposts single-encoded their canonical path (SignatureDoesNotMatch on reserved-char labels) | endpoint runner asserts authSchemes (811 cases); the encoding rule is one pinned helper |
+| the trait gate tokenizes only explicit keys, not location defaults | default-rfc822 header timestamps threw in typed mode after a successful call | timestamps parse in every rendering; 31 vector cases un-gated |
+| the sweep's secret silently failed to create (httpfs not loaded with autoload off) | every dry_run was signed with the host's real credential chain | harness fails closed, `aws_default_credentials=false`, verified AKIDEXAMPLE |
+
+Still open: generated strings are all `x1` (uri-label encoding is vector-covered only), and
+no layer compares Authorization byte-for-byte with botocore. Growing the generator (one
+NULL per sparse member, reserved characters in one label per op) is the cheapest next step.
 
 ## Gated operations by trait (what the 610 are)
 
@@ -83,5 +103,5 @@ linking aws-crt-cpp or hand-rolling ECDSA-P256 SigV4A - documented gap.
 
 Round-4 baseline on this harness (before the gate and the round-5 traits): 7,625 PASS /
 9,704 FAIL. The gate plus the trait work moved everything buildable to PASS or an explicit
-GATE: 19,971 PASS / 0 FAIL. The gated set is the work queue for a future round, in
+GATE: 19,971 PASS / 0 FAIL (unchanged by round 6, whose fixes sit in the blind spots above). The gated set is the work queue for a future round, in
 exactly the order of the table above.

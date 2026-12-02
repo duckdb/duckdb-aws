@@ -26,6 +26,14 @@ with the layers as the referee.
   idempotencyToken determinism under dry_run, jsonvalue headers).
 - `test/sql/aws_sdk_endpoint_rules.test` — a representative offline slice of endpoint
   resolution against the baked rulesets, plus `aws_sdk_resolve_endpoint()` error rules.
+- `test/sql/aws_sdk_eventstream_frames.test` — the event-stream decoder against 13
+  CRC-VALID malformed frames (oversize name/string/bytes lengths, truncation at every
+  field, a zero-length name, a wrapping headers_length, an unknown value type), each
+  pinned to its error; frames come from `scripts/aws_sdk_call_test/eventstream_frames.py`.
+- `aws_sdk_call_api_tests()` (run from aws_sdk_call.test) — C++-level pins, including the
+  SigV4 canonical-path encoding rule (`AwsSigningDoubleEncodesPath`: s3/s3control single,
+  s3tables/s3outposts and everyone else double, explicit authSchemes override) and the
+  parsed-ruleset cache's identity keying (a model reusing a dead model's address).
 
 **Proves:** the SQL surface and the exact behaviors the repo relies on. **Cannot catch:**
 anything about services that are not baked, or real response bodies.
@@ -47,14 +55,21 @@ the comparison mirrors the documented exemptions of botocore's own vector runner
 no rest-xml Content-Type, no non-JSON rest-json payload Content-Type, joins header lists
 with ',', and adds `; charset=utf-8` to form bodies).
 
+The same target then runs the repo-local vectors in `test/aws_sdk_call_vectors/`
+(same format, empty ignore list): sparse list/map nulls in both directions for json,
+rest-json and smithy-rpc-v2-cbor, dense maps dropping wire nulls, and CBOR timestamps past
+2^63. They exist because the official suites contain **zero sparse cases** - which is how
+round 5 shipped sparse nulls silently dropped from JSON bodies with every layer green.
+Add a local vector whenever a bug class turns out to have no official case.
+
 **Proves:** every modelled trait's wire behavior in isolation, including edge cases no
-real service exercises (non-finite floats, quoted header lists, label escaping, sparse
-collections, unions). **Cannot catch:** real-model interactions (the vectors' models are
+real service exercises (non-finite floats, quoted header lists, label escaping, unions,
+and - via the local vectors - sparse collections). **Cannot catch:** real-model interactions (the vectors' models are
 synthetic) and endpoint resolution (their endpoints are fixed).
 
 Expected state: FAIL 0; GATED = cases using gated traits (querystring xmlName variants,
 XML attributes, flattened XML maps on responses, request event streams); SKIP = botocore's
-own ignore list. Extend: new protocol = nothing (the runner picks up every vector file);
+own ignore list. Local vectors: all PASS. Extend: new protocol = nothing (the runner picks up every vector file);
 new trait = implement until its cases leave GATED.
 
 ## Layer 2: the endpoint-rules vectors
@@ -65,7 +80,11 @@ The complete official smithy `endpointTests` corpus (11,942 runnable cases over 
 services) against the rules engine, via `aws_sdk_resolve_endpoint()`. Offline, ~1 min.
 
 **Proves:** the whole rules language - partitions, FIPS/dual-stack, S3 virtual host /
-access points / outposts / express, DSQL and sagemaker per-host rules, error rules.
+access points / outposts / express, DSQL and sagemaker per-host rules, error rules - and,
+since round 6, the resolved **signing properties**: the 811 cases whose expectation carries
+`authSchemes` assert signingName, signingRegion, disableDoubleEncoding and sigv4a-only
+resolutions, not just the URL. (Round 5 compared URLs only, so a mis-signing rule - s3tables
+single-encoding its canonical path - was invisible here.)
 **Cannot catch:** parameter BINDING (whether a call feeds the right contextParams in);
 that is layer 3's and layer 4's job. Expected: PASS == runnable. ~2,900 cases are skipped
 structurally: `operationInputs`-style cases (they need a full client) and vector services
@@ -85,7 +104,24 @@ invalidate the whole database).
 
 **Proves:** the interpreter and botocore produce the same request for every operation
 whose request botocore itself can build, real models included. **Cannot catch:** response
-handling (nothing is sent), and anything botocore also gets wrong.
+handling (nothing is sent), anything botocore also gets wrong, and three structural blind
+spots worth keeping in mind before trusting a green run:
+
+1. **The generator never emits NULLs** and every generated string is `x1`, so sparse
+   serialization and uri-label percent-encoding are covered only by the vectors (layer 1),
+   never by real models here.
+2. **Signatures are stripped** before comparison, so signing rules (canonical-path
+   encoding, signing name/region) are invisible; layer 2's authSchemes assertions and the
+   api-test pins cover them.
+3. **The trait gate tokenizes only EXPLICIT model keys**, so location DEFAULTS (header
+   timestamps default to RFC822) reach code paths whose explicit spelling may be gated -
+   round 5's typed-mode crash on `s3 head-object`'s Last-Modified lived there.
+
+The runner signs with the fake `AKIDEXAMPLE` secret and fails closed: setup runs under
+`.bail on`, `aws_default_credentials` is off, and a batch that never reaches its first
+operation raises instead of reporting per-operation failures. (Before round 6 the secret
+silently failed to create - httpfs was not loaded with autoload off - and every dry_run
+was signed with the host's real credential chain.)
 
 Expected: FAIL 0 (see the coverage doc for the GATED/EXCLUDED breakdown). Extend: nothing
 to do for new services - re-run against a fresh checkout; regressions name the operation
@@ -113,6 +149,18 @@ follow-ups).
 
 **Proves:** full request→response round trips including transport, retry and error paths.
 **Cannot catch:** AWS-side semantics moto models differently.
+
+## Memory safety: the event-stream decoder under ASAN
+
+    CXX=clang++ scripts/aws_sdk_call_test/asan_eventstream/run.sh [decoder.cpp] [fuzz-count]
+
+Compiles `src/aws_sdk_eventstream.cpp` with `-fsanitize=address` against the release
+build's libduckdb (no ASAN build of DuckDB needed) and feeds it the 13 crafted frames plus
+N seeded random mutations of a valid frame (default 5,000), each copied into an
+exactly-sized heap buffer so any over-read lands in a redzone. ~30 s after `make release`.
+Pass a different decoder file to A/B a change: round 5's decoder fails with
+`heap-buffer-overflow READ of size 65535` on the first crafted frame; the current one is
+clean over all 5,013. Not in CI yet (it needs clang with ASAN runtime).
 
 ## Layer 5: the live canary
 
@@ -146,5 +194,6 @@ environment per release.
   optional discovery (dynamodb) is a no-op like botocore's default.
 - Smaller gated traits, all named in the gate table and counted in the coverage doc:
   flattened XML maps and XML attributes on responses, nested (non-payload) xmlNamespace
-  on requests, out-direction rfc822/XML-unixTimestamp timestamp formats, sparse
-  collections on XML wires, `requestcompression`, member-level `enum`.
+  on requests, out-direction XML-unixTimestamp timestamps, sparse collections on XML
+  wires, `requestcompression`, member-level `enum`. (Out-direction rfc822 left the gate in
+  round 6: response timestamps parse in every wire rendering.)
