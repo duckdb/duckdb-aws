@@ -44,24 +44,24 @@ SELECT aws_sdk_resolve_endpoint('cloudformation', '{"Region": "eu-central-1", "U
 query I
 SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "my-bucket"}');
 ----
-{"url":"https://my-bucket.s3.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"https://my-bucket.s3.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 query I
 SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "dotted.bucket"}');
 ----
-{"url":"https://s3.eu-central-1.amazonaws.com/dotted.bucket","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"https://s3.eu-central-1.amazonaws.com/dotted.bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 query I
 SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "my-bucket", "ForcePathStyle": true}');
 ----
-{"url":"https://s3.eu-central-1.amazonaws.com/my-bucket","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"https://s3.eu-central-1.amazonaws.com/my-bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 # An S3 access-point ARN resolves to the access-point host and keeps SigV4.
 query I
 SELECT aws_sdk_resolve_endpoint('s3',
     '{"Region": "eu-central-1", "Bucket": "arn:aws:s3:eu-central-1:123456789012:accesspoint/myap"}');
 ----
-{"url":"https://myap-123456789012.s3-accesspoint.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"https://myap-123456789012.s3-accesspoint.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 # A custom endpoint flows through the rules as SDK::Endpoint: an IP host is never
 # virtual-hosted, a name host is.
@@ -69,13 +69,13 @@ query I
 SELECT aws_sdk_resolve_endpoint('s3',
     '{"Region": "eu-central-1", "Bucket": "my-bucket", "Endpoint": "http://127.0.0.1:9000"}');
 ----
-{"url":"http://127.0.0.1:9000/my-bucket","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"http://127.0.0.1:9000/my-bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 query I
 SELECT aws_sdk_resolve_endpoint('s3',
     '{"Region": "eu-central-1", "Bucket": "my-bucket", "Endpoint": "https://minio.example.com"}');
 ----
-{"url":"https://my-bucket.minio.example.com","signingName":"s3","signingRegion":"eu-central-1"}
+{"url":"https://my-bucket.minio.example.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
 
 # Error rules surface as errors (FIPS+custom endpoint is a modelled contradiction).
 query I

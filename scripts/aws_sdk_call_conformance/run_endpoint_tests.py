@@ -55,6 +55,30 @@ def load_cases(models_dir, only=None):
     return cases
 
 
+def compare_auth_schemes(properties, got):
+    """Assert the expected sigv4 authScheme's signing properties against the engine's
+    output. The engine reports the scheme it would sign with (sigv4 preferred), so a
+    sigv4a-only expectation is checked via the sigv4aOnly flag."""
+    schemes = properties.get("authSchemes") or []
+    if not schemes:
+        return []
+    sigv4 = next((s for s in schemes if s.get("name") == "sigv4"), None)
+    diffs = []
+    if sigv4 is None:
+        if all(s.get("name") == "sigv4a" for s in schemes) and not got.get("sigv4aOnly"):
+            diffs.append("expected a sigv4a-only resolution, engine did not flag it")
+        return diffs
+    for vector_key, engine_key in (("signingName", "signingName"), ("signingRegion", "signingRegion")):
+        want = sigv4.get(vector_key)
+        if want is not None and got.get(engine_key) != want:
+            diffs.append(f"authSchemes {vector_key}: expected {want!r} got {got.get(engine_key)!r}")
+    want_dde = sigv4.get("disableDoubleEncoding")
+    if want_dde is not None and bool(got.get("disableDoubleEncoding")) != want_dde:
+        diffs.append(f"authSchemes disableDoubleEncoding: expected {want_dde} "
+                     f"got {got.get('disableDoubleEncoding')}")
+    return diffs
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--models", required=True, help="aws-sdk-js-v3 codegen/sdk-codegen/aws-models")
@@ -142,6 +166,12 @@ def main():
             want_url = expect["endpoint"].get("url")
             if got.get("url") == want_url:
                 record["verdict"] = "PASS"
+                # The expected authSchemes properties (signingName, signingRegion,
+                # disableDoubleEncoding) are part of the contract: a URL can match while
+                # the request would be mis-signed (round-5 review F2 was exactly that).
+                diffs = compare_auth_schemes(expect["endpoint"].get("properties", {}), got)
+                if diffs:
+                    record.update(verdict="FAIL", reason="; ".join(diffs))
             else:
                 record.update(verdict="FAIL", reason=f"expected {want_url}, got {got.get('url') or got.get('error')}")
         else:

@@ -10,6 +10,7 @@
 #include "aws_http_client.hpp"
 #include "aws_sdk_call.hpp"
 #include "aws_sdk_call_functions.hpp"
+#include "aws_sdk_endpoint_rules.hpp"
 #include "aws_sdk_interpreter.hpp"
 #include "aws_client.hpp"
 #include "rds/rds_utils.hpp"
@@ -195,6 +196,36 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		if (result.request.method != "GET" ||
 		    result.request.url != "https://s3tables.us-east-1.amazonaws.com/buckets?maxBuckets=2") {
 			return result.request.method + " " + result.request.url;
+		}
+		return string();
+	});
+	RunApiTest(state, "SigV4 path encoding follows authSchemes/signatureVersion, not the signing name", [&] {
+		// Round-5 review F2: a "signing name starts with s3" heuristic mis-signed s3tables
+		// and s3outposts, whose metadata is plain v4 (botocore double-encodes their
+		// canonical paths). Only signatureVersion s3 (s3) / s3v4 (s3control) - or an
+		// explicit authSchemes disableDoubleEncoding - selects the single encoding.
+		auto s3tables = AwsSdkCall::Resolve(context, "s3tables list-table-buckets");
+		if (!AwsSigningDoubleEncodesPath(*s3tables.model, nullptr)) {
+			return string("s3tables must double-encode its canonical path");
+		}
+		auto s3 = AwsSdkCall::Resolve(context, "s3 list-buckets");
+		if (AwsSigningDoubleEncodesPath(*s3.model, nullptr)) {
+			return string("s3 must sign the single-encoded path");
+		}
+		AwsServiceModel s3v4_model; // s3control's metadata shape
+		s3v4_model.signature_version = "s3v4";
+		if (AwsSigningDoubleEncodesPath(s3v4_model, nullptr)) {
+			return string("signatureVersion s3v4 must sign the single-encoded path");
+		}
+		AwsResolvedEndpoint resolved;
+		resolved.has_disable_double_encoding = true;
+		resolved.disable_double_encoding = true;
+		if (AwsSigningDoubleEncodesPath(*s3tables.model, &resolved)) {
+			return string("authSchemes disableDoubleEncoding=true must win over the metadata");
+		}
+		resolved.disable_double_encoding = false;
+		if (!AwsSigningDoubleEncodesPath(*s3.model, &resolved)) {
+			return string("authSchemes disableDoubleEncoding=false must win over the metadata");
 		}
 		return string();
 	});

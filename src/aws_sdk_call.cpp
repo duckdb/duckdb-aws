@@ -472,6 +472,9 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 			if (resolved.sigv4a_only) {
 				reply.WithBool("sigv4aOnly", true);
 			}
+			if (resolved.has_disable_double_encoding) {
+				reply.WithBool("disableDoubleEncoding", resolved.disable_double_encoding);
+			}
 			if (!resolved.headers.empty()) {
 				JsonValue headers;
 				headers.AsObject(JsonValue());

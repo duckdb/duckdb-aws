@@ -1584,6 +1584,16 @@ LogicalType AwsCallRequestType() {
 // Public: signing and execution
 //===--------------------------------------------------------------------===//
 
+bool AwsSigningDoubleEncodesPath(const AwsServiceModel &model, const AwsResolvedEndpoint *resolved) {
+	if (resolved && resolved->has_disable_double_encoding) {
+		return !resolved->disable_double_encoding;
+	}
+	// botocore selects S3SigV4Auth (canonical path = the single encoding, no re-encode) for
+	// metadata signatureVersion "s3" (s3) and "s3v4" (s3control) only; everything else -
+	// including s3tables and s3outposts, which are plain "v4" - re-encodes per SigV4.
+	return model.signature_version != "s3" && model.signature_version != "s3v4";
+}
+
 AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs,
                                        const string &region, const string &endpoint_url,
                                        const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &credentials,
@@ -1702,10 +1712,14 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		auto signing_name =
 		    (resolved && !resolved->signing_name.empty()) ? resolved->signing_name : model.SigningName();
 		auto signing_region = (resolved && !resolved->signing_region.empty()) ? resolved->signing_region : region;
-		// The S3 family's signer must not re-escape the already-encoded path (the SDK's S3
-		// clients construct their signer with urlEscapePath = false); every other service
-		// double-escapes per SigV4.
-		bool url_escape_path = !StringUtil::StartsWith(signing_name, "s3");
+		// Canonical-path encoding: most services re-encode the already-encoded wire path
+		// ("double encoding", plain SigV4); only s3 and s3control sign the single encoding.
+		// The discriminator is NOT the signing name - s3tables and s3outposts sign as
+		// "s3tables"/"s3-outposts" with signatureVersion v4 and double-encode like everyone
+		// else. The resolved endpoint's authSchemes carry disableDoubleEncoding explicitly
+		// (the S3-family rulesets); without it, metadata signatureVersion "s3"/"s3v4" marks
+		// botocore's S3SigV4Auth (no re-encode).
+		bool url_escape_path = AwsSigningDoubleEncodesPath(model, resolved);
 		Aws::Client::AWSAuthV4Signer signer(credentials, ToAws(signing_name).c_str(), ToAws(signing_region),
 		                                    Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::RequestDependent,
 		                                    url_escape_path);

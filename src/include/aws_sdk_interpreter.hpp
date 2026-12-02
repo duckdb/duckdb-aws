@@ -43,6 +43,14 @@ LogicalType AwsCallRequestType();
 
 struct AwsResolvedEndpoint;
 
+//! Whether SigV4 signing re-encodes the already-encoded wire path into the canonical
+//! request ("double encoding" - true for every service except s3 and s3control, which sign
+//! the single encoding). Decided by the resolved endpoint's authSchemes
+//! disableDoubleEncoding when present, else by metadata signatureVersion ("s3"/"s3v4" =
+//! botocore's S3SigV4Auth = no re-encode). Never by the signing name: s3tables/s3outposts
+//! sign as "s3tables"/"s3-outposts" but double-encode like plain SigV4.
+bool AwsSigningDoubleEncodesPath(const AwsServiceModel &model, const AwsResolvedEndpoint *resolved);
+
 //! Build the operation's HTTP request from the normalized input tree and sign it with SigV4.
 //! `resolved` (optional) carries the endpoint rules' signing overrides and extra headers.
 AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOperation &operation,

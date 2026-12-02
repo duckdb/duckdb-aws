@@ -699,6 +699,12 @@ bool EvalRule(JsonView rule, Scope scope, AwsResolvedEndpoint &result) {
 				if (scheme.KeyExists("signingRegion")) {
 					result.signing_region = EvalTemplate(FromAws(scheme.GetString("signingRegion")), scope);
 				}
+				if (scheme.KeyExists("disableDoubleEncoding")) {
+					// The S3 family's rulesets say so explicitly; the signer must not re-encode
+					// the canonical path for them. Absent means double-encode (plain SigV4).
+					result.has_disable_double_encoding = true;
+					result.disable_double_encoding = scheme.GetBool("disableDoubleEncoding");
+				}
 			} else if (name == "sigv4a") {
 				saw_sigv4a = true;
 			}

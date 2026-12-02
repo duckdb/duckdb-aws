@@ -22,6 +22,10 @@ struct AwsResolvedEndpoint {
 	string signing_region;
 	//! The rules demand SigV4A (and nothing else): signing must refuse loudly.
 	bool sigv4a_only = false;
+	//! authSchemes carried an explicit disableDoubleEncoding (the S3 family rulesets do);
+	//! when absent the signer falls back to the model's signatureVersion.
+	bool has_disable_double_encoding = false;
+	bool disable_double_encoding = false;
 	//! Extra request headers the endpoint rules attach (rare; some S3 variants).
 	vector<pair<string, string>> headers;
 };

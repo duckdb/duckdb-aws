@@ -601,6 +601,7 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	model->target_prefix = get_meta("targetPrefix");
 	model->endpoint_prefix = get_meta("endpointPrefix");
 	model->signing_name = get_meta("signingName");
+	model->signature_version = get_meta("signatureVersion");
 	model->service_id = get_meta("serviceId");
 	model->query_compatible = metadata.KeyExists("awsQueryCompatible");
 

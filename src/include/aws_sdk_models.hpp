@@ -167,6 +167,9 @@ public:
 	string target_prefix;
 	string endpoint_prefix;
 	string signing_name;
+	//! metadata signatureVersion ("v4", "s3", "s3v4", ...): "s3"/"s3v4" select botocore's
+	//! S3SigV4Auth, whose canonical path is NOT re-encoded (single encoding).
+	string signature_version;
 	string service_id;
 	//! metadata awsQueryCompatible: a query-origin service now speaking json/cbor; requests
 	//! carry x-amzn-query-mode: true so errors keep the legacy query error codes
