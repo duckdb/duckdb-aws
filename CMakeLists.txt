@@ -99,8 +99,15 @@ foreach(service IN LISTS AWS_SELECTED_BAKED_SERVICES)
         "known services are listed in src/aws_models/baked_manifest.cmake")
   endif()
   list(APPEND EXTENSION_SOURCES src/aws_models/${service}.cpp)
-  string(TOUPPER ${service} service_ident)
-  string(REGEX REPLACE "[^A-Z0-9]" "_" service_ident ${service_ident})
+  # The C identifier comes from the manifest (the generator emitted it into the
+  # .cpp), never re-derived here: the generator's rules are the source of truth.
+  set(service_ident "${AWS_BAKED_IDENT_${service}}")
+  if(NOT service_ident)
+    message(
+      FATAL_ERROR
+        "src/aws_models/baked_manifest.cmake has no AWS_BAKED_IDENT_${service}; "
+        "regenerate it with scripts/pack_aws_models.py")
+  endif()
   string(APPEND AWS_BAKED_EXTERNS
          "extern const BakedAwsModel BAKED_AWS_MODEL_${service_ident};\n")
   string(APPEND AWS_BAKED_TABLE "    &BAKED_AWS_MODEL_${service_ident},\n")

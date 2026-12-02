@@ -18,7 +18,8 @@ Outputs (all checked in, deterministic for a given botocore checkout):
     src/aws_models/<service>.cpp      one per service: zlib blobs as chunked
                                       string literals + a BakedAwsModel entry
     src/aws_models/aws_baked_support.cpp  partitions.json blob + provenance
-    src/aws_models/baked_manifest.cmake   the sorted service list for CMake
+    src/aws_models/baked_manifest.cmake   the sorted service list + each service's
+                                          C identifier for CMake
 
 The emission format is chunked string literals rather than a byte initializer
 list: string literals compile orders of magnitude faster than numeric
@@ -249,6 +250,13 @@ def emit_manifest(services, out_dir):
     for service in services:
         lines.append(f"    {service}")
     lines.append(")")
+    lines.append("")
+    lines.append("# The C identifier of each service's symbol (BAKED_AWS_MODEL_<ident>), as")
+    lines.append("# service_ident() emitted it into the .cpp - the single source of truth, so")
+    lines.append("# CMake never re-derives it (a digit-leading service name gains a leading")
+    lines.append("# underscore that a plain TOUPPER+REGEX replace would miss, and link-fail).")
+    for service in services:
+        lines.append(f"set(AWS_BAKED_IDENT_{service} {service_ident(service)})")
     with open(os.path.join(out_dir, "baked_manifest.cmake"), "w") as f:
         f.write("\n".join(lines) + "\n")
 
