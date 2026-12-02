@@ -1,0 +1,26 @@
+# name: test/sql/aws_sdk_models_version.test
+# description: aws_sdk_models_version(): provenance of the baked botocore models. The
+# group: [sql]
+
+#              pinned values change only when scripts/pack_aws_models.py regenerates
+#              src/aws_models/ from a new botocore checkout - update them in that commit.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_models_version is not in the autoload table"
+
+require aws
+
+require json
+
+query IIII
+SELECT v.botocore_version, v.botocore_commit, v.botocore_date, v.service_count
+FROM (SELECT aws_sdk_models_version() AS v);
+----
+1.44.17	68dc87f17df7e9645bd73eb81db04c4b956ec865	2026-12-01	455
+
+# The baked set resolves without any aws_sdk_models_path: a service far outside the old
+# six-service allowlist binds from the baked models alone (dry_run, nothing sent).
+query I
+SELECT ((aws_sdk_call_variant('athena list-work-groups', NULL,
+        {dry_run: true, region: 'us-east-1'})::JSON)->>'$.call_request.url') LIKE 'https://athena.us-east-1%';
+----
+true

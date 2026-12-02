@@ -565,6 +565,26 @@ void TraitsExec(ClientContext &, TableFunctionInput &data, DataChunk &output) {
 	state.cursor += to_emit;
 }
 
+//===--------------------------------------------------------------------===//
+// aws_sdk_models_version: provenance of the baked models
+//===--------------------------------------------------------------------===//
+
+void ModelsVersionExec(DataChunk &args, ExpressionState &state, Vector &result) {
+	child_list_t<Value> values;
+	values.emplace_back("botocore_version", Value(BAKED_AWS_BOTOCORE_VERSION));
+	values.emplace_back("botocore_commit", Value(BAKED_AWS_BOTOCORE_COMMIT));
+	values.emplace_back("botocore_date", Value(BAKED_AWS_BOTOCORE_DATE));
+	values.emplace_back("service_count", Value::UINTEGER(BAKED_AWS_MODEL_COUNT));
+	result.Reference(Value::STRUCT(std::move(values)), count_t(args.size()));
+}
+
+LogicalType ModelsVersionType() {
+	return LogicalType::STRUCT({{"botocore_version", LogicalType::VARCHAR},
+	                            {"botocore_commit", LogicalType::VARCHAR},
+	                            {"botocore_date", LogicalType::VARCHAR},
+	                            {"service_count", LogicalType::UINTEGER}});
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -635,6 +655,11 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	resolve_set.AddFunction(resolve_two);
 	resolve_set.AddFunction(resolve_three);
 	loader.RegisterFunction(resolve_set);
+
+	// Provenance of the baked models: what the generator read, and how many services this
+	// build carries (AWS_BAKED_SERVICES can restrict the baked set at compile time).
+	ScalarFunction models_version("aws_sdk_models_version", {}, ModelsVersionType(), ModelsVersionExec);
+	loader.RegisterFunction(models_version);
 
 	TableFunction traits_fn("aws_sdk_implemented_traits", {}, TraitsExec, TraitsBind, TraitsInit);
 	loader.RegisterFunction(Documented(
