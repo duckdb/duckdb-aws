@@ -932,12 +932,14 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		}
 	}
 	if (!model) {
+		// Candidates cover the baked set and the models_path directories; with ~445 baked
+		// services, listing every name would drown the message, so only near-misses print.
 		auto candidates = KnownServices(&fs, models_path);
 		throw InvalidInputException(
-		    "unknown AWS service '%s'%s.\nBuilt-in services: %s. Other services need a botocore 'data' directory, "
-		    "via options.models_path or SET aws_sdk_models_path",
+		    "unknown AWS service '%s'%s.\n%llu services are built in; other services need a botocore 'data' "
+		    "directory, via options.models_path or SET aws_sdk_models_path",
 		    service, StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean"),
-		    StringUtil::Join(KnownServices(nullptr, ""), ", "));
+		    static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
 	}
 
 	// First insert wins: two threads that both missed parse the same model, and the loser
