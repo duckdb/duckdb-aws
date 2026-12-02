@@ -314,7 +314,14 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
 	UnsignedRequest request;
 	request.method = operation.http_method.empty() ? "POST" : operation.http_method;
-	request.path_parts.emplace_back(PathPartKind::LITERAL, operation.request_uri.empty() ? "/" : operation.request_uri);
+	// Legacy query models ("?Operation=CancelJob" on importexport) carry a query string in
+	// the template; the form body's Action is what counts and botocore sends the bare path.
+	auto uri_template = operation.request_uri;
+	auto question = uri_template.find('?');
+	if (question != string::npos) {
+		uri_template = uri_template.substr(0, question);
+	}
+	request.path_parts.emplace_back(PathPartKind::LITERAL, uri_template.empty() ? "/" : uri_template);
 
 	vector<pair<string, string>> params;
 	params.emplace_back("Action", operation.name);
