@@ -2026,6 +2026,19 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 		return reply;
 	}
 
+	if (!AwsEventStreamOutputMember(model, operation).empty()) {
+		// A response event stream: one row object per decoded frame, like Execute's
+		// variant mode. Malformed frames throw - this is also the offline entry the
+		// crafted-frame decoder tests drive.
+		auto frames = DecodeAwsEventStream(body);
+		Aws::Utils::Array<JsonValue> rows(frames.size());
+		for (idx_t i = 0; i < frames.size(); i++) {
+			rows[i] = AwsEventFrameToJson(frames[i]);
+		}
+		reply.WithArray("events", rows);
+		return reply;
+	}
+
 	JsonValue tree;
 	if (operation.output_shape.empty()) {
 		// No modelled output: there is nothing to parse into (VARIANT mode is where raw

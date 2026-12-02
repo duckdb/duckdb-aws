@@ -8,6 +8,8 @@
 
 #include "aws_sdk_models.hpp"
 
+#include <aws/core/utils/json/JsonSerializer.h>
+
 namespace duckdb {
 
 struct AwsEventFrame {
@@ -29,5 +31,10 @@ vector<AwsEventFrame> DecodeAwsEventStream(const string &body);
 //! The eventstream-typed member of the operation's output shape ("" when the operation has
 //! no response event stream).
 string AwsEventStreamOutputMember(const AwsServiceModel &model, const AwsOperation &operation);
+
+//! One frame as the VARIANT-mode row object: event_type, message_type (when not "event"),
+//! the non-system headers, and the payload - merged in when it is a JSON object, under
+//! "payload" otherwise (raw text, or base64 when not valid UTF-8).
+Aws::Utils::Json::JsonValue AwsEventFrameToJson(const AwsEventFrame &frame);
 
 } // namespace duckdb

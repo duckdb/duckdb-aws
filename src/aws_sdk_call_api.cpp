@@ -242,32 +242,7 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 				// One VARIANT row per event: the frame's type, its non-system headers, and
 				// the payload (merged in when it is a JSON object, raw/base64 otherwise).
 				for (auto &frame : DecodeAwsEventStream(call.raw_body)) {
-					Aws::Utils::Json::JsonValue row;
-					row.WithString("event_type", ToAws(frame.event_type));
-					if (!frame.message_type.empty() && frame.message_type != "event") {
-						row.WithString("message_type", ToAws(frame.message_type));
-					}
-					for (auto &header : frame.headers) {
-						row.WithString(ToAws(header.first), ToAws(header.second));
-					}
-					bool payload_merged = false;
-					if (!frame.payload.empty() && StringUtil::Contains(frame.content_type, "json")) {
-						Aws::Utils::Json::JsonValue parsed {ToAws(frame.payload)};
-						if (parsed.WasParseSuccessful() && parsed.View().IsObject()) {
-							for (const auto &entry : parsed.View().GetAllObjects()) {
-								row.WithObject(entry.first, entry.second.Materialize());
-							}
-							payload_merged = true;
-						}
-					}
-					if (!payload_merged && !frame.payload.empty()) {
-						if (Utf8Proc::IsValid(frame.payload.data(), frame.payload.size())) {
-							row.WithString("payload", ToAws(frame.payload));
-						} else {
-							row.WithString("payload", ToAws(Blob::ToBase64(string_t(frame.payload))));
-						}
-					}
-					result.pages_json.push_back(FromAws(row.View().WriteCompact()));
+					result.pages_json.push_back(FromAws(AwsEventFrameToJson(frame).View().WriteCompact()));
 				}
 			} else {
 				result.pages_json.push_back(AwsJsonToString(call.body.View()));
