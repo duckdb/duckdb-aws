@@ -63,7 +63,30 @@ set(EXTENSION_SOURCES
 # selected per build; the selection table (aws_baked_manifest.cpp) is written at
 # configure time from the selected list.
 include(${CMAKE_CURRENT_SOURCE_DIR}/src/aws_models/baked_manifest.cmake)
-set(AWS_SELECTED_BAKED_SERVICES ${AWS_ALL_BAKED_SERVICES})
+
+# AWS_BAKED_SERVICES restricts which generated service models compile in: a
+# semicolon list of service names, or "all". Default: all ~455 services (~4.5 MB
+# compressed); on wasm the former six, because the extra download matters in a
+# browser and the rest stays reachable via aws_sdk_models_path.
+if(EMSCRIPTEN)
+  set(AWS_BAKED_SERVICES_DEFAULT
+      "cloudformation;rds;redshift;redshift-serverless;s3;s3tables")
+else()
+  set(AWS_BAKED_SERVICES_DEFAULT "all")
+endif()
+set(AWS_BAKED_SERVICES
+    "${AWS_BAKED_SERVICES_DEFAULT}"
+    CACHE
+      STRING
+      "Baked AWS service models: a semicolon list of botocore service names, or \"all\""
+)
+if(AWS_BAKED_SERVICES STREQUAL "all" OR AWS_BAKED_SERVICES STREQUAL "")
+  set(AWS_SELECTED_BAKED_SERVICES ${AWS_ALL_BAKED_SERVICES})
+else()
+  set(AWS_SELECTED_BAKED_SERVICES ${AWS_BAKED_SERVICES})
+  list(REMOVE_DUPLICATES AWS_SELECTED_BAKED_SERVICES)
+  list(SORT AWS_SELECTED_BAKED_SERVICES)
+endif()
 
 list(APPEND EXTENSION_SOURCES src/aws_models/aws_baked_support.cpp)
 set(AWS_BAKED_EXTERNS "")
