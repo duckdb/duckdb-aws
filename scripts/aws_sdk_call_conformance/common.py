@@ -239,7 +239,14 @@ def canonical_xml(data):
 
     def render(node):
         attrs = "".join(f" {k}={v!r}" for k, v in sorted(node.attrib.items()))
-        children = "".join(render(child) for child in node)
+        rendered_children = [render(child) for child in node]
+        if len(rendered_children) > 1 and all(child.tag.endswith("entry") for child in node):
+            # A run of <entry> siblings is a C2J MAP, an unordered collection: the DuckDB
+            # side's canonical tree iterates map keys alphabetically while botocore keeps
+            # the caller's dict order, so entry order is representation, not wire meaning.
+            # Everything else is an xs:sequence and stays order-compared.
+            rendered_children = sorted(rendered_children)
+        children = "".join(rendered_children)
         text = (node.text or "").strip()
         return f"<{node.tag}{attrs}>{text}{children}</{node.tag}>"
 

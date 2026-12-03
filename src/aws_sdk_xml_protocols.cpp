@@ -229,10 +229,34 @@ void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const str
 		break;
 	}
 	case AwsShapeType::MAP: {
-		// No operation this extension re-points sends an XML map; the C2J rules (entry/key/value,
-		// flattened variants) can be added when one appears.
-		throw NotImplementedException("rest-xml request serialization of map shape '%s' is not supported yet",
-		                              shape.name);
+		// The WRAPPED form, under the already-open member element: <entry><key>k</key>
+		// <value>v</value></entry>* with the merged key/value names and namespaces
+		// (botocore's _serialize_type_map). The FLATTENED form repeats entries under the
+		// parent, which this content-scoped writer cannot reach; the trait gate refuses
+		// in:shape:/member:flattenedMap for XML requests before serialization starts.
+		if (shape.flattened) {
+			throw NotImplementedException("rest-xml request serialization of a flattened XML map ('%s') is not "
+			                              "supported yet",
+			                              shape.name);
+		}
+		auto key_name = shape.map_key_location_name.empty() ? "key" : shape.map_key_location_name;
+		auto value_name = shape.map_value_location_name.empty() ? "value" : shape.map_value_location_name;
+		auto &value_shape = model.RequireShape(shape.map_value_shape);
+		for (const auto &entry : node.GetAllObjects()) {
+			writer.Open("entry");
+			writer.Open(key_name, XmlElementAttrs(model, shape.map_key_xml_namespace_prefix,
+			                                      shape.map_key_xml_namespace, nullptr, entry.second));
+			writer.Text(FromAws(entry.first));
+			writer.Close();
+			writer.Open(value_name,
+			            XmlElementAttrs(model, shape.map_value_xml_namespace_prefix, shape.map_value_xml_namespace,
+			                            value_shape.type == AwsShapeType::STRUCTURE ? &value_shape : nullptr,
+			                            entry.second));
+			WriteXmlShape(writer, model, shape.map_value_shape, entry.second);
+			writer.Close();
+			writer.Close();
+		}
+		break;
 	}
 	case AwsShapeType::LIST: {
 		// A list reached as element CONTENT - a nested list, whose outer entry element is

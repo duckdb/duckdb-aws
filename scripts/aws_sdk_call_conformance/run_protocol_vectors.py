@@ -192,7 +192,7 @@ def compare_body(expected, actual, content_type, protocol):
             return None
         except ValueError:
             pass
-    if exp[:1] == b"<":
+    if exp.lstrip()[:1] == b"<":
         xe, xa = canonical_xml(exp), canonical_xml(act)
         if xe != xa:
             return f"xml body: expected {str(xe)[:200]} got {str(xa)[:200]}"

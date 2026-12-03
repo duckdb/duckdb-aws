@@ -332,6 +332,8 @@ AwsShape ParseShape(const string &name, JsonView def) {
 		if (value.KeyExists("locationName")) {
 			shape.map_value_location_name = FromAws(value.GetString("locationName"));
 		}
+		ParseXmlNamespace(key, shape.map_key_xml_namespace, shape.map_key_xml_namespace_prefix);
+		ParseXmlNamespace(value, shape.map_value_xml_namespace, shape.map_value_xml_namespace_prefix);
 		break;
 	}
 	default:
@@ -675,14 +677,27 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			}
 		}
 		if (shape.type == AwsShapeType::MAP) {
-			// Same rule for the key/value entry names ("" keeps the "key"/"value" default).
+			// Same rule for the key/value entry names ("" keeps the "key"/"value" default)
+			// and their xmlns declarations.
 			auto key_target = model->shapes.find(shape.map_key_shape);
-			if (shape.map_key_location_name.empty() && key_target != model->shapes.end()) {
-				shape.map_key_location_name = key_target->second.shape_location_name;
+			if (key_target != model->shapes.end()) {
+				if (shape.map_key_location_name.empty()) {
+					shape.map_key_location_name = key_target->second.shape_location_name;
+				}
+				if (shape.map_key_xml_namespace.empty()) {
+					shape.map_key_xml_namespace = key_target->second.shape_xml_namespace;
+					shape.map_key_xml_namespace_prefix = key_target->second.shape_xml_namespace_prefix;
+				}
 			}
 			auto value_target = model->shapes.find(shape.map_value_shape);
-			if (shape.map_value_location_name.empty() && value_target != model->shapes.end()) {
-				shape.map_value_location_name = value_target->second.shape_location_name;
+			if (value_target != model->shapes.end()) {
+				if (shape.map_value_location_name.empty()) {
+					shape.map_value_location_name = value_target->second.shape_location_name;
+				}
+				if (shape.map_value_xml_namespace.empty()) {
+					shape.map_value_xml_namespace = value_target->second.shape_xml_namespace;
+					shape.map_value_xml_namespace_prefix = value_target->second.shape_xml_namespace_prefix;
+				}
 			}
 		}
 	}

@@ -110,9 +110,15 @@ struct AwsShape {
 	//! map: key and value shapes
 	string map_key_shape;
 	string map_value_shape;
-	//! map (query): the wire names of one entry's key/value; "" means "key"/"value"
+	//! map (query/rest-xml): the wire names of one entry's key/value; "" means "key"/"value"
 	string map_key_location_name;
 	string map_value_location_name;
+	//! map (rest-xml): the xmlns the key/value elements declare (reference, else the
+	//! target shape's own - merged by ParseServiceModel)
+	string map_key_xml_namespace;
+	string map_key_xml_namespace_prefix;
+	string map_value_xml_namespace;
+	string map_value_xml_namespace_prefix;
 	//! Trait-gate tokens: every C2J key this shape (and its immediate member entries) carries
 	//! beyond the structural skeleton, in the gate's token syntax (aws_sdk_trait_gate.cpp).
 	//! The gate walks an operation's shapes and refuses anything not in the implemented set.
