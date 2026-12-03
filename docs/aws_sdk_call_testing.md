@@ -36,6 +36,14 @@ as before.
   must only ever change together with the code that implements a trait), gate refusals for
   request event streams, and positive pins for gate-adjacent traits (hostPrefix,
   idempotencyToken determinism under dry_run, jsonvalue headers).
+- `test/sql/system_tables.test` — the `aws.system-table` recipe offline: S3 Metadata via
+  macro stand-ins for the typed s3_* functions; the Glue catalog export and Athena via a
+  stand-in for `aws_sdk_call_variant` that checks every call against the expected
+  (operation, inputs) list AND forwards it to the real interpreter under dry_run, so the
+  recipe's inputs are validated against the baked models with nothing sent. The file turns
+  off sqllogictest's skip-on-"HTTP" (an accidental network call once skipped it whole).
+- `test/sql/s3tables/s3tables_signing.test` — the wire requests of the system-tables
+  listing path (ListNamespaces / GetTableMetadataLocation, bucket ARN as one encoded label).
 - `test/sql/aws_sdk_endpoint_rules.test` — a representative offline slice of endpoint
   resolution against the baked rulesets, plus `aws_sdk_resolve_endpoint()` error rules.
 - `test/sql/aws_sdk_eventstream_frames.test` — the event-stream decoder against 13
@@ -246,7 +254,12 @@ whenever scoping newly admits an operation class.
     AWS_SDK_CALL_MODELS_PATH=/path/to/botocore/botocore/data \
         build/release/test/unittest "test/sql/env/aws_sdk_call_moto.test"
 
-The stub tests pin the RESPONSE paths deterministically: pagination, retry-after-throttle
+The stub tests pin the RESPONSE paths deterministically: pagination (modelled, multi
+result keys with per-page secondary columns, `more_results` stops - the kinesis route
+plants a trap token behind HasMoreStreams=false - and the convention fallback for
+operations without a paginator), `empty_status`, the S3 301 region redirect (one retry,
+re-signed for `x-amz-bucket-region`; a bucket that always 301s surfaces the region),
+retry-after-throttle
 status bookkeeping, XML/query result unwrapping, error rows, the event-stream decode
 (frames crafted by the stub, CRCs validated), and the bounded-blob paths - a BINARY
 streaming body into a BLOB column (columns and variant mode), the max_body_size error row,
