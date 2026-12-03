@@ -217,8 +217,9 @@ unique_ptr<TableRef> SystemTableBindReplace(ClientContext &context, TableFunctio
 // aws_system_table_families()
 //
 // The known families of system tables: which service writes them, where they land, and which
-// external resource type they are the inventory of. The enable callbacks are what a
-// `CREATE EXTERNAL RESOURCE 'aws.system-table'` will run; none is filled in yet.
+// external resource type they are the inventory of. enable_function is the
+// `CREATE EXTERNAL RESOURCE 'aws.system-table'` form that enables the family (S3 Metadata, the
+// Glue catalog export, Athena); NULL where the recipe cannot enable it yet.
 //===--------------------------------------------------------------------===//
 
 struct FamilyRow {
@@ -228,18 +229,31 @@ struct FamilyRow {
 	const char *table_pattern;
 	const char *resource_type;
 	const char *enabled_by;
+	//! The CREATE EXTERNAL RESOURCE form that enables the family through the
+	//! aws.system-table recipe; nullptr when the recipe cannot enable it yet.
+	const char *enable_function;
 };
 
+const char *GLUE_ENABLE = "CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.glue', REGION '<region>')";
+const char *S3_ENABLE =
+    "CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.s3.bucket', BUCKET '<bucket>', REGION '<region>')";
+const char *ATHENA_ENABLE = "CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.athena', REGION '<region>')";
+
 const FamilyRow FAMILIES[] = {
-    {"glue-catalog-export", "aws-catalog", "glue", "%", "aws.glue", "glue PutDataCatalogExportConfiguration"},
+    {"glue-catalog-export", "aws-catalog", "glue", "%", "aws.glue", "glue PutDataCatalogExportConfiguration",
+     GLUE_ENABLE},
     {"glue-catalog-export", "aws-catalog", "catalog_metadata", "%", "aws.glue",
-     "glue PutDataCatalogExportConfiguration"},
-    {"s3-metadata", "aws-s3", "b\\_%", "journal", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration"},
-    {"s3-metadata", "aws-s3", "b\\_%", "inventory", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration"},
-    {"s3-metadata", "aws-s3", "b\\_%", "annotation", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration"},
-    {"athena-system-tables", "aws-athena", "metadata", "%", "aws.athena", "athena CreateSystemTableConfiguration"},
-    {"redshift-system-tables", "aws-redshift", "%", "sys\\_%", "aws.redshift", "redshift EnableLogging s3table"},
-    {"cloudwatch-logs", "aws-cloudwatch", "logs", "%", "aws.cloudwatch", "observabilityadmin CreateS3TableIntegration"},
+     "glue PutDataCatalogExportConfiguration", GLUE_ENABLE},
+    {"s3-metadata", "aws-s3", "b\\_%", "journal", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration", S3_ENABLE},
+    {"s3-metadata", "aws-s3", "b\\_%", "inventory", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration", S3_ENABLE},
+    {"s3-metadata", "aws-s3", "b\\_%", "annotation", "aws.s3.bucket", "s3 CreateBucketMetadataConfiguration",
+     S3_ENABLE},
+    {"athena-system-tables", "aws-athena", "metadata", "%", "aws.athena", "athena CreateSystemTableConfiguration",
+     ATHENA_ENABLE},
+    {"redshift-system-tables", "aws-redshift", "%", "sys\\_%", "aws.redshift", "redshift EnableLogging s3table",
+     nullptr},
+    {"cloudwatch-logs", "aws-cloudwatch", "logs", "%", "aws.cloudwatch", "observabilityadmin CreateS3TableIntegration",
+     nullptr},
 };
 
 struct FamiliesState : public GlobalTableFunctionState {
@@ -274,7 +288,7 @@ void FamiliesFun(ClientContext &, TableFunctionInput &data_p, DataChunk &output)
 		output.data[3].Append(Value(f.table_pattern));
 		output.data[4].Append(Value(f.resource_type));
 		output.data[5].Append(Value(f.enabled_by));
-		output.data[6].Append(Value(LogicalType::VARCHAR));
+		output.data[6].Append(f.enable_function ? Value(f.enable_function) : Value(LogicalType::VARCHAR));
 	}
 	output.CheckCardinality(count);
 	state.done = true;
