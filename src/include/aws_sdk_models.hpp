@@ -136,6 +136,13 @@ struct AwsOperation {
 	//! Shape names; empty when the operation has no modelled input/output
 	string input_shape;
 	string output_shape;
+	//! rest-xml: the root element of a request whose input structure itself is the XML
+	//! document (no payload member) - the operation's input REFERENCE locationName /
+	//! xmlNamespace, else the input shape's own, merged like any C2J reference.
+	//! "" when the model names none (such an operation cannot serialize body members).
+	string input_location_name;
+	string input_xml_namespace;
+	string input_xml_namespace_prefix;
 	//! query protocol: the element wrapping the output inside <OperationNameResponse>
 	string result_wrapper;
 	//! The operation requires a request checksum (httpChecksumRequired, or

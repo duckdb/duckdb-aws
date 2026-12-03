@@ -4,9 +4,11 @@
 //!            XML responses wrapped in <OperationNameResponse><OperationNameResult>; used by
 //!            cloudformation, rds and redshift.
 //! rest-xml - uri/querystring/header members like rest-json, XML request bodies (the input's
-//!            payload member), XML responses whose root element IS the output structure (or
-//!            its payload member); used by s3. Bucket operations ride S3's virtual-host
-//!            addressing when the endpoint is the model's default.
+//!            payload member, or the input structure itself as the document when the model
+//!            names no payload - route53/s3control style), XML responses whose root element
+//!            IS the output structure (or its payload member); used by s3, s3control,
+//!            cloudfront and route53. Bucket operations ride S3's virtual-host addressing
+//!            when the endpoint is the model's default.
 //!
 //! XML is read and written by the minimal parser in aws_xml.cpp - see the rationale there.
 
@@ -232,9 +234,22 @@ void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const str
 		throw NotImplementedException("rest-xml request serialization of map shape '%s' is not supported yet",
 		                              shape.name);
 	}
-	case AwsShapeType::LIST:
-		// Lists are serialized by WriteXmlMember, which owns the element naming.
-		throw InternalException("WriteXmlShape reached a bare list shape '%s'", shape.name);
+	case AwsShapeType::LIST: {
+		// A list reached as element CONTENT - a nested list, whose outer entry element is
+		// already open: wrapped entries named by this list's own member locationName
+		// (botocore recurses the same way; <member><member>x</member></member>).
+		auto array = node.AsArray();
+		auto inner_name = shape.list_member_location_name.empty() ? "member" : shape.list_member_location_name;
+		auto &entry_shape = model.RequireShape(shape.list_member_shape);
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			writer.Open(inner_name,
+			            XmlElementAttrs(model, shape.list_member_xml_namespace_prefix, shape.list_member_xml_namespace,
+			                            entry_shape.type == AwsShapeType::STRUCTURE ? &entry_shape : nullptr, array[i]));
+			WriteXmlShape(writer, model, shape.list_member_shape, array[i]);
+			writer.Close();
+		}
+		break;
+	}
 	default:
 		writer.Text(AwsJsonScalarToText(node, shape, "body", member_format));
 	}
@@ -499,6 +514,7 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 	}
 
 	vector<pair<const AwsMember *, const AwsShape *>> deferred_query_maps;
+	bool root_document_members = false;
 	if (input_shape) {
 		for (auto &member : input_shape->members) {
 			auto key = ToAws(member.name);
@@ -538,14 +554,21 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 			if (member.location == "statusCode") {
 				continue;
 			}
-			// A body member. rest-xml bodies this extension sends are always a payload member;
-			// C2J rest-xml inputs without one exist (Route53) but are not interpreted yet.
-			if (input_shape->payload.empty() || member.name != input_shape->payload) {
+			// A body member outside a payload: the input structure itself is the XML
+			// document (route53/s3control style roots, built after this loop); botocore
+			// serializes that body only when at least one body member is present.
+			if (input_shape->payload.empty()) {
+				if (present) {
+					root_document_members = true;
+				}
+				continue;
+			}
+			if (member.name != input_shape->payload) {
 				if (present) {
 					throw NotImplementedException(
-					    "operation %s models rest-xml body member '%s' outside a payload, which aws_sdk_call "
+					    "operation %s models rest-xml body member '%s' next to payload '%s', which aws_sdk_call "
 					    "does not support yet",
-					    operation.name, member.name);
+					    operation.name, member.name, input_shape->payload);
 				}
 				continue;
 			}
@@ -575,6 +598,28 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 	for (auto &deferred : deferred_query_maps) {
 		AwsAppendQueryMember(model, *deferred.first, *deferred.second, inputs.GetObject(ToAws(deferred.first->name)),
 		                     request.query);
+	}
+
+	if (root_document_members) {
+		// The input structure itself is the XML document: the root element is named by the
+		// operation's input reference (<ChangeResourceRecordSetsRequest xmlns=...>), its
+		// attributes follow the same rules as any structure element, and the body members
+		// (everything WriteXmlShape does not skip as located or attribute-borne) nest under
+		// it in model order.
+		if (operation.input_location_name.empty()) {
+			throw NotImplementedException(
+			    "operation %s models rest-xml body members outside a payload but names no root element, which "
+			    "aws_sdk_call does not support yet",
+			    operation.name);
+		}
+		AwsXmlWriter writer;
+		writer.Open(operation.input_location_name,
+		            XmlElementAttrs(model, operation.input_xml_namespace_prefix, operation.input_xml_namespace,
+		                            input_shape, inputs));
+		WriteXmlShape(writer, model, operation.input_shape, inputs);
+		writer.Close();
+		request.body = writer.Finish();
+		request.has_body = true;
 	}
 
 	// No default Content-Type: botocore's rest-xml serializer adds none (a modelled

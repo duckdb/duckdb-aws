@@ -723,7 +723,26 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			}
 		}
 		if (def.KeyExists("input")) {
-			op.input_shape = FromAws(def.GetObject("input").GetString("shape"));
+			auto input = def.GetObject("input");
+			op.input_shape = FromAws(input.GetString("shape"));
+			// The input reference's locationName/xmlNamespace name the root element of a
+			// rest-xml request without a payload member (route53/s3control style); the
+			// input shape's own fill in when the reference carries none - the same C2J
+			// reference resolution the member merge above applies.
+			if (input.KeyExists("locationName")) {
+				op.input_location_name = FromAws(input.GetString("locationName"));
+			}
+			ParseXmlNamespace(input, op.input_xml_namespace, op.input_xml_namespace_prefix);
+			auto target = model->shapes.find(op.input_shape);
+			if (target != model->shapes.end()) {
+				if (op.input_location_name.empty()) {
+					op.input_location_name = target->second.shape_location_name;
+				}
+				if (op.input_xml_namespace.empty()) {
+					op.input_xml_namespace = target->second.shape_xml_namespace;
+					op.input_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+				}
+			}
 		}
 		if (def.KeyExists("output")) {
 			auto output = def.GetObject("output");
