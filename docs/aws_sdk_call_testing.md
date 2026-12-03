@@ -219,13 +219,20 @@ the presence, of an input.
 
 The stub tests pin the RESPONSE paths deterministically: pagination, retry-after-throttle
 status bookkeeping, XML/query result unwrapping, error rows, the event-stream decode
-(frames crafted by the stub, CRCs validated). The moto leg exercises one operation per
-protocol end to end against an independent server implementation with real request
-parsing - sts (query), dynamodb (json, with the ResourceNotFoundException error row), s3
-(rest-xml, with NoSuchBucket), ec2, apigateway (rest-json). smithy-rpc-v2-cbor has no
+(frames crafted by the stub, CRCs validated), and the bounded-blob paths - a BINARY
+streaming body into a BLOB column (columns and variant mode), the max_body_size error row,
+s3 get-object with Range (206 + Content-Range) and response checksum validation
+(ChecksumMode ENABLED: ok / mismatch / composite-multipart skip / mode-off ignore). The
+moto leg exercises one operation per protocol end to end against an independent server
+implementation with real request parsing - sts (query), dynamodb (json, with the
+ResourceNotFoundException error row), s3 (rest-xml, with NoSuchBucket), ec2, apigateway
+(rest-json) - plus a full PutObject/GetObject round trip: body, tags, metadata, content
+type and CRC32 written, read back via get-object (ChecksumMode ENABLED), a Range read,
+get-object-tagging, head-object, and an empty marker object. smithy-rpc-v2-cbor has no
 moto-implemented service; its end-to-end leg is layer 1 plus the live canary. Each run is
 seconds; neither is wired into CI yet (same stance as the refresh-test harness - see the
-follow-ups).
+follow-ups). The stub takes an optional argv port (default 18931) so several checkouts
+can run their own instance.
 
 **Proves:** full request→response round trips including transport, retry and error paths.
 **Cannot catch:** AWS-side semantics moto models differently.
@@ -276,4 +283,6 @@ environment per release.
   flattened XML maps, out-direction XML-unixTimestamp timestamps, sparse collections on
   XML wires, `requestcompression`, member-level `enum`. (Out-direction rfc822 left the
   gate in round 6; XML attributes, xmlNamespace in every position, shape-level
-  locationName and non-payload rest-xml bodies left it in round 9.)
+  locationName and non-payload rest-xml bodies left it in round 9; STREAMING blobs left it
+  in round 10 as BOUNDED blobs - see the coverage doc's bounded-blob section; request event
+  streams remain the gated exception.)

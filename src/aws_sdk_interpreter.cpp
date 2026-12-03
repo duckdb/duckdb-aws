@@ -1186,31 +1186,10 @@ namespace {
 
 //! Glacier's x-amz-sha256-tree-hash: SHA256 over 1 MiB chunks, digests combined pairwise
 //! until one remains, hex-encoded - botocore's add_glacier_checksums (calculate_tree_hash).
+//! The SDK ships the identical algorithm.
 string AwsGlacierTreeHashHex(const string &body) {
 	using Aws::Utils::HashingUtils;
-	constexpr idx_t CHUNK_BYTES = 1024 * 1024;
-	vector<Aws::Utils::ByteBuffer> digests;
-	for (idx_t offset = 0; offset < body.size(); offset += CHUNK_BYTES) {
-		Aws::String chunk(body.data() + offset, MinValue<idx_t>(CHUNK_BYTES, body.size() - offset));
-		digests.push_back(HashingUtils::CalculateSHA256(chunk));
-	}
-	if (digests.empty()) {
-		digests.push_back(HashingUtils::CalculateSHA256(Aws::String()));
-	}
-	while (digests.size() > 1) {
-		vector<Aws::Utils::ByteBuffer> combined;
-		for (idx_t i = 0; i < digests.size(); i += 2) {
-			if (i + 1 == digests.size()) {
-				combined.push_back(digests[i]);
-				break;
-			}
-			Aws::String pair(reinterpret_cast<const char *>(digests[i].GetUnderlyingData()), digests[i].GetLength());
-			pair.append(reinterpret_cast<const char *>(digests[i + 1].GetUnderlyingData()), digests[i + 1].GetLength());
-			combined.push_back(HashingUtils::CalculateSHA256(pair));
-		}
-		digests = std::move(combined);
-	}
-	return FromAws(HashingUtils::HexEncode(digests[0]));
+	return FromAws(HashingUtils::HexEncode(HashingUtils::CalculateSHA256TreeHash(ToAws(body))));
 }
 
 //! The operation's endpoint.hostPrefix with its {label}s filled from hostLabel input
@@ -1371,8 +1350,8 @@ UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOper
 bool SignAwsRequestV4UnsignedPayload(Aws::Http::HttpRequest &request,
                                      const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
                                      const string &service, const string &region) {
-	using Aws::Utils::HashingUtils;
 	using Aws::Utils::ByteBuffer;
+	using Aws::Utils::HashingUtils;
 	static const char *UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 
 	auto credentials = provider->GetAWSCredentials();
@@ -2207,8 +2186,7 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 					modeled = modeled || StringUtil::CIEquals(candidate, algorithm);
 				}
 				auto header = response.headers.find("x-amz-checksum-" + string(algorithm));
-				if (!modeled || header == response.headers.end() ||
-				    header->second.find('-') != string::npos) {
+				if (!modeled || header == response.headers.end() || header->second.find('-') != string::npos) {
 					continue;
 				}
 				auto computed = AwsChecksumBase64(algorithm, response.body);

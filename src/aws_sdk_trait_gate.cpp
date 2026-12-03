@@ -45,29 +45,29 @@ namespace {
 //! KEEP SORTED within each group; the accessor sorts the flattened list for the tests.
 const char *const IMPLEMENTED_TRAITS[] = {
     // --- operation level ---
-    "op:auth:smithy.api#noAuth",               // the request goes out unsigned
-    "op:authtype:none",                        // same, the legacy spelling
-    "op:authtype:v4-unsigned-body",            // signed with x-amz-content-sha256: UNSIGNED-PAYLOAD
-    "op:unsignedPayload",                      // same, the modern spelling
-    "op:deprecated",                           // metadata
-    "op:deprecatedMessage",                    // metadata
-    "op:deprecatedSince",                      // metadata
-    "op:endpoint.hostPrefix",                  // host prefix expanded from hostLabel members
-    "op:endpointdiscovery",                    // OPTIONAL discovery: off by default, like botocore
-    "op:endpointoperation",                    // the DescribeEndpoints op: x-amz-api-version header
-    "op:http.method:DELETE",                   //
-    "op:http.method:GET",                      //
-    "op:http.method:HEAD",                     //
-    "op:http.method:POST",                     //
-    "op:http.method:PUT",                      //
-    "op:httpChecksum.requestAlgorithmMember",       // caller-chosen checksum algorithm member
-    "op:httpChecksum.requestChecksumRequired",      // x-amz-checksum header on the request body
-    "op:httpChecksum.requestValidationModeMember",  // ChecksumMode ENABLED validates the response
-                                                    // checksum header against the buffered body
-    "op:httpChecksum.responseAlgorithms",           // metadata: which checksums the response may carry
-    "op:httpChecksumRequired",                 // legacy spelling of requestChecksumRequired
-    "op:idempotent",                           // metadata: retry safety, no wire effect
-    "op:readonly",                             // metadata
+    "op:auth:smithy.api#noAuth",                   // the request goes out unsigned
+    "op:authtype:none",                            // same, the legacy spelling
+    "op:authtype:v4-unsigned-body",                // signed with x-amz-content-sha256: UNSIGNED-PAYLOAD
+    "op:deprecated",                               // metadata
+    "op:deprecatedMessage",                        // metadata
+    "op:deprecatedSince",                          // metadata
+    "op:endpoint.hostPrefix",                      // host prefix expanded from hostLabel members
+    "op:endpointdiscovery",                        // OPTIONAL discovery: off by default, like botocore
+    "op:endpointoperation",                        // the DescribeEndpoints op: x-amz-api-version header
+    "op:http.method:DELETE",                       //
+    "op:http.method:GET",                          //
+    "op:http.method:HEAD",                         //
+    "op:http.method:POST",                         //
+    "op:http.method:PUT",                          //
+    "op:httpChecksum.requestAlgorithmMember",      // caller-chosen checksum algorithm member
+    "op:httpChecksum.requestChecksumRequired",     // x-amz-checksum header on the request body
+    "op:httpChecksum.requestValidationModeMember", // ChecksumMode ENABLED validates the response
+                                                   // checksum header against the buffered body
+    "op:httpChecksum.responseAlgorithms",          // metadata: which checksums the response may carry
+    "op:httpChecksumRequired",                     // legacy spelling of requestChecksumRequired
+    "op:idempotent",                               // metadata: retry safety, no wire effect
+    "op:readonly",                                 // metadata
+    "op:unsignedPayload",                          // v4-unsigned-body's modern spelling
     // --- shape level, either direction ---
     "shape:box",               // metadata: SQL values are nullable regardless
     "shape:document",          // document:true structures are DOCUMENT shapes (arbitrary JSON)

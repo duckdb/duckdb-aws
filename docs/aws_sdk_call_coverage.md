@@ -1,4 +1,4 @@
-# aws_sdk_call conformance coverage (round 9: rest-xml completed)
+# aws_sdk_call conformance coverage (rounds 9 + 10 merged: rest-xml completed, bounded streaming blobs)
 
 The interpreter measured against botocore as the oracle: for every operation of every
 service in a botocore `data` checkout (botocore 1.44.17 @ 68dc87f, 2026-12-01; 488
@@ -20,6 +20,16 @@ PASS / 610 GATED / 114 EXCLUDED / 0 FAIL. The official protocol vectors re-ran u
 (566 pass / 0 fail / 88 gated / 78 ignored; local vectors 14/14) and the offline suite is
 744 assertions / 24 cases green (a provenance + baked-resolution test was added).
 
+**Round 7 implemented member-level `flattened`** (`in:/out: member:flattened` - a
+`flattened: true` on a member *reference*, which C2J merges into the target shape; S3's
+`*AndOperator`/`*OrOperator` `Tags`/`Prefixes` members are the real cases). The 17
+operations previously gated by it now PASS, verified by re-running the sweep for the two
+services whose models carry the trait: s3 (13 un-gated: the lifecycle / replication /
+analytics / metrics / intelligent-tiering get+put+list family) now 98 PASS / 17 GATED /
+4 EXCLUDED / 0 FAIL, and sqs (4 un-gated; its json protocol gives the legacy trait no
+wire effect) now 23 PASS / 0 GATED / 0 FAIL. (Round 7 totals: 19,988 PASS / 593 GATED /
+114 EXCLUDED / 0 FAIL.)
+
 **Round 9 completed the rest-xml protocol** short of streaming object bodies. Four trait
 families left the gate, every C2J reference now resolving like botocore's
 `resolve_shape_ref` (reference traits win, target-shape traits fill in): **XML attributes
@@ -32,12 +42,24 @@ empty structures now render ElementTree's self-closing `<SimplePrefix />`), **re
 body members outside a payload** (the input structure itself is the document, rooted by
 the operation's input-reference locationName + xmlNamespace - all 25 route53/s3control/s3
 roots), and **wrapped XML map serialization** (s3control CreateJob's UserArguments).
-Streaming-gated s3 operations (GetObject, PutObject, ...) now refuse with a message
-pointing at httpfs, which is where object bodies stream. rest-xml moves from 360 PASS /
-102 GATED to **455 PASS / 7 GATED / 4 EXCLUDED / 0 FAIL** - route53 and cloudfront at
+rest-xml moves from 360 PASS / 102 GATED to **455 PASS / 7 GATED / 4 EXCLUDED / 0 FAIL** - route53 and cloudfront at
 100%, the 7 remaining gated being s3's streaming family and one s3control PATCH. Totals
 move to **20,083 PASS / 498 GATED / 114 EXCLUDED / 0 FAIL** (full 455-service re-run; the
 reference-resolution merge touches every protocol and nothing else moved).
+
+**Round 10 implemented streaming blobs as BOUNDED blobs** (see "Bounded streaming blobs"
+below): `in:/out: member:streaming` and `shape:streaming`, `in:shape:requiresLength`,
+`op:authtype:v4-unsigned-body` / `op:unsignedPayload`, and
+`op:httpChecksum.requestValidationModeMember`. Every operation gated only by those traits
+now PASSES - s3 put-object/upload-part/get-object/get-part and friends, glacier
+upload-archive (with botocore's tree-hash customization), lambda invoke-async, ebs,
+lex/lexv2-runtime, mediastore-data, omics, polly, codeartifact, lakeformation,
+medical-imaging, kinesis-video and the rest of the 21 services carrying the traits.
+On its own (based on round 8) round 10 moved the totals to 20,027 PASS / 554 GATED; zero streaming,
+unsigned-payload or checksum-validation gates remain. The tables below carry the updated
+numbers.
+
+**Merged (rounds 9 + 10 together):** **20,122 PASS / 459 GATED / 114 EXCLUDED / 0 FAIL** (full 455-service re-run). rest-xml is at 461 PASS / 1 GATED (one s3control PATCH) - round 9's XML traits and round 10's bounded blobs together leave nothing else gated there; what remains overall is PATCH (424), required endpoint discovery (32) and three one-off traits.
 
 Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
 trait gate refused the operation up front (bind time, dry_run included) because its model
@@ -54,10 +76,10 @@ streams). **FAIL** - a real conformance difference; the green condition is FAIL 
 | ec2 | 1 | 862 | 862 | 0 | 0 | 0 |
 | json | 154 | 7,252 | 7,164 | 33 | 55 | 0 |
 | query | 17 | 1,185 | 1,185 | 0 | 0 | 0 |
-| rest-json | 272 | 10,611 | 10,098 | 458 | 55 | 0 |
-| rest-xml | 4 | 466 | 455 | 7 | 4 | 0 |
+| rest-json | 272 | 10,611 | 10,131 | 425 | 55 | 0 |
+| rest-xml | 4 | 466 | 461 | 1 | 4 | 0 |
 | smithy-rpc-v2-cbor | 7 | 319 | 319 | 0 | 0 | 0 |
-| **total** | **455** | **20,695** | **20,083** | **498** | **114** | **0** |
+| **total** | **455** | **20,695** | **20,122** | **459** | **114** | **0** |
 
 (Dual-protocol services count under the protocol botocore resolves - its priority order
 puts json before smithy-rpc-v2-cbor, so the 7 cbor services here are the cbor-only ones;
@@ -76,10 +98,11 @@ with the harness's fake credentials (see "Structural blind spots" below).
 | rest-xml fixed-input oracle (`make conformance-restxml`: the three Grantee kinds + x-amz-grant headers byte-compared against botocore's serializer, a mixed-grantee GetBucketAcl fixture against its parser) | **11 / 11 match** |
 | repo-local protocol vectors (`test/aws_sdk_call_vectors`: sparse nulls json/rest-json/cbor both directions, CBOR timestamps past 2^63) | **14 / 14 pass** |
 | smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass**, URL **and** signing properties: the 811 cases with `authSchemes` expectations assert signingName / signingRegion / disableDoubleEncoding (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
+| SigV4 signature parity vs botocore's signer (`make conformance-sigv4`) | **14 / 14** Authorization headers byte-identical, incl. an UNSIGNED-PAYLOAD streaming case |
 | event-stream decoder, crafted + fuzzed frames under ASAN | 13 crafted CRC-valid malformed frames pinned in SQL; 5,013 frames ASAN-clean (round 5's decoder: heap-buffer-overflow READ 65535) |
-| offline stub tests (responses, pagination, retries, event streams) | 77 + 63 + 63 assertions green |
-| moto server-mode integration (one op per protocol + error rows) | 19 assertions green |
-| offline unit suite | 759 assertions / 24 cases green |
+| offline stub tests (responses, pagination, retries, event streams, bounded blobs, checksum validation, max_body_size) | 91 + 81 + 63 assertions green |
+| moto server-mode integration (one op per protocol, error rows, the put/get round trip with tags + metadata + checksums + Range) | 39 assertions green |
+| offline unit suite | 24 cases green |
 
 ## Structural blind spots (why green is not the whole story)
 
@@ -97,22 +120,54 @@ Still open: generated strings are all `x1` (uri-label encoding is vector-covered
 no layer compares Authorization byte-for-byte with botocore. Growing the generator (one
 NULL per sparse member, reserved characters in one label per op) is the cheapest next step.
 
-## Gated operations by trait (what the 498 are)
-
-An operation can carry several gating traits, so the rows overlap (they sum to 514 over
-498 operations; the s3 streaming family also carries unsigned-payload / checksum traits).
+## Gated operations by trait (what the 459 are)
 
 | trait | ops | why it is gated |
 |---|---|---|
 | `op:http.method:PATCH` | 424 | DuckDB's HTTP layer has no PATCH verb (core change needed) |
 | `op:endpointdiscovery.required` | 32 | timestream-style per-account endpoint discovery (needs a DescribeEndpoints round trip + cache) |
-| `in:/out:` `streaming` (shape or member) | 41 | streaming blob payloads: botocore chunks/trailers them; the transport buffers. The s3 data plane (GetObject, PutObject, ...) refuses with a message pointing at httpfs, which already streams object bodies |
-| `op:authtype:v4-unsigned-body` / `op:unsignedPayload` | 10 | unsigned-payload signing modes |
-| `op:httpChecksum.requestValidationModeMember` | 3 | response-checksum validation plumbing |
 | `in:member:enum` | 1 | a member-level enum key (one odd model) |
 | `op:requestcompression` | 1 | gzip request bodies |
 | `out:member:idempotencyToken` | 1 | an idempotency token on an OUTPUT member (one odd model) |
-| `in:shape:requiresLength` | 1 | content-length-required streaming input |
+
+Round 10 emptied three rows of this table: `in:/out: streaming` (41 ops),
+`op:authtype:v4-unsigned-body` / `op:unsignedPayload` (10) and
+`op:httpChecksum.requestValidationModeMember` (3) - see the next section.
+
+## Bounded streaming blobs (round 10): identical, deliberately different, and the cap
+
+C2J marks some blob payloads `streaming` (s3 Put/GetObject bodies, glacier archives,
+polly audio, ...). The interpreter treats them as **bounded blobs**:
+
+**Identical to botocore:** the request body bytes, every modeled header (incl. the
+caller-chosen `ChecksumAlgorithm`'s up-front `x-amz-checksum-*` value and glacier's
+`x-amz-sha256-tree-hash`), the URL, UNSIGNED-PAYLOAD signing for
+`v4-unsigned-body`/`unsignedPayload` operations (parity-harness-verified byte-for-byte),
+response checksum validation semantics (`ChecksumMode` ENABLED, botocore's priority order
+minus its CRT-only xxhash family, composite `-N` values skipped), an absent streaming
+input = an empty body, and an empty response body = an empty blob member, never NULL.
+
+**Deliberately different:** botocore frames a checksummed streaming upload over https as
+`aws-chunked` with the checksum in a trailer and
+`x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER`. The interpreter always sends
+the payload whole, with a normal SigV4 payload hash and the checksum as an up-front
+header - S3 and every other service accept a plain signed PUT (it is what botocore itself
+sends over plain http); the framing is an SDK transport choice, not a wire requirement.
+The conformance harness unwraps the oracle's framing before comparison
+(`common.unwrap_aws_chunked`; docs/aws_sdk_call_testing.md layer 3), so payload bytes and
+checksum values still compare exactly. A SQL VARCHAR for a streaming blob is the raw
+bytes (like the CLI's `--body`), not base64 - plain blob members keep the base64
+convention.
+
+**The cap:** request and response bodies live in memory, so response bodies are buffered
+only up to `options.max_body_size` (default 64 MiB; bytes or a `KiB`/`MiB`/`GiB` string).
+Above it the call is an error row, code `ResponseTooLarge`, whose message names the cap -
+and for s3 points at httpfs (`FROM read_blob('s3://<bucket>/<key>')`), where large
+objects belong. REQUEST bodies are whatever the caller materialized; `requiresLength`
+operations are satisfied by construction (a buffered body always has an exact
+Content-Length). Real event streams (`eventstream`/`event`/`eventpayload` on the INPUT
+side - bidirectional bedrock/lex/transcribe-style operations) remain gated; RESPONSE
+event streams were already implemented (one VARIANT row per frame).
 
 ## Named exclusions (the 114)
 
@@ -140,7 +195,7 @@ Round-4 baseline on this harness (before the gate and the round-5 traits): 7,625
 9,704 FAIL. The gate plus the trait work moved everything buildable to PASS or an explicit
 GATE: 19,971 PASS / 0 FAIL after round 6 (whose fixes sit in the blind spots above),
 19,988 PASS / 0 FAIL after round 7's member-level flattened, 20,083 PASS / 0 FAIL after
-round 9 finished rest-xml (XML attributes/namespaces, shape-level locationName,
-non-payload document roots, wrapped XML maps) - rest-xml now passes everything except
-s3's streaming data plane (which httpfs covers) and one PATCH operation. The gated set is
-the work queue for a future round, in exactly the order of the table above.
+round 9 finished rest-xml, 20,027 PASS / 0 FAIL after round 10's bounded streaming blobs
+(each on its own, both based on round 8, whose SigV4 path-encoding fix is invisible to this
+sweep but guarded by the parity harness), and 20,122 PASS / 0 FAIL with both merged.
+The gated set is the work queue for a future round, in exactly the order of the table above.
