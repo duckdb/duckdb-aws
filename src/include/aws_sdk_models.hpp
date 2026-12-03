@@ -147,9 +147,16 @@ struct AwsPaginator {
 	string input_token;
 	string output_token;
 	string limit_key;
-	string result_key;
+	//! The listing members, botocore order: the FIRST is the primary list (unnested to one
+	//! row per item); the others ride along as per-page columns. At least one entry when
+	//! `supported`.
+	vector<string> result_keys;
+	//! A boolean output member that says whether more pages exist (kinesis ListStreams'
+	//! HasMoreStreams); "" for none. When present, pagination continues only while it is
+	//! true - exactly botocore's PageIterator semantics.
+	string more_results;
 	//! False when the paginator entry uses features this cut does not interpret
-	//! (multiple tokens / result keys, dotted paths): treated as "no paginator".
+	//! (multiple/dotted tokens, JMESPath result keys): treated as "no paginator".
 	bool supported = false;
 };
 

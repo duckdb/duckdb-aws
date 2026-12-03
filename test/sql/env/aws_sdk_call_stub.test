@@ -116,6 +116,47 @@ FROM aws_sdk_call('redshift-serverless list-workgroups', inputs := {maxResults: 
 true	200	wg0
 true	200	wg1
 
+# A MULTI-result-key paginator with more_results (kinesis ListStreams: StreamNames +
+# StreamSummaries + HasMoreStreams): rows unnest from the PRIMARY key, the secondary key
+# rides along as a per-page column, and pagination stops when HasMoreStreams is false -
+# the stub's page 2 carries a trap token that answers an error if followed.
+query IIII
+SELECT call_status.ok, StreamNames, len(StreamSummaries), StreamSummaries[1].StreamName
+FROM aws_sdk_call('kinesis list-streams',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	s1	1	s1
+true	s2	1	s2
+
+# A TWO-result-key paginator without more_results (cloudwatch ListMetrics: Metrics +
+# OwningAccounts): one row per metric, the page's OwningAccounts repeated on its rows.
+query IIII
+SELECT call_status.ok, MetricName, Namespace, OwningAccounts
+FROM aws_sdk_call('cloudwatch list-metrics',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	CPUUtilization	AWS/EC2	[111111111111]
+true	NetworkIn	AWS/EC2	[111111111111]
+true	NetworkOut	AWS/EC2	[222222222222]
+
+# Variant mode rows come from the primary result key; whole pages (both keys + the token)
+# stay reachable with paginate := false.
+query II
+SELECT output.MetricName::VARCHAR, output.Namespace::VARCHAR
+FROM aws_sdk_call('cloudwatch list-metrics', output_format := 'variant',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+CPUUtilization	AWS/EC2
+NetworkIn	AWS/EC2
+NetworkOut	AWS/EC2
+
+query III
+SELECT len(Metrics), OwningAccounts, NextToken
+FROM aws_sdk_call('cloudwatch list-metrics',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+2	[111111111111]	m-page2
+
 # The PUT transport path: CreateTableBucket echoes the name back in the new bucket's ARN.
 query II
 SELECT call_status.ok, arn

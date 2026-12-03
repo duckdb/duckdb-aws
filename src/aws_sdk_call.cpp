@@ -46,13 +46,17 @@ struct AwsSdkCallBindData : public TableFunctionData {
 	bool variant_mode = false;
 	//! Set when the operation has a supported paginator and options.paginate is on
 	optional_ptr<const AwsPaginator> paginator;
-	//! Columns mode with a paginator: emit one row per result_key item
+	//! Columns mode with a paginator: emit one row per item of the PRIMARY result key
 	bool unnest = false;
 	//! Columns beyond call_status: (member, type); for unnest these are the item's members.
 	vector<AwsMember> output_members;
 	vector<LogicalType> output_types;
 	//! unnest with a non-structure item: the single column's shape
 	string item_shape;
+	//! unnest with several result keys: positions (in the output shape) of the secondary
+	//! result-key members, each a per-page column repeated on that page's rows. Their types
+	//! sit at the TAIL of output_types, after the item columns.
+	vector<idx_t> secondary_result_cols;
 };
 
 Value NamedParam(TableFunctionBindInput &input, const char *key) {
@@ -133,10 +137,11 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	}
 
 	if (result->paginator) {
-		// Unnest the result_key member: one row per item.
+		// Unnest the PRIMARY result key's member: one row per item.
+		auto &result_keys = result->paginator->result_keys;
 		const AwsMember *result_member = nullptr;
 		for (auto &member : output_shape.members) {
-			if (member.name == result->paginator->result_key) {
+			if (!result_keys.empty() && member.name == result_keys[0]) {
 				result_member = &member;
 				break;
 			}
@@ -154,17 +159,35 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 						return_types.push_back(result->output_types.back());
 					}
 				} else {
-					// A list of scalars: one column named after the result_key member.
+					// A list of scalars: one column named after the result-key member.
 					result->item_shape = list_shape.list_member_shape;
 					result->output_types.push_back(AwsShapeToLogicalType(model, result->item_shape));
 					names.emplace_back(result_member->name);
 					return_types.push_back(result->output_types.back());
 				}
+				// SECONDARY result keys (cloudwatch ListMetrics' OwningAccounts, kinesis
+				// ListStreams' StreamSummaries): botocore accumulates every result key, so
+				// none may be dropped - each becomes one column holding that PAGE's value,
+				// repeated on the page's rows (list_distinct(flatten(list(col))) rebuilds
+				// botocore's concatenation).
+				for (idx_t key_idx = 1; key_idx < result_keys.size(); key_idx++) {
+					for (idx_t member_idx = 0; member_idx < output_shape.members.size(); member_idx++) {
+						auto &member = output_shape.members[member_idx];
+						if (member.name != result_keys[key_idx]) {
+							continue;
+						}
+						result->secondary_result_cols.push_back(member_idx);
+						result->output_types.push_back(AwsShapeToLogicalType(model, member.shape));
+						names.emplace_back(member.name);
+						return_types.push_back(result->output_types.back());
+						break;
+					}
+				}
 				return std::move(result);
 			}
 		}
-		// The paginator exists but its result_key does not resolve to a list member: fall back
-		// to the plain single-row schema (and no auto-pagination row fan-out).
+		// The paginator exists but its primary result key does not resolve to a list member:
+		// fall back to the plain single-row schema (and no auto-pagination row fan-out).
 		result->paginator = nullptr;
 	}
 
@@ -238,12 +261,12 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 		return;
 	}
 
-	// The result_key member's position in the output shape, for unnesting typed pages.
+	// The primary result key's member position in the output shape, for unnesting typed pages.
 	idx_t result_key_col = DConstants::INVALID_INDEX;
-	if (data.paginator) {
+	if (data.paginator && !data.paginator->result_keys.empty()) {
 		auto &output_shape = model.RequireShape(operation.output_shape);
 		for (idx_t i = 0; i < output_shape.members.size(); i++) {
-			if (output_shape.members[i].name == data.paginator->result_key) {
+			if (output_shape.members[i].name == data.paginator->result_keys[0]) {
 				result_key_col = i;
 				break;
 			}
@@ -257,9 +280,11 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 		if (data.paginator && (data.unnest || data.variant_mode)) {
 			// One row per item of the result_key list; call_status repeated per row.
 			if (data.variant_mode) {
-				// From the raw page JSON, so fields the model does not know survive.
+				// From the raw page JSON, so fields the model does not know survive. Rows
+				// come from the PRIMARY result key; with several result keys, use
+				// paginate := false (whole pages) to read the others.
 				JsonValue body(ToAws(result.pages_json[page]));
-				auto result_key = ToAws(data.paginator->result_key);
+				auto result_key = ToAws(data.paginator->result_keys[0]);
 				auto view = body.View();
 				if (!view.KeyExists(result_key) || !view.GetObject(result_key).IsListType()) {
 					continue;
@@ -273,14 +298,18 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 				}
 				continue;
 			}
-			// Columns mode: the typed page Value carries the result_key list.
+			// Columns mode: the typed page Value carries the primary result key's list.
 			if (result_key_col == DConstants::INVALID_INDEX || result.pages[page].IsNull()) {
 				continue;
 			}
-			auto &list_value = StructValue::GetChildren(result.pages[page])[result_key_col];
+			auto &page_children = StructValue::GetChildren(result.pages[page]);
+			auto &list_value = page_children[result_key_col];
 			if (list_value.IsNull()) {
 				continue;
 			}
+			// How many leading columns the item itself fills (secondary result-key types
+			// sit at the tail of output_types).
+			idx_t item_columns = data.output_types.size() - data.secondary_result_cols.size();
 			for (auto &item : ListValue::GetChildren(list_value)) {
 				vector<Value> row;
 				row.push_back(status_value);
@@ -288,13 +317,17 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 					// A list of scalars: the item is the single column.
 					row.push_back(item);
 				} else if (item.IsNull()) {
-					for (auto &type : data.output_types) {
-						row.emplace_back(Value(type));
+					for (idx_t col = 0; col < item_columns; col++) {
+						row.emplace_back(Value(data.output_types[col]));
 					}
 				} else {
 					for (auto &child : StructValue::GetChildren(item)) {
 						row.push_back(child);
 					}
+				}
+				// Secondary result keys: this page's value, repeated on the page's rows.
+				for (auto member_idx : data.secondary_result_cols) {
+					row.push_back(page_children[member_idx]);
 				}
 				state.rows.push_back(std::move(row));
 			}
@@ -614,8 +647,10 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "`options` "
 	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, on_error, dry_run, models_path). "
 	    "The synthetic call_status column always comes first; service errors become rows, not exceptions. "
-	    "Operations with a modelled paginator are followed to the end and unnested to one row per item unless "
-	    "options.paginate is false.",
+	    "Operations with a modelled paginator are followed to the end and unnested to one row per item of the "
+	    "primary (first) result key unless options.paginate is false; a paginator with several result keys adds "
+	    "one column per secondary key carrying that page's value, and one with a more_results member stops when "
+	    "it turns false, like botocore.",
 	    "FROM aws_sdk_call('s3tables list-table-buckets', options := {region: 'us-east-1'})", "aws_sdk"));
 
 	ScalarFunctionSet variant_set("aws_sdk_call_variant");

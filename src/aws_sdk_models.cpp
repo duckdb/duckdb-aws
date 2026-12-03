@@ -538,18 +538,22 @@ private:
 	idx_t pos = 0;
 };
 
-//! True for pagination config values this cut interprets: a plain member name, no JMESPath.
-bool IsPlainToken(JsonView parent, const char *key) {
-	if (!parent.KeyExists(key)) {
-		return false;
-	}
-	auto value = parent.GetObject(key);
+//! A pagination config value this cut interprets: a plain member name, no JMESPath.
+bool PlainName(JsonView value, string &out) {
 	if (!value.IsString()) {
 		return false;
 	}
 	auto text = FromAws(value.AsString());
-	return !text.empty() && text.find('.') == string::npos && text.find('[') == string::npos &&
-	       text.find("||") == string::npos;
+	if (text.empty() || text.find('.') != string::npos || text.find('[') != string::npos ||
+	    text.find("||") != string::npos) {
+		return false;
+	}
+	out = text;
+	return true;
+}
+
+bool IsPlainToken(JsonView parent, const char *key, string &out) {
+	return parent.KeyExists(key) && PlainName(parent.GetObject(key), out);
 }
 
 void ParsePaginators(AwsServiceModel &model, const string &text) {
@@ -561,15 +565,42 @@ void ParsePaginators(AwsServiceModel &model, const string &text) {
 	for (const auto &entry : view.GetObject("pagination").GetAllObjects()) {
 		AwsPaginator paginator;
 		auto def = entry.second;
-		paginator.supported =
-		    IsPlainToken(def, "input_token") && IsPlainToken(def, "output_token") && IsPlainToken(def, "result_key");
-		if (paginator.supported) {
-			paginator.input_token = FromAws(def.GetString("input_token"));
-			paginator.output_token = FromAws(def.GetString("output_token"));
-			paginator.result_key = FromAws(def.GetString("result_key"));
-			if (def.KeyExists("limit_key")) {
-				paginator.limit_key = FromAws(def.GetString("limit_key"));
+		paginator.supported = IsPlainToken(def, "input_token", paginator.input_token) &&
+		                      IsPlainToken(def, "output_token", paginator.output_token);
+		// result_key: one plain member name, or a list of them (cloudwatch ListMetrics'
+		// ["Metrics", "OwningAccounts"]); JMESPath expressions stay unsupported.
+		if (paginator.supported && def.KeyExists("result_key")) {
+			auto result_key = def.GetObject("result_key");
+			if (result_key.IsListType()) {
+				auto keys = result_key.AsArray();
+				for (size_t i = 0; paginator.supported && i < keys.GetLength(); i++) {
+					string key;
+					paginator.supported = PlainName(keys[i], key);
+					if (paginator.supported) {
+						paginator.result_keys.push_back(std::move(key));
+					}
+				}
+				paginator.supported = paginator.supported && !paginator.result_keys.empty();
+			} else {
+				string key;
+				paginator.supported = PlainName(result_key, key);
+				if (paginator.supported) {
+					paginator.result_keys.push_back(std::move(key));
+				}
 			}
+		} else {
+			paginator.supported = false;
+		}
+		// more_results (kinesis ListStreams' HasMoreStreams): a plain member name, or the
+		// whole entry is unsupported - ignoring it would paginate past the service's stop.
+		if (paginator.supported && def.KeyExists("more_results")) {
+			paginator.supported = PlainName(def.GetObject("more_results"), paginator.more_results);
+		}
+		if (paginator.supported && def.KeyExists("limit_key")) {
+			paginator.limit_key = FromAws(def.GetString("limit_key"));
+		}
+		if (!paginator.supported) {
+			paginator = AwsPaginator();
 		}
 		model.paginators[FromAws(entry.first)] = std::move(paginator);
 	}

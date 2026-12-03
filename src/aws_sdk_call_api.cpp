@@ -256,6 +256,15 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			break;
 		}
 		auto body = call.body.View();
+		if (!paginator->more_results.empty()) {
+			// botocore's PageIterator: when the paginator names a more_results member,
+			// pagination continues only while it is true (kinesis ListStreams'
+			// HasMoreStreams; the token alone does not decide).
+			auto more_key = ToAws(paginator->more_results);
+			if (!body.KeyExists(more_key) || !body.GetObject(more_key).IsBool() || !body.GetBool(more_key)) {
+				break;
+			}
+		}
 		auto output_token = ToAws(paginator->output_token);
 		if (!body.KeyExists(output_token) || body.GetObject(output_token).IsNull()) {
 			break;

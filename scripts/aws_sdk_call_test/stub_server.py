@@ -603,6 +603,39 @@ class Handler(BaseHTTPRequestHandler):
         if target.endswith("ListNamespaces"):
             self._send(200, {"namespaces": [RS_NAMESPACE]})
             return
+        if target.endswith("ListMetrics"):
+            # cloudwatch ('json' via protocols priority): a TWO-result-key paginator
+            # (Metrics + OwningAccounts), two pages, no more_results - the token decides.
+            if body.get("NextToken", "") == "m-page2":
+                self._send(200, {"Metrics": [{"Namespace": "AWS/EC2", "MetricName": "NetworkOut"}],
+                                 "OwningAccounts": ["222222222222"]})
+                return
+            self._send(200, {"Metrics": [{"Namespace": "AWS/EC2", "MetricName": "CPUUtilization"},
+                                         {"Namespace": "AWS/EC2", "MetricName": "NetworkIn"}],
+                             "OwningAccounts": ["111111111111"],
+                             "NextToken": "m-page2"})
+            return
+        if target.endswith("ListStreams"):
+            # kinesis ('json' 1.0): a multi-result-key paginator with more_results.
+            # Page 2 carries a NextToken but HasMoreStreams=false - a paginator honoring
+            # more_results must STOP there, never fetching /oops.
+            if body.get("NextToken", "") == "k-page2":
+                self._send(200, {"StreamNames": ["s2"],
+                                 "StreamSummaries": [{"StreamName": "s2", "StreamARN":
+                                                      "arn:aws:kinesis:us-east-1:123456789012:stream/s2",
+                                                      "StreamStatus": "ACTIVE"}],
+                                 "HasMoreStreams": False, "NextToken": "oops"})
+                return
+            if body.get("NextToken", "") == "oops":
+                self._send(400, {"__type": "ValidationException",
+                                 "message": "pagination continued past HasMoreStreams=false"})
+                return
+            self._send(200, {"StreamNames": ["s1"],
+                             "StreamSummaries": [{"StreamName": "s1", "StreamARN":
+                                                  "arn:aws:kinesis:us-east-1:123456789012:stream/s1",
+                                                  "StreamStatus": "ACTIVE"}],
+                             "HasMoreStreams": True, "NextToken": "k-page2"})
+            return
         if target.endswith("GetCredentials"):
             key = "GetCredentials:" + body.get("workgroupName", "")
             CALL_COUNTS[key] = CALL_COUNTS.get(key, 0) + 1

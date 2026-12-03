@@ -397,6 +397,26 @@ ownerAccountId	VARCHAR
 tableBucketId	VARCHAR
 type	VARCHAR
 
+# A paginator with SEVERAL result keys unnests the PRIMARY (first) one - here a scalar
+# list, one stream name per row - and each secondary key is one more column carrying that
+# PAGE's value (botocore accumulates every result key, so none may be dropped).
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('kinesis list-streams'));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+StreamNames	VARCHAR
+StreamSummaries	STRUCT(StreamARN VARCHAR, StreamCreationTimestamp TIMESTAMP WITH TIME ZONE, StreamModeDetails STRUCT(StreamMode VARCHAR), StreamName VARCHAR, StreamStatus VARCHAR)[]
+
+# ... and with a structure item: the item's fields, then the secondary key's column.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('cloudwatch list-metrics'));
+----
+call_status
+Dimensions
+MetricName
+Namespace
+OwningAccounts
+
 # paginate := false keeps the raw page: the list member and the continuation token as columns.
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets', options := {paginate: false}));
