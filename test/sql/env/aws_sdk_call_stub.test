@@ -91,6 +91,32 @@ FROM aws_sdk_call('s3tables get-table-bucket',
 ----
 NotFoundException
 
+# ... and the exception says which channel raised it and what the default would have done.
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', on_error: 'raise'});
+----
+raised because on_error is 'raise' - the default on_error 'status' reports service errors as call_status rows instead
+
+# An empty unnested listing returns zero rows, so call_status is unobservable;
+# empty_status := true emits one row with ok=true and NULL outputs instead.
+query I
+SELECT count(*)
+FROM aws_sdk_call('s3tables list-tables',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b0', namespace: 'empty-ns'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+0
+
+query III
+SELECT call_status.ok, call_status.http_status, name IS NULL
+FROM aws_sdk_call('s3tables list-tables',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b0', namespace: 'empty-ns'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', empty_status: true});
+----
+true	200	true
+
 # The scalar form: one page as a tree, status embedded under 'call_status', no auto-pagination.
 query III
 SELECT v.call_status.ok::BOOLEAN, v.tableBuckets[1].name::VARCHAR, v.continuationToken::VARCHAR

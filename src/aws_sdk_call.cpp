@@ -403,6 +403,22 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 			}
 		}
 		state.rows.push_back(std::move(row));
+		return;
+	}
+	if (state.rows.empty() && data.options.empty_status) {
+		// An OK call whose unnested listing is empty returns zero rows, which makes
+		// call_status unobservable; empty_status := true emits one row with ok=true and
+		// NULL output columns instead.
+		vector<Value> row;
+		row.push_back(result.status.ToValue());
+		if (data.variant_mode) {
+			row.emplace_back(Value(LogicalType::VARCHAR));
+		} else {
+			for (auto &type : data.output_types) {
+				row.emplace_back(Value(type));
+			}
+		}
+		state.rows.push_back(std::move(row));
 	}
 }
 
@@ -671,10 +687,16 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "`op` is '<service> <operation>' in CLI vocabulary, `inputs` the operation's input as a STRUCT (or a "
 	    "--cli-input-json string), `output_format` 'columns' (default, model-typed columns) or 'variant', and "
 	    "`options` "
-	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, on_error, dry_run, models_path). "
-	    "The synthetic call_status column always comes first; service errors become rows, not exceptions. "
+	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, empty_status, on_error, dry_run, "
+	    "models_path). The synthetic call_status column always comes first. "
+	    "There are two error channels: a SERVICE error becomes a row whose call_status tells the story "
+	    "(on_error := 'raise' turns it into an exception), while bind-time refusals - an unknown "
+	    "service/operation/member, a missing required member, the trait gate - are always exceptions. "
 	    "dry_run adds call_request second and keeps the real call's output columns, NULL on its one row, so "
-	    "SQL written against the real schema binds and runs. "
+	    "SQL written against the real schema binds and runs. A result key that is a list of scalars becomes one "
+	    "column named after the list member (dynamodb list-tables -> TableNames, one name per row). An empty "
+	    "listing returns zero rows - call_status included; options.empty_status := true emits one ok row with "
+	    "NULL outputs instead. "
 	    "Operations with a modelled paginator are followed to the end and unnested to one row per item of the "
 	    "primary (first) result key unless options.paginate is false; a paginator with several result keys adds "
 	    "one column per secondary key carrying that page's value, and one with a more_results member stops when "

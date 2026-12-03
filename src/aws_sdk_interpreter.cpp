@@ -1596,6 +1596,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			result.s3_accelerate = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "dry_run") {
 			result.dry_run = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+		} else if (key == "empty_status") {
+			result.empty_status = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "on_error") {
 			auto mode = StringUtil::Lower(StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR)));
 			if (mode == "raise") {
@@ -1608,7 +1610,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			}
 		} else {
 			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
-			                            "retry, timeout, paginate, on_error, dry_run, models_path, max_body_size, "
+			                            "retry, timeout, paginate, empty_status, on_error, dry_run, models_path, "
+			                            "max_body_size, "
 			                            "fips, dualstack, force_path_style, accelerate",
 			                            entry.first);
 		}
@@ -2541,8 +2544,13 @@ Value AwsJsonToValue(const AwsServiceModel &model, const string &shape_name, con
 }
 
 void ThrowAwsSdkCallError(const string &op_label, const AwsCallStatus &status) {
-	auto message = StringUtil::Format("aws_sdk_call '%s' failed: %s - %s (HTTP %d%s)", op_label, status.error_code,
-	                                  status.error_message, status.http_status,
+	// Raised because on_error := 'raise'; the message says so, because the OTHER error
+	// channel - the default - reports service errors as call_status rows, and readers of
+	// this exception often want that instead.
+	auto message = StringUtil::Format("aws_sdk_call '%s' failed: %s - %s (HTTP %d%s; raised because on_error is "
+	                                  "'raise' - the default on_error 'status' reports service errors as "
+	                                  "call_status rows instead)",
+	                                  op_label, status.error_code, status.error_message, status.http_status,
 	                                  status.request_id.empty() ? "" : ", request id " + status.request_id);
 	if (StringUtil::Contains(status.error_code, "Throttl") || status.http_status == 429) {
 		throw IOException("%s after %d attempts", message, status.attempts);

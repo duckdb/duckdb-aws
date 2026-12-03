@@ -47,6 +47,10 @@ struct AwsCallOptions {
 	bool paginate = true;
 	bool raise_on_error = false;
 	bool dry_run = false;
+	//! SQL layer: an OK call whose unnested listing is empty emits one row with NULL
+	//! output columns (ok=true), so call_status stays observable - an empty paginated
+	//! listing otherwise returns zero rows.
+	bool empty_status = false;
 	//! Endpoint-rules builtins (AWS::UseFIPS, AWS::UseDualStack, AWS::S3::ForcePathStyle,
 	//! AWS::S3::Accelerate): how the endpoint is resolved, never what is sent.
 	bool use_fips = false;
