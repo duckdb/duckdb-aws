@@ -274,8 +274,8 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		           GlueExportInputs(assets, "ENABLED") + ", " + CallOptionsLiteral(region, secret) +
 		           ")).call_status.ok::BOOLEAN";
 		RunSQL(context, sql, "aws.system-table create");
-		output.data[0].Append(FamilyHandle(GLUE_FAMILY, type, region, secret,
-		                                   {{"assets", StringUtil::Join(assets, ",")}}));
+		output.data[0].Append(
+		    FamilyHandle(GLUE_FAMILY, type, region, secret, {{"assets", StringUtil::Join(assets, ",")}}));
 		output.CheckCardinality(1);
 		return;
 	}

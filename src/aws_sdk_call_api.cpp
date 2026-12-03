@@ -242,8 +242,7 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 				call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
 				                         credentials, &resolved);
 				auto retry_hint = call.response_headers.find("x-amz-bucket-region");
-				bucket_region =
-				    retry_hint == call.response_headers.end() ? string() : retry_hint->second;
+				bucket_region = retry_hint == call.response_headers.end() ? string() : retry_hint->second;
 			}
 			if (!call.status.ok && call.status.http_status == 301 && !bucket_region.empty() &&
 			    call.status.error_message.empty()) {
