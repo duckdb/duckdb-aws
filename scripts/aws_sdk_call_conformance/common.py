@@ -191,6 +191,53 @@ def input_has_eventstream(model, operation):
 # ---------------------------------------------------------------------------
 
 
+def unwrap_aws_chunked(request):
+    """Undo botocore's aws-chunked framing in place, so streaming uploads compare.
+
+    For a checksummed STREAMING upload over https botocore frames the body as aws-chunked
+    with the checksum in a trailer (Content-Encoding: aws-chunked, X-Amz-Trailer,
+    X-Amz-Decoded-Content-Length, x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER).
+    aws_sdk_call DELIBERATELY sends the same payload whole - a normal SigV4 payload hash and
+    the checksum as an up-front header - because S3 and every other service accept a plain
+    signed PUT; the framing is an SDK transport choice, not a wire requirement. To compare
+    the two, the oracle's framing is unwrapped: chunks are joined back into the raw payload,
+    each trailer checksum becomes a plain header, and the framing-only headers are dropped.
+    The checksum VALUE therefore still must match byte-for-byte, trailer or header.
+    See docs/aws_sdk_call_testing.md (layer 3).
+    """
+    headers = request["headers"]
+    encoding_name = next((name for name in headers if name.lower() == "content-encoding"), None)
+    if encoding_name is None or "aws-chunked" not in headers[encoding_name]:
+        return
+    body = request["body"]
+    if isinstance(body, str):
+        body = body.encode()
+    payload = b""
+    offset = 0
+    while True:
+        line_end = body.index(b"\r\n", offset)
+        size = int(body[offset:line_end], 16)
+        offset = line_end + 2
+        if size == 0:
+            break
+        payload += body[offset : offset + size]
+        offset = offset + size + 2  # the chunk's own trailing CRLF
+    for line in body[offset:].split(b"\r\n"):
+        if b":" in line:
+            name, _, value = line.partition(b":")
+            headers[name.decode()] = value.decode()
+    request["body"] = payload
+
+    tokens = [t.strip() for t in headers[encoding_name].split(",") if t.strip() != "aws-chunked"]
+    if tokens:
+        headers[encoding_name] = ",".join(tokens)
+    else:
+        del headers[encoding_name]
+    for name in list(headers):
+        if name.lower() in ("x-amz-trailer", "x-amz-decoded-content-length"):
+            del headers[name]
+
+
 def canonical_url(url):
     """scheme://host + path (raw) + sorted raw query parameters."""
     parts = urllib.parse.urlsplit(url)

@@ -34,9 +34,12 @@ SELECT trait FROM aws_sdk_implemented_traits() ORDER BY trait;
 in:member:flattened
 in:member:hostLabel
 in:member:idempotencyToken
+in:member:streaming
 in:member:timestampFormat:iso8601
 in:member:timestampFormat:rfc822
 in:member:timestampFormat:unixTimestamp
+in:shape:requiresLength
+in:shape:streaming
 in:shape:timestampFormat:iso8601
 in:shape:timestampFormat:rfc822
 in:shape:timestampFormat:unixTimestamp
@@ -256,6 +259,14 @@ FROM (DESCRIBE FROM aws_sdk_call('s3 delete-objects', inputs := {Bucket: 'b', De
 # locationName: Tag}) passes the gate since in:/out:member:flattened are implemented.
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-lifecycle-configuration', inputs := {Bucket: 'b'}));
+
+# Request-side streaming blob members pass the gate as BOUNDED blobs (the body is sent
+# whole with a plain SigV4 payload hash; no aws-chunked framing).
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'b', Key: 'k'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('glacier upload-archive', inputs := {accountId: '-', vaultName: 'v'}));
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));

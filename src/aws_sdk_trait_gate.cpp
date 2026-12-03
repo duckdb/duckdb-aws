@@ -117,6 +117,11 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "in:member:flattened",            // flattened LISTS via a member reference, like shape:flattened
     "in:member:hostLabel",            // fills the operation's endpoint.hostPrefix labels
     "in:member:idempotencyToken",     // auto-filled UUID when absent (fixed under dry_run)
+    "in:member:streaming",            // streaming blob members as BOUNDED blobs: the body is sent
+                                      // whole with a plain SigV4 payload hash (no aws-chunked
+                                      // framing, no streaming signature, no trailers)
+    "in:shape:requiresLength",        // Content-Length is always sent: bodies are buffered whole
+    "in:shape:streaming",             // same as in:member:streaming, trait on the blob shape
     "out:member:location:statusCode", // filled from the HTTP status
     "member:queryName",               // the ec2 protocol's form-key name; inert elsewhere
     "out:member:eventheader",         // event frame headers land in the per-event row

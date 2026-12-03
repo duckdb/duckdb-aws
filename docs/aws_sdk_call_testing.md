@@ -129,6 +129,20 @@ spots worth keeping in mind before trusting a green run:
    timestamps default to RFC822) reach code paths whose explicit spelling may be gated -
    round 5's typed-mode crash on `s3 head-object`'s Last-Modified lived there.
 
+**One deliberate divergence is normalized before comparison: aws-chunked framing on
+streaming uploads.** For a checksummed STREAMING blob upload over https, botocore frames
+the body as `aws-chunked` with the checksum in a trailer (`Content-Encoding: aws-chunked`,
+`X-Amz-Trailer`, `X-Amz-Decoded-Content-Length`, body in hex-length chunks,
+`x-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER`). The interpreter treats
+streaming blobs as BOUNDED blobs instead: the body goes out whole with a normal SigV4
+payload hash and the checksum as an up-front `x-amz-checksum-*` header - S3 and every
+other service accept a plain signed PUT, so the framing is an SDK transport choice, not a
+wire requirement (and the plain form is what botocore itself sends over plain http, or
+when the body is not streaming). The harness unwraps the oracle's framing
+(`common.unwrap_aws_chunked`): chunks are joined back into the raw payload, each trailer
+checksum becomes a plain header, and the framing-only headers are dropped - so the payload
+bytes AND the checksum value still must match byte-for-byte.
+
 The runner signs with the fake `AKIDEXAMPLE` secret and fails closed: setup runs under
 `.bail on`, `aws_default_credentials` is off, and a batch that never reaches its first
 operation raises instead of reporting per-operation failures. (Before round 6 the secret

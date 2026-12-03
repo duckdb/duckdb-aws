@@ -106,7 +106,8 @@ double TimestampValueToEpochSeconds(const Value &value) {
 	return static_cast<double>(micros) / Interval::MICROS_PER_SEC;
 }
 
-JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value);
+JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value,
+                      bool member_streaming = false);
 
 //! A Value with no shape to guide it (document members): mapped by its SQL type.
 JsonValue GenericValueToJson(const Value &value) {
@@ -207,7 +208,7 @@ JsonValue StructValueToJson(const AwsServiceModel &model, const AwsShape &shape,
 			continue;
 		}
 		auto &member = FindMember(shape, entry.first);
-		result.WithObject(ToAws(member.name), ValueToJson(model, member.shape, entry.second));
+		result.WithObject(ToAws(member.name), ValueToJson(model, member.shape, entry.second, member.streaming));
 		provided.insert(member.name);
 		set_members++;
 	}
@@ -223,7 +224,8 @@ JsonValue StructValueToJson(const AwsServiceModel &model, const AwsShape &shape,
 	return result;
 }
 
-JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value) {
+JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, const Value &value,
+                      bool member_streaming) {
 	auto &shape = model.RequireShape(shape_name);
 	JsonValue result;
 	switch (shape.type) {
@@ -311,6 +313,12 @@ JsonValue ValueToJson(const AwsServiceModel &model, const string &shape_name, co
 		if (value.type().id() == LogicalTypeId::BLOB) {
 			auto &bytes = StringValue::Get(value);
 			return result.AsString(ToAws(Blob::ToBase64(string_t(bytes))));
+		}
+		if (shape.streaming || member_streaming) {
+			// A STREAMING blob takes a VARCHAR as the raw bytes (like the CLI's --body file,
+			// which is never base64); the canonical tree still carries base64.
+			auto text = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+			return result.AsString(ToAws(Blob::ToBase64(string_t(text))));
 		}
 		// A VARCHAR is taken as already base64-encoded, matching --cli-input-json.
 		return result.AsString(ToAws(StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR))));
@@ -1175,6 +1183,35 @@ string AwsChecksumBase64(const string &algorithm, const string &data) {
 
 namespace {
 
+//! Glacier's x-amz-sha256-tree-hash: SHA256 over 1 MiB chunks, digests combined pairwise
+//! until one remains, hex-encoded - botocore's add_glacier_checksums (calculate_tree_hash).
+string AwsGlacierTreeHashHex(const string &body) {
+	using Aws::Utils::HashingUtils;
+	constexpr idx_t CHUNK_BYTES = 1024 * 1024;
+	vector<Aws::Utils::ByteBuffer> digests;
+	for (idx_t offset = 0; offset < body.size(); offset += CHUNK_BYTES) {
+		Aws::String chunk(body.data() + offset, MinValue<idx_t>(CHUNK_BYTES, body.size() - offset));
+		digests.push_back(HashingUtils::CalculateSHA256(chunk));
+	}
+	if (digests.empty()) {
+		digests.push_back(HashingUtils::CalculateSHA256(Aws::String()));
+	}
+	while (digests.size() > 1) {
+		vector<Aws::Utils::ByteBuffer> combined;
+		for (idx_t i = 0; i < digests.size(); i += 2) {
+			if (i + 1 == digests.size()) {
+				combined.push_back(digests[i]);
+				break;
+			}
+			Aws::String pair(reinterpret_cast<const char *>(digests[i].GetUnderlyingData()), digests[i].GetLength());
+			pair.append(reinterpret_cast<const char *>(digests[i + 1].GetUnderlyingData()), digests[i + 1].GetLength());
+			combined.push_back(HashingUtils::CalculateSHA256(pair));
+		}
+		digests = std::move(combined);
+	}
+	return FromAws(HashingUtils::HexEncode(digests[0]));
+}
+
 //! The operation's endpoint.hostPrefix with its {label}s filled from hostLabel input
 //! members (by member name, the smithy rule). Values must be valid host labels.
 string ExpandHostPrefix(const AwsServiceModel &model, const AwsOperation &operation, JsonView inputs) {
@@ -1286,6 +1323,13 @@ UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOper
 	// request is refused by the service even though the model alone does not demand them.
 	if (model.endpoint_prefix == "glacier" && !HasHeader(request, "x-amz-glacier-version")) {
 		request.headers.emplace_back("x-amz-glacier-version", model.api_version);
+	}
+	if (model.endpoint_prefix == "glacier" &&
+	    (operation.name == "UploadArchive" || operation.name == "UploadMultipartPart") &&
+	    !HasHeader(request, "x-amz-sha256-tree-hash")) {
+		// botocore's add_glacier_checksums; its companion x-amz-content-sha256 (the linear
+		// hash) is what the signer computes as the payload hash anyway.
+		request.headers.emplace_back("x-amz-sha256-tree-hash", AwsGlacierTreeHashHex(request.body));
 	}
 	if (operation.endpoint_operation && !HasHeader(request, "x-amz-api-version")) {
 		// The DescribeEndpoints operation of an endpoint-discovery service.

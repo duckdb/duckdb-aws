@@ -124,6 +124,19 @@
     "shape": "ThingResponse"
    }
   },
+  "PutBlobThing": {
+   "name": "PutBlobThing",
+   "http": {
+    "method": "PUT",
+    "requestUri": "/blob-things/{name}"
+   },
+   "input": {
+    "shape": "PutBlobThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
   "PutSparseThing": {
    "name": "PutSparseThing",
    "http": {
@@ -276,6 +289,32 @@
      "shape": "ThingEventStream"
     }
    }
+  },
+  "PutBlobThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    },
+    "contentType": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "Content-Type"
+    },
+    "data": {
+     "shape": "StreamingBlob"
+    }
+   },
+   "payload": "data"
+  },
+  "StreamingBlob": {
+   "type": "blob",
+   "streaming": true
   },
   "SparseThingRequest": {
    "type": "structure",

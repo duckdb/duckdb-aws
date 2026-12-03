@@ -242,6 +242,8 @@ AwsShape ParseShape(const string &name, JsonView def) {
 		shape.payload = FromAws(def.GetString("payload"));
 	}
 	shape.flattened = def.KeyExists("flattened") && def.GetBool("flattened");
+	shape.streaming = def.KeyExists("streaming") && def.GetBool("streaming");
+	shape.requires_length = def.KeyExists("requiresLength") && def.GetBool("requiresLength");
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
 		set<string> required;
@@ -286,6 +288,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 					member.query_name = FromAws(entry.second.GetString("queryName"));
 				}
 				member.flattened = entry.second.KeyExists("flattened") && entry.second.GetBool("flattened");
+				member.streaming = entry.second.KeyExists("streaming") && entry.second.GetBool("streaming");
 				member.idempotency_token =
 				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
 				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");

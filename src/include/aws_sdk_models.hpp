@@ -64,6 +64,9 @@ struct AwsMember {
 	//! target shape, so the member's list serializes/parses exactly as if the list shape
 	//! carried the trait (S3's *AndOperator Tags/Prefixes members are the known cases)
 	bool flattened = false;
+	//! "streaming" on the member REFERENCE (S3's Body members): same meaning as the trait
+	//! on the target blob shape - see AwsShape::streaming
+	bool streaming = false;
 	//! contextParam: the endpoint-rules parameter this member's value binds to ("" for none)
 	string context_param;
 	//! ec2 protocol: the form-key name ("" -> upper-first locationName, else the member name)
@@ -102,6 +105,14 @@ struct AwsShape {
 	bool flattened = false;
 	//! list/map (JSON protocols): null entries are kept as JSON null instead of dropped
 	bool sparse = false;
+	//! blob: a streaming payload member. The interpreter treats it as a BOUNDED blob: the
+	//! request body is sent whole (plain SigV4 payload hash, no aws-chunked framing) and the
+	//! response body is buffered up to options.max_body_size. A VARCHAR input value is taken
+	//! as the RAW bytes (like the CLI's --body), not base64 - unlike plain blob members.
+	bool streaming = false;
+	//! blob (streaming): the service needs Content-Length up front. Always satisfied here -
+	//! the body is buffered whole, so every request carries its exact Content-Length.
+	bool requires_length = false;
 	//! The shape's own XML element name (rest-xml roots without a payload, some list entries)
 	string shape_location_name;
 	//! The xmlns the shape's root element declares (rest-xml inputs without a payload)

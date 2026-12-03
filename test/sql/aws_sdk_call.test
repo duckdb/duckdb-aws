@@ -129,6 +129,111 @@ FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'dotted.bucket.name'},
 ----
 https://s3.amazonaws.com/dotted.bucket.name	http://127.0.0.1:18931/plainbucket
 
+#===----------------------------------------------------------------------===#
+# Streaming blob members as BOUNDED blobs (request side): the body goes out whole
+# with a plain SigV4 payload hash — no aws-chunked framing, no streaming signature,
+# no trailers (S3 and every other service accept a plain signed PUT; the conformance
+# harness normalizes botocore's framing away, docs/aws_sdk_call_testing.md).
+#===----------------------------------------------------------------------===#
+
+# s3 put-object (streaming on the member reference): a small body with the full set of
+# modeled trimmings. The caller-chosen ChecksumAlgorithm computes its x-amz-checksum-*
+# header up front over the whole body, exactly like botocore does for a bytes payload.
+query IIIIII
+SELECT call_request.method, call_request.url, call_request.body,
+       call_request.headers['x-amz-checksum-crc32'],
+       call_request.headers['x-amz-tagging'],
+       call_request.headers['x-amz-meta-team']
+FROM aws_sdk_call('s3 put-object',
+                  inputs := {Bucket: 'my-bucket', Key: 'dir/data.txt', Body: 'hello world'::BLOB,
+                             ContentType: 'text/plain', CacheControl: 'no-cache',
+                             StorageClass: 'STANDARD_IA', ServerSideEncryption: 'aws:kms',
+                             SSEKMSKeyId: 'alias/my-key', ObjectLockMode: 'GOVERNANCE',
+                             ObjectLockRetainUntilDate: '2027-01-01 00:00:00+00',
+                             Tagging: 'team=data', Metadata: MAP {'team': 'data'},
+                             ChecksumAlgorithm: 'CRC32'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+PUT	https://my-bucket.s3.amazonaws.com/dir/data.txt	hello world	DUoRhQ==	team=data	data
+
+# The rest of the modeled headers of the same request, incl. the iso8601 object-lock date.
+query IIIIII
+SELECT call_request.headers['content-type'], call_request.headers['cache-control'],
+       call_request.headers['x-amz-storage-class'], call_request.headers['x-amz-server-side-encryption'],
+       call_request.headers['x-amz-server-side-encryption-aws-kms-key-id'],
+       call_request.headers['x-amz-object-lock-retain-until-date']
+FROM aws_sdk_call('s3 put-object',
+                  inputs := {Bucket: 'my-bucket', Key: 'dir/data.txt', Body: 'hello world'::BLOB,
+                             ContentType: 'text/plain', CacheControl: 'no-cache',
+                             StorageClass: 'STANDARD_IA', ServerSideEncryption: 'aws:kms',
+                             SSEKMSKeyId: 'alias/my-key', ObjectLockMode: 'GOVERNANCE',
+                             ObjectLockRetainUntilDate: '2027-01-01 00:00:00+00'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+text/plain	no-cache	STANDARD_IA	aws:kms	alias/my-key	2027-01-01T00:00:00Z
+
+# An empty-body marker object: no Body member = an empty body, nothing checksummed.
+query IIII
+SELECT call_request.method, call_request.url, call_request.body,
+       call_request.headers['x-amz-checksum-crc32'] IS NULL
+FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'my-bucket', Key: 'marker/'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+PUT	https://my-bucket.s3.amazonaws.com/marker/	(empty)	true
+
+# s3 upload-part: the same bounded-blob path through the multipart query parameters.
+query III
+SELECT call_request.method, call_request.url, call_request.body
+FROM aws_sdk_call('s3 upload-part',
+                  inputs := {Bucket: 'my-bucket', Key: 'big/file.bin', PartNumber: 1,
+                             UploadId: 'upl-1', Body: 'part bytes'::BLOB},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+PUT	https://my-bucket.s3.amazonaws.com/big/file.bin?partNumber=1&uploadId=upl-1	part bytes
+
+# lambda invoke-async (streaming on the blob shape, rest-json): a raw payload body with
+# no default Content-Type - and a VARCHAR value for a STREAMING blob is the raw bytes
+# (like the CLI's --body), not base64.
+query IIII
+SELECT call_request.method, call_request.url, call_request.body,
+       call_request.headers['content-type'] IS NULL
+FROM aws_sdk_call('lambda invoke-async',
+                  inputs := {FunctionName: 'fn1', InvokeArgs: '{"k":1}'},
+                  options := {dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://lambda.us-east-1.amazonaws.com'});
+----
+POST	https://lambda.us-east-1.amazonaws.com/2014-11-13/functions/fn1/invoke-async	{"k":1}	true
+
+# glacier upload-archive: botocore's add_glacier_checksums customization - the
+# x-amz-sha256-tree-hash header over the whole body (the linear x-amz-content-sha256
+# companion is the SigV4 payload hash the signer computes anyway).
+query III
+SELECT call_request.method, call_request.url, call_request.headers['x-amz-sha256-tree-hash']
+FROM aws_sdk_call('glacier upload-archive',
+                  inputs := {accountId: '-', vaultName: 'v1', body: 'hello world'::BLOB},
+                  options := {dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://glacier.us-east-1.amazonaws.com'});
+----
+POST	https://glacier.us-east-1.amazonaws.com/-/vaults/v1/archives	b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
+
+# Shape-level streaming via the testsvc fixture: a VARCHAR is the raw bytes, a missing
+# payload is an empty body.
+query II
+SELECT call_request.body, call_request.headers['content-type']
+FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x', data: 'raw text', contentType: 'text/x-raw'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
+----
+raw text	text/x-raw
+
+query II
+SELECT call_request.body, call_request.headers['content-type'] IS NULL
+FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
+----
+(empty)	true
+
 query IIIII
 SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body
 FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2, prefix: 'x'},

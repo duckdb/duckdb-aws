@@ -40,6 +40,7 @@ from common import (  # noqa: E402
     iter_services,
     load_model,
     resolved_protocol,
+    unwrap_aws_chunked,
 )
 
 
@@ -137,6 +138,9 @@ def main():
                 continue
             try:
                 expected = botocore_oracle.oracle_request(client, model, op_name, inputs)
+                # Streaming uploads: botocore's aws-chunked framing is a transport choice
+                # the interpreter deliberately does not make; unwrap it for comparison.
+                unwrap_aws_chunked(expected)
             except botocore_oracle.OracleError as ex:
                 record.update(verdict="EXCLUDED", reason=f"botocore could not build: {ex}")
                 oracle_results[op_name] = record
