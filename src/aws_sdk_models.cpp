@@ -780,6 +780,15 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			if (checksum.KeyExists("requestAlgorithmMember")) {
 				op.checksum_algorithm_member = FromAws(checksum.GetString("requestAlgorithmMember"));
 			}
+			if (checksum.KeyExists("requestValidationModeMember")) {
+				op.checksum_validation_member = FromAws(checksum.GetString("requestValidationModeMember"));
+			}
+			if (checksum.KeyExists("responseAlgorithms") && checksum.GetObject("responseAlgorithms").IsListType()) {
+				auto algorithms = checksum.GetArray("responseAlgorithms");
+				for (size_t i = 0; i < algorithms.GetLength(); i++) {
+					op.response_algorithms.push_back(FromAws(algorithms[i].AsString()));
+				}
+			}
 		}
 		if (def.KeyExists("endpoint")) {
 			auto endpoint = def.GetObject("endpoint");

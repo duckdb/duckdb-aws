@@ -58,9 +58,11 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "op:http.method:HEAD",                     //
     "op:http.method:POST",                     //
     "op:http.method:PUT",                      //
-    "op:httpChecksum.requestAlgorithmMember",  // caller-chosen checksum algorithm member
-    "op:httpChecksum.requestChecksumRequired", // x-amz-checksum header on the request body
-    "op:httpChecksum.responseAlgorithms",      // metadata: which checksums the response may carry
+    "op:httpChecksum.requestAlgorithmMember",       // caller-chosen checksum algorithm member
+    "op:httpChecksum.requestChecksumRequired",      // x-amz-checksum header on the request body
+    "op:httpChecksum.requestValidationModeMember",  // ChecksumMode ENABLED validates the response
+                                                    // checksum header against the buffered body
+    "op:httpChecksum.responseAlgorithms",           // metadata: which checksums the response may carry
     "op:httpChecksumRequired",                 // legacy spelling of requestChecksumRequired
     "op:idempotent",                           // metadata: retry safety, no wire effect
     "op:readonly",                             // metadata

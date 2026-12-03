@@ -272,6 +272,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._s3_error(400, "InvalidRequest", "unsupported stub S3 call")
 
+    def _do_s3_object(self, key):
+        """GET /stub-bucket/<key>: the bounded-blob GetObject path. sum-ok/sum-bad/
+        sum-multipart drive response checksum validation (correct, wrong, composite
+        multipart value); a Range request answers 206 with the slice."""
+        import base64 as _b64
+        import zlib as _zlib
+
+        data = b"object-body-0123"
+        headers = {
+            "content-type": "application/octet-stream",
+            "ETag": '"obj-1"',
+            "Last-Modified": "Thu, 02 Dec 2026 15:30:00 GMT",
+            "x-amz-meta-team": "data",
+            "x-amzn-requestid": "req-obj",
+        }
+        crc32 = _b64.b64encode(_zlib.crc32(data).to_bytes(4, "big")).decode()
+        if key == "sum-ok.bin":
+            headers["x-amz-checksum-crc32"] = crc32
+        elif key == "sum-bad.bin":
+            headers["x-amz-checksum-crc32"] = "AAAAAA=="
+        elif key == "sum-multipart.bin":
+            headers["x-amz-checksum-crc32"] = crc32 + "-5"
+        status = 200
+        range_header = self.headers.get("Range", "")
+        if range_header.startswith("bytes="):
+            start, _, end = range_header[len("bytes="):].partition("-")
+            start, end = int(start), min(int(end), len(data) - 1)
+            headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+            data = data[start : end + 1]
+            status = 206
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _do_list_buckets(self, q):
         if q.get("continuation-token", [""])[0] == "b-page2":
             self._send_xml(200, """<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -405,6 +442,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if len(seg) == 2 and seg[0] == "tag":
             self._send(200, {"tags": {"created-by": "duckdb", "team": "data"}})
+            return
+        if len(seg) >= 2 and seg[0] == "stub-bucket":
+            self._do_s3_object("/".join(seg[1:]))
             return
         if len(seg) == 2 and seg[0] == "blob-things":
             # testsvc GetBlobThing (streaming blob payload, bounded-blob response path):

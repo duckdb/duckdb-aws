@@ -176,3 +176,56 @@ FROM aws_sdk_call('cloudformation describe-stacks',
 ----
 stack-a	CREATE_COMPLETE
 stack-b	ROLLBACK_COMPLETE
+
+#===----------------------------------------------------------------------===#
+# s3 get-object as a bounded blob: the Body BLOB column next to the modeled
+# header members, Range reads, and response checksum validation (ChecksumMode).
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT Body, ContentType, ETag, Metadata['team'], LastModified
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'data.bin'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+object-body-0123	application/octet-stream	"obj-1"	data	2026-12-02 15:30:00+00
+
+# A Range read is a 206 with the slice and the Content-Range member filled.
+query III
+SELECT call_status.http_status, Body, ContentRange
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'data.bin', Range: 'bytes=0-5'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+206	object	bytes 0-5/16
+
+# ChecksumMode ENABLED validates the response checksum header against the buffered body.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-ok.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123
+
+# A mismatching checksum is an error row naming both values; output columns are NULL.
+query IIII
+SELECT call_status.ok, call_status.code,
+       call_status.message LIKE '%x-amz-checksum-crc32 (AAAAAA==) does not match%', Body IS NULL
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-bad.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ResponseChecksumMismatch	true	true
+
+# Without ChecksumMode the same wrong header is ignored, like botocore's default.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-bad.bin'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123
+
+# S3's composite multipart checksums (a -N suffix) cannot be validated and are skipped.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-multipart.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123

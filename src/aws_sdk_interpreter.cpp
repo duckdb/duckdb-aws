@@ -1882,6 +1882,26 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	return result;
 }
 
+//! True when the operation's output declares a blob/string payload member - the raw body
+//! IS that member, so even an EMPTY body materializes it (an empty object is still an
+//! object; botocore hands back an empty stream, never an absent one).
+static bool AwsOutputHasRawPayload(const AwsServiceModel &model, const AwsOperation &operation) {
+	if (operation.output_shape.empty()) {
+		return false;
+	}
+	auto &output_shape = model.RequireShape(operation.output_shape);
+	if (output_shape.payload.empty()) {
+		return false;
+	}
+	for (auto &member : output_shape.members) {
+		if (member.name == output_shape.payload) {
+			auto type = model.RequireShape(member.shape).type;
+			return type == AwsShapeType::BLOB || type == AwsShapeType::STRING || type == AwsShapeType::CHARACTER;
+		}
+	}
+	return false;
+}
+
 static string HeaderOrEmpty(const case_insensitive_map_t<string> &headers, const string &name) {
 	auto it = headers.find(name);
 	return it == headers.end() ? string() : it->second;
@@ -2088,12 +2108,47 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		return result;
 	}
 
+	// Response checksum validation (httpChecksum.requestValidationModeMember): when the
+	// caller set the mode member to ENABLED, the first supported checksum header the
+	// response carries is validated against the buffered body, botocore-style - its
+	// priority order minus the CRT-only xxhash family, skipping S3's composite multipart
+	// values (a '-' suffix is not base64 of a whole-body digest).
+	if (!operation.checksum_validation_member.empty()) {
+		auto mode_key = ToAws(operation.checksum_validation_member);
+		bool enabled = inputs.KeyExists(mode_key) && inputs.GetObject(mode_key).IsString() &&
+		               StringUtil::CIEquals(FromAws(inputs.GetObject(mode_key).AsString()), "ENABLED");
+		if (enabled) {
+			for (auto algorithm : {"crc64nvme", "crc32c", "crc32", "sha1", "sha256"}) {
+				bool modeled = false;
+				for (auto &candidate : operation.response_algorithms) {
+					modeled = modeled || StringUtil::CIEquals(candidate, algorithm);
+				}
+				auto header = response.headers.find("x-amz-checksum-" + string(algorithm));
+				if (!modeled || header == response.headers.end() ||
+				    header->second.find('-') != string::npos) {
+					continue;
+				}
+				auto computed = AwsChecksumBase64(algorithm, response.body);
+				if (computed != header->second) {
+					status.ok = false;
+					status.error_code = "ResponseChecksumMismatch";
+					status.error_message =
+					    StringUtil::Format("the response checksum header x-amz-checksum-%s (%s) does not match the "
+					                       "checksum of the received body (%s)",
+					                       algorithm, header->second, computed);
+					return result;
+				}
+				break; // the first checksum the response carries decides, like botocore
+			}
+		}
+	}
+
 	status.ok = true;
 	if (!AwsEventStreamOutputMember(model, operation).empty()) {
 		// A response event stream: the raw frames go to the decoder; there is no JSON body.
 		result.raw_body = response.body;
 		result.body = JsonValue(Aws::String("{}"));
-	} else if (response.body.empty()) {
+	} else if (response.body.empty() && !AwsOutputHasRawPayload(model, operation)) {
 		result.body = JsonValue(Aws::String("{}"));
 	} else if (model.protocol == "smithy-rpc-v2-cbor") {
 		// CBOR decodes shape-free (map keys are member names, kept verbatim); the
@@ -2177,6 +2232,7 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 	}
 
 	JsonValue tree;
+	bool empty_without_payload = body.empty() && !AwsOutputHasRawPayload(model, operation);
 	if (operation.output_shape.empty()) {
 		// No modelled output: there is nothing to parse into (VARIANT mode is where raw
 		// bodies survive).
@@ -2185,7 +2241,7 @@ JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t 
 		tree = body.empty() ? JsonValue(Aws::String("{}"))
 		                    : AwsJsonBodyToCanonical(model, operation.output_shape, AwsCborToJson(body).View(), true);
 	} else if (model.protocol == "query" || model.protocol == "rest-xml" || model.protocol == "ec2") {
-		tree = body.empty() ? JsonValue(Aws::String("{}")) : AwsXmlResponseToJson(model, operation, body);
+		tree = empty_without_payload ? JsonValue(Aws::String("{}")) : AwsXmlResponseToJson(model, operation, body);
 	} else {
 		tree = AwsJsonResponseBodyToCanonical(model, operation, body);
 	}

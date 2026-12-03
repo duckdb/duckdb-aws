@@ -167,6 +167,11 @@ struct AwsOperation {
 	bool checksum_required = false;
 	//! httpChecksum.requestAlgorithmMember: the input member naming the checksum algorithm
 	string checksum_algorithm_member;
+	//! httpChecksum.requestValidationModeMember: the input member that opts into response
+	//! checksum validation (value ENABLED); empty when the operation has none
+	string checksum_validation_member;
+	//! httpChecksum.responseAlgorithms: the checksums the response may carry, model casing
+	vector<string> response_algorithms;
 	//! endpoint.hostPrefix: "{label}"s are filled from hostLabel input members
 	string host_prefix;
 	//! authtype none / auth [smithy.api#noAuth]: the request is sent unsigned

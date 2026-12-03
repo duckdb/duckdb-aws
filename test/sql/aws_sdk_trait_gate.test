@@ -71,6 +71,7 @@ op:http.method:POST
 op:http.method:PUT
 op:httpChecksum.requestAlgorithmMember
 op:httpChecksum.requestChecksumRequired
+op:httpChecksum.requestValidationModeMember
 op:httpChecksum.responseAlgorithms
 op:httpChecksumRequired
 op:idempotent
@@ -277,6 +278,11 @@ FROM (DESCRIBE FROM aws_sdk_call('s3 get-object-torrent', inputs := {Bucket: 'b'
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('mediastore-data get-object', inputs := {Path: 'p'}));
+
+# s3 get-object also carries httpChecksum.requestValidationModeMember (ChecksumMode
+# response validation), implemented too - the full motivating set now binds.
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'b', Key: 'k'}));
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));

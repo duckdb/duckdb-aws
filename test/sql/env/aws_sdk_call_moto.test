@@ -127,3 +127,69 @@ SELECT bool_or(name = 'moto-api')
 FROM aws_sdk_call('apigateway get-rest-apis', options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
 ----
 true
+
+#===----------------------------------------------------------------------===#
+# Bounded streaming blobs: a real PutObject/GetObject round trip - body, tags,
+# metadata, content type, checksum - read back through GetObject (+ Range and
+# ChecksumMode), GetObjectTagging and HeadObject.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT call_status.ok, ETag IS NOT NULL
+FROM aws_sdk_call('s3 put-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', Body: 'hello bounded blobs'::BLOB,
+                             ContentType: 'text/plain', Tagging: 'team=data&env=test',
+                             Metadata: MAP {'team': 'data'}, ChecksumAlgorithm: 'CRC32'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	true
+
+# The body comes back as a BLOB column next to the modeled header members; with
+# ChecksumMode ENABLED the response checksum (moto echoes the CRC32 the PUT carried)
+# validates against the buffered body.
+query IIIII
+SELECT call_status.ok, Body, ContentType, Metadata['team'], ContentLength
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	hello bounded blobs	text/plain	data	19
+
+# A Range read of the same object.
+query III
+SELECT call_status.http_status, Body, ContentRange
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', Range: 'bytes=0-4'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+206	hello	bytes 0-4/19
+
+# The tags written through the x-amz-tagging header read back via GetObjectTagging.
+query II
+SELECT t.Key, t.Value
+FROM (SELECT unnest(TagSet) AS t
+      FROM aws_sdk_call('s3 get-object-tagging', inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt'},
+                        options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'}) AS tags)
+ORDER BY t.Key;
+----
+env	test
+team	data
+
+# HeadObject reads the metadata and length without the body.
+query IIII
+SELECT call_status.ok, ContentLength, ContentType, Metadata['team']
+FROM aws_sdk_call('s3 head-object', inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	19	text/plain	data
+
+# An empty marker object: absent Body = an empty body, and it reads back empty.
+query II
+SELECT call_status.ok,
+       (SELECT octet_length(Body) FROM aws_sdk_call('s3 get-object',
+            inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
+            options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'}))
+FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	0
