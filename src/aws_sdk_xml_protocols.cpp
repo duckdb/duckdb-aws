@@ -675,7 +675,8 @@ Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, c
 				continue;
 			}
 			auto &payload_shape = model.RequireShape(member.shape);
-			if (payload_shape.type == AwsShapeType::STRING || payload_shape.type == AwsShapeType::BLOB) {
+			if (payload_shape.type == AwsShapeType::STRING || payload_shape.type == AwsShapeType::CHARACTER ||
+			    payload_shape.type == AwsShapeType::BLOB) {
 				JsonValue result;
 				result.AsObject(JsonValue());
 				// Blob payloads are base64 in the canonical tree, like the JSON protocols:
