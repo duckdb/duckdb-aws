@@ -158,6 +158,18 @@ void RunXmlTests(XmlTestsState &state) {
 		                "<Key>a&lt;b&gt;&amp;&quot;c&apos;</Key></Tag></TagSet></Tagging>";
 		return Expect(writer.Finish() == expected, "got " + writer.Finish());
 	});
+	RunCase(state, "writer renders empty elements self-closing, like ElementTree", [] {
+		AwsXmlWriter writer;
+		writer.Open("TargetObjectKeyFormat");
+		writer.Open("SimplePrefix");
+		writer.Close();
+		writer.Open("Empty");
+		writer.Text("");
+		writer.Close();
+		writer.Close();
+		auto expected = "<TargetObjectKeyFormat><SimplePrefix /><Empty /></TargetObjectKeyFormat>";
+		return Expect(writer.Finish() == expected, "got " + writer.Finish());
+	});
 	RunCase(state, "CRC-64/NVMe matches the published check value", [] {
 		// The CRC catalogue's check input; the SDK sends base64(big-endian crc) in
 		// x-amz-checksum-crc64nvme, so the test pins that exact encoding.

@@ -56,12 +56,14 @@ unique_ptr<AwsXmlNode> ParseAwsXml(const string &input);
 //! Escape text for use as XML character data or an attribute value.
 string AwsXmlEscape(const string &text);
 
-//! A forward-only XML writer for request bodies: elements, attributes, text.
+//! A forward-only XML writer for request bodies: elements, attributes, text. An element
+//! closed without content renders self-closing (<X />), byte-matching ElementTree's
+//! serialization - which is what botocore's rest-xml bodies are made of.
 class AwsXmlWriter {
 public:
 	//! Open <name>, optionally with attributes (values escaped here)
 	void Open(const string &name, const vector<pair<string, string>> &attrs = {});
-	//! Character data inside the current element (escaped here)
+	//! Character data inside the current element (escaped here; "" writes nothing)
 	void Text(const string &text);
 	//! Close the most recently opened element
 	void Close();
@@ -69,8 +71,12 @@ public:
 	const string &Finish();
 
 private:
+	void CloseStartTag();
+
 	string buffer;
 	vector<string> open_elements;
+	//! The most recent Open's start tag has not been terminated with '>' yet
+	bool start_tag_open = false;
 };
 
 } // namespace duckdb

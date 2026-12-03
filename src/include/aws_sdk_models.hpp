@@ -34,8 +34,12 @@ struct AwsMember {
 	string shape;
 	//! "" (body), "uri", "querystring", "header", "headers" or "statusCode"
 	string location;
-	//! The name on the wire; defaults to the member name
+	//! The name on the wire: the reference's locationName, else the target shape's own,
+	//! else the member name (C2J reference resolution, merged by ParseServiceModel)
 	string location_name;
+	//! The reference carried its own locationName (even an EMPTY one - a "headers" prefix
+	//! map matching every header): the merge must not override it
+	bool location_name_explicit = false;
 	//! rest-xml: the xmlns URI the member's XML element declares ("" for none): the member
 	//! reference's xmlNamespace, else the target shape's (C2J reference resolution, merged
 	//! by ParseServiceModel)

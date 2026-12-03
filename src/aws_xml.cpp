@@ -325,7 +325,15 @@ string AwsXmlEscape(const string &text) {
 	return result;
 }
 
+void AwsXmlWriter::CloseStartTag() {
+	if (start_tag_open) {
+		buffer += '>';
+		start_tag_open = false;
+	}
+}
+
 void AwsXmlWriter::Open(const string &name, const vector<pair<string, string>> &attrs) {
+	CloseStartTag();
 	buffer += '<';
 	buffer += name;
 	for (auto &attr : attrs) {
@@ -335,11 +343,17 @@ void AwsXmlWriter::Open(const string &name, const vector<pair<string, string>> &
 		buffer += AwsXmlEscape(attr.second);
 		buffer += '"';
 	}
-	buffer += '>';
+	start_tag_open = true;
 	open_elements.push_back(name);
 }
 
 void AwsXmlWriter::Text(const string &text) {
+	if (text.empty()) {
+		// An empty element stays self-closing, matching ElementTree (and so botocore)
+		// byte-for-byte: <X />, not <X></X>.
+		return;
+	}
+	CloseStartTag();
 	buffer += AwsXmlEscape(text);
 }
 
@@ -347,9 +361,15 @@ void AwsXmlWriter::Close() {
 	if (open_elements.empty()) {
 		throw InternalException("AwsXmlWriter::Close without a matching Open");
 	}
-	buffer += "</";
-	buffer += open_elements.back();
-	buffer += '>';
+	if (start_tag_open) {
+		// No content was written: the SubElement-style self-closing form, space included.
+		buffer += " />";
+		start_tag_open = false;
+	} else {
+		buffer += "</";
+		buffer += open_elements.back();
+		buffer += '>';
+	}
 	open_elements.pop_back();
 }
 

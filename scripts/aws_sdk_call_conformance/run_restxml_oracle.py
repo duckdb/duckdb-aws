@@ -69,6 +69,48 @@ REQUEST_CASES = [
       "GrantFullControl": "id=id1",
       "GrantRead": "uri=http://acs.amazonaws.com/groups/global/AllUsers",
       "GrantWrite": "emailAddress=grantee@example.com"}),
+    # Shape-level locationName renames: SSE-KMS / SSE-S3 (shape locationName on the
+    # InventoryEncryption members' targets), SimplePrefix / PartitionedPrefix (an EMPTY
+    # structure must render self-closing like ElementTree's), and the Grantee xsi:type
+    # inside PutBucketLogging's TargetGrants.
+    ("PutBucketInventoryConfiguration SSE renames", "s3 put-bucket-inventory-configuration",
+     "PutBucketInventoryConfiguration",
+     {"Bucket": "examplebucket", "Id": "inv1",
+      "InventoryConfiguration": {
+          "Destination": {"S3BucketDestination": {
+              "AccountId": "123456789012", "Bucket": "arn:aws:s3:::inventory-dest",
+              "Format": "CSV",
+              "Encryption": {"SSES3": {}, "SSEKMS": {"KeyId": "arn:aws:kms:us-east-1:123456789012:key/k1"}}}},
+          "IsEnabled": True,
+          "Id": "inv1",
+          "IncludedObjectVersions": "All",
+          "Schedule": {"Frequency": "Daily"}}}),
+    ("PutBucketDefaultStorageClass", "s3 put-bucket-default-storage-class",
+     "PutBucketDefaultStorageClass",
+     {"Bucket": "examplebucket",
+      "DefaultStorageClassConfiguration": {"DefaultStorageClass": "INTELLIGENT_TIERING"}}),
+    ("UpdateObjectEncryption SSE-KMS rename", "s3 update-object-encryption",
+     "UpdateObjectEncryption",
+     {"Bucket": "examplebucket", "Key": "dir/key1",
+      "ObjectEncryption": {"SSEKMS": {"KMSKeyArn": "arn:aws:kms:us-east-1:123456789012:key/k1",
+                                      "BucketKeyEnabled": True}}}),
+    ("PutBucketLogging target grants + key format", "s3 put-bucket-logging", "PutBucketLogging",
+     {"Bucket": "examplebucket",
+      "BucketLoggingStatus": {
+          "LoggingEnabled": {
+              "TargetBucket": "log-bucket",
+              "TargetGrants": [{"Grantee": {"Type": "Group",
+                                            "URI": "http://acs.amazonaws.com/groups/s3/LogDelivery"},
+                                "Permission": "WRITE"}],
+              "TargetPrefix": "logs/",
+              "TargetObjectKeyFormat": {"SimplePrefix": {}}}}}),
+    ("PutBucketLogging partitioned prefix", "s3 put-bucket-logging", "PutBucketLogging",
+     {"Bucket": "examplebucket",
+      "BucketLoggingStatus": {
+          "LoggingEnabled": {
+              "TargetBucket": "log-bucket",
+              "TargetPrefix": "logs/",
+              "TargetObjectKeyFormat": {"PartitionedPrefix": {"PartitionDateSource": "EventTime"}}}}}),
 ]
 
 # (name, 'service kebab-op', model operation name, response body). The fixture carries all

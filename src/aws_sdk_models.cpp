@@ -264,9 +264,13 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				if (entry.second.KeyExists("location")) {
 					member.location = FromAws(entry.second.GetString("location"));
 				}
-				member.location_name = entry.second.KeyExists("locationName")
-				                           ? FromAws(entry.second.GetString("locationName"))
-				                           : member.name;
+				// The reference-resolution pass below fills in the target shape's own
+				// locationName (else the member name) when the reference names none; an
+				// explicit one is kept verbatim, even empty (a match-every-header prefix).
+				if (entry.second.KeyExists("locationName")) {
+					member.location_name = FromAws(entry.second.GetString("locationName"));
+					member.location_name_explicit = true;
+				}
 				ParseXmlNamespace(entry.second, member.xml_namespace, member.xml_namespace_prefix);
 				member.xml_attribute = entry.second.KeyExists("xmlAttribute") && entry.second.GetBool("xmlAttribute");
 				if (entry.second.KeyExists("timestampFormat")) {
@@ -636,29 +640,49 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 		}
 		shape.gate_tokens.assign(tokens.begin(), tokens.end());
 	}
-	// C2J reference resolution for xmlNamespace (botocore model.py resolve_shape_ref): a
-	// trait on a member reference overrides the target shape's own, and a target-shape
-	// trait fills in when the reference carries none. The serializers read only the merged
-	// member/list fields, so the merge happens once here, now that every shape is parsed.
-	// (Map key/value references never carry xmlNamespace in any baked model; the XML map
-	// writer refuses maps outright, so there is nothing to merge for them.)
+	// C2J reference resolution for locationName and xmlNamespace (botocore model.py
+	// resolve_shape_ref): a trait on a member reference overrides the target shape's own,
+	// and a target-shape trait fills in when the reference carries none - so a member
+	// without a locationName takes the target shape's (S3's SSE-KMS / SimplePrefix
+	// renames), and only then the member name. The serializers read only the merged
+	// member/list/map fields, so the merge happens once here, now that every shape is
+	// parsed.
 	for (auto &entry : model->shapes) {
 		auto &shape = entry.second;
 		for (auto &member : shape.members) {
-			if (!member.xml_namespace.empty()) {
-				continue;
-			}
 			auto target = model->shapes.find(member.shape);
-			if (target != model->shapes.end()) {
+			if (!member.location_name_explicit) {
+				member.location_name = target != model->shapes.end() && !target->second.shape_location_name.empty()
+				                           ? target->second.shape_location_name
+				                           : member.name;
+			}
+			if (member.xml_namespace.empty() && target != model->shapes.end()) {
 				member.xml_namespace = target->second.shape_xml_namespace;
 				member.xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
 			}
 		}
-		if (shape.type == AwsShapeType::LIST && shape.list_member_xml_namespace.empty()) {
+		if (shape.type == AwsShapeType::LIST) {
 			auto target = model->shapes.find(shape.list_member_shape);
 			if (target != model->shapes.end()) {
-				shape.list_member_xml_namespace = target->second.shape_xml_namespace;
-				shape.list_member_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+				if (shape.list_member_location_name.empty()) {
+					// "" keeps the protocol default ("member") when the target names none.
+					shape.list_member_location_name = target->second.shape_location_name;
+				}
+				if (shape.list_member_xml_namespace.empty()) {
+					shape.list_member_xml_namespace = target->second.shape_xml_namespace;
+					shape.list_member_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+				}
+			}
+		}
+		if (shape.type == AwsShapeType::MAP) {
+			// Same rule for the key/value entry names ("" keeps the "key"/"value" default).
+			auto key_target = model->shapes.find(shape.map_key_shape);
+			if (shape.map_key_location_name.empty() && key_target != model->shapes.end()) {
+				shape.map_key_location_name = key_target->second.shape_location_name;
+			}
+			auto value_target = model->shapes.find(shape.map_value_shape);
+			if (shape.map_value_location_name.empty() && value_target != model->shapes.end()) {
+				shape.map_value_location_name = value_target->second.shape_location_name;
 			}
 		}
 	}

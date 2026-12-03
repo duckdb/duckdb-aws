@@ -75,6 +75,8 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "shape:exception",         // error-shape marker
     "shape:fault",             // error-shape marker (server fault)
     "shape:flattened",         // flattened LISTS: query + rest-xml, requests and responses
+    "shape:locationName",      // the shape's own element name; a reference's locationName
+                               // wins over it (C2J reference resolution, merged at parse)
     "shape:max",               // validation metadata the interpreter does not enforce
     "shape:min",               // validation metadata
     "shape:pattern",           // validation metadata
@@ -122,7 +124,6 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "out:member:eventpayload",        // the event's payload member fills the row
     "out:shape:event",                // response event shapes decode to VARIANT rows
     "out:shape:eventstream",          // response event streams: one row per decoded frame
-    "out:shape:locationName",         // response parsing matches member names; inert
     // --- operation level, endpoint rules (consumed by the conformance work of this round) ---
     "op:operationContextParams", // endpoint-rules parameter binding
     "op:staticContextParams",    // endpoint-rules parameter binding
@@ -152,13 +153,6 @@ bool ProtocolConditional(const string &token, const string &protocol, bool &impl
 	}
 	if (token == "out:member:flattenedMap") {
 		implemented = !xml_responses;
-		return true;
-	}
-	// Shape-level locationName renames XML elements (list entries, structure roots); the
-	// XML request writer does not follow it yet. No effect on JSON wires or on response
-	// parsing (which matches member locationNames).
-	if (token == "in:shape:locationName") {
-		implemented = !xml_requests;
 		return true;
 	}
 	// jsonvalue headers (base64 of the JSON text): implemented for the JSON protocols'
