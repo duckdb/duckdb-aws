@@ -144,7 +144,9 @@ caller-chosen `ChecksumAlgorithm`'s up-front `x-amz-checksum-*` value and glacie
 `x-amz-sha256-tree-hash`), the URL, UNSIGNED-PAYLOAD signing for
 `v4-unsigned-body`/`unsignedPayload` operations (parity-harness-verified byte-for-byte),
 response checksum validation semantics (`ChecksumMode` ENABLED, botocore's priority order
-minus its CRT-only xxhash family, composite `-N` values skipped), an absent streaming
+minus its CRT-only xxhash family and minus sha512 - aws-sdk-cpp has no SHA512 hash, and
+S3, the only service modelling the trait, cannot store sha512 object checksums -
+composite `-N` values skipped), an absent streaming
 input = an empty body, and an empty response body = an empty blob member, never NULL.
 
 **Deliberately different:** botocore frames a checksummed streaming upload over https as

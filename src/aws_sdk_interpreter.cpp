@@ -2173,8 +2173,10 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 	// Response checksum validation (httpChecksum.requestValidationModeMember): when the
 	// caller set the mode member to ENABLED, the first supported checksum header the
 	// response carries is validated against the buffered body, botocore-style - its
-	// priority order minus the CRT-only xxhash family, skipping S3's composite multipart
-	// values (a '-' suffix is not base64 of a whole-body digest).
+	// priority order minus the CRT-only xxhash family and minus sha512 (aws-sdk-cpp's
+	// HashingUtils has no SHA512; S3, the only service modelling the trait, cannot store
+	// sha512 object checksums), skipping S3's composite multipart values (a '-' suffix is
+	// not base64 of a whole-body digest).
 	if (!operation.checksum_validation_member.empty()) {
 		auto mode_key = ToAws(operation.checksum_validation_member);
 		bool enabled = inputs.KeyExists(mode_key) && inputs.GetObject(mode_key).IsString() &&
