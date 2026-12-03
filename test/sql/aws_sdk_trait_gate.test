@@ -125,6 +125,29 @@ FROM aws_sdk_call('testsvc put-thing-stream',
 ----
 which aws_sdk_call does not implement yet
 
+# s3 operations gated by streaming blob traits point at httpfs, where object bodies
+# already stream; the trait name and the harness's "does not implement yet" phrase stay.
+statement error
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'b', Key: 'k'}, options := {dry_run: true});
+----
+operation GetObject uses model traits 'op:httpChecksum.requestValidationModeMember', 'out:member:streaming' which aws_sdk_call does not implement yet. S3 object bodies stream through httpfs instead: read them with read_parquet/read_csv/read_text on s3:// paths and write them with COPY TO 's3://...'; aws_sdk_call covers the S3 control plane
+
+statement error
+FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'b', Key: 'k'}, options := {dry_run: true});
+----
+operation PutObject uses model trait 'in:member:streaming' which aws_sdk_call does not implement yet. S3 object bodies stream through httpfs instead
+
+statement error
+FROM aws_sdk_call('s3 upload-part', options := {dry_run: true});
+----
+in:member:streaming' which aws_sdk_call does not implement yet. S3 object bodies stream through httpfs instead
+
+# A non-s3 streaming operation keeps the plain refusal (the httpfs hint is s3-only).
+statement error
+FROM aws_sdk_call('glacier upload-archive', options := {dry_run: true});
+----
+operation UploadArchive uses model trait 'in:shape:streaming' which aws_sdk_call does not implement yet
+
 # A RESPONSE event stream passes the gate; columns mode refuses at bind and points to
 # variant mode (one row per decoded event - exercised against the stub server in
 # test/sql/env/aws_sdk_call_stub.test).

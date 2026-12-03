@@ -263,9 +263,24 @@ void CheckAwsSdkTraitGate(const AwsServiceModel &model, const AwsOperation &oper
 	if (unimplemented.empty()) {
 		return;
 	}
-	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet",
+	// The S3 data plane is deliberately out of scope: object bodies are streaming blobs
+	// (GetObject, PutObject, UploadPart, ...), and DuckDB already streams them through
+	// httpfs. Say so - the trait name stays in the message, and so does the exact
+	// "does not implement yet" phrase the conformance harness classifies GATED by.
+	string httpfs_hint;
+	if (model.service_name == "s3") {
+		for (auto &token : unimplemented) {
+			if (StringUtil::Contains(token, ":streaming")) {
+				httpfs_hint = ". S3 object bodies stream through httpfs instead: read them with "
+				              "read_parquet/read_csv/read_text on s3:// paths and write them with "
+				              "COPY TO 's3://...'; aws_sdk_call covers the S3 control plane";
+				break;
+			}
+		}
+	}
+	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet%s",
 	                              operation.name, unimplemented.size() == 1 ? "" : "s",
-	                              StringUtil::Join(unimplemented, "', '"));
+	                              StringUtil::Join(unimplemented, "', '"), httpfs_hint);
 }
 
 } // namespace duckdb
