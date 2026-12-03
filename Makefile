@@ -48,8 +48,16 @@ sql-aws-session-token:
 BOTOCORE_CHECKOUT ?= $(PROJ_DIR)botocore
 AWS_SDK_JS_CHECKOUT ?= $(PROJ_DIR)aws-sdk-js-v3
 
-.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints conformance-sigv4
-conformance: conformance-vectors conformance-sigv4 conformance-sweep
+.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints conformance-sigv4 conformance-restxml
+conformance: conformance-vectors conformance-sigv4 conformance-restxml conformance-sweep
+
+# rest-xml fixed-input parity (needs only `pip install botocore`): request bytes for the
+# S3 Grantee kinds (xsi:type picks different members - the sweep's generated inputs cannot
+# exercise that) and response parsing against botocore's parser (the sweep sends nothing).
+conformance-restxml:
+	cd "$(PROJ_DIR)scripts/aws_sdk_call_conformance" && python3 run_restxml_oracle.py \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
 # Signature parity against botocore's signer (needs only `pip install botocore`, no
 # checkout): the sweep strips signature headers, so this is the ONLY layer that proves

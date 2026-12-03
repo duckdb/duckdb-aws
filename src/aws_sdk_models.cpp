@@ -88,6 +88,25 @@ AwsShapeType ParseShapeType(const string &type, const string &shape_name) {
 	throw NotImplementedException("AWS model shape '%s' has unsupported type '%s'", shape_name, type);
 }
 
+//! Parse an xmlNamespace entry ({"uri": ..., "prefix": ...} or a bare uri string) off
+//! `container` into uri/prefix; both stay "" when the key is absent.
+void ParseXmlNamespace(JsonView container, string &uri, string &prefix) {
+	if (!container.KeyExists("xmlNamespace")) {
+		return;
+	}
+	auto ns = container.GetObject("xmlNamespace");
+	if (ns.IsObject()) {
+		if (ns.KeyExists("uri")) {
+			uri = FromAws(ns.GetString("uri"));
+		}
+		if (ns.KeyExists("prefix")) {
+			prefix = FromAws(ns.GetString("prefix"));
+		}
+	} else if (ns.IsString()) {
+		uri = FromAws(ns.AsString());
+	}
+}
+
 //! Gate-token collection (see aws_sdk_trait_gate.cpp): every key beyond the structural
 //! skeleton becomes a token; a few keys carry their value so the gate can discriminate
 //! (location, timestampFormat, authtype). Keys documentation-stripping removes from baked
@@ -103,8 +122,7 @@ bool IsStructuralShapeKey(const string &key) {
 	return false;
 }
 
-void CollectMemberGateTokens(JsonView member_def, const string &member_name, const string &payload_name,
-                             set<string> &tokens) {
+void CollectMemberGateTokens(JsonView member_def, set<string> &tokens) {
 	for (const auto &entry : member_def.GetAllObjects()) {
 		auto key = FromAws(entry.first);
 		if (key == "shape" || key == "documentation") {
@@ -114,10 +132,6 @@ void CollectMemberGateTokens(JsonView member_def, const string &member_name, con
 			tokens.insert("member:location:" + FromAws(entry.second.AsString()));
 		} else if (key == "timestampFormat") {
 			tokens.insert("member:timestampFormat:" + FromAws(entry.second.AsString()));
-		} else if (key == "xmlNamespace" && !member_name.empty() && member_name == payload_name) {
-			// The xmlns of a payload root element is implemented; distinguish it from a
-			// namespace on a nested member, which the XML writer does not emit yet.
-			tokens.insert("member:xmlNamespace:payload");
 		} else {
 			tokens.insert("member:" + key);
 		}
@@ -142,12 +156,12 @@ void CollectShapeGateTokens(AwsShape &shape, JsonView def) {
 	}
 	if (def.KeyExists("members")) {
 		for (const auto &entry : def.GetObject("members").GetAllObjects()) {
-			CollectMemberGateTokens(entry.second, FromAws(entry.first), shape.payload, tokens);
+			CollectMemberGateTokens(entry.second, tokens);
 		}
 	}
 	for (auto key : {"member", "key", "value"}) {
 		if (def.KeyExists(key) && def.GetObject(key).IsObject()) {
-			CollectMemberGateTokens(def.GetObject(key), string(), shape.payload, tokens);
+			CollectMemberGateTokens(def.GetObject(key), tokens);
 		}
 	}
 	shape.gate_tokens.assign(tokens.begin(), tokens.end());
@@ -207,14 +221,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	if (def.KeyExists("locationName")) {
 		shape.shape_location_name = FromAws(def.GetString("locationName"));
 	}
-	if (def.KeyExists("xmlNamespace")) {
-		auto ns = def.GetObject("xmlNamespace");
-		if (ns.IsObject() && ns.KeyExists("uri")) {
-			shape.shape_xml_namespace = FromAws(ns.GetString("uri"));
-		} else if (ns.IsString()) {
-			shape.shape_xml_namespace = FromAws(ns.AsString());
-		}
-	}
+	ParseXmlNamespace(def, shape.shape_xml_namespace, shape.shape_xml_namespace_prefix);
 	shape.exception = def.KeyExists("exception") && def.GetBool("exception");
 	if (def.KeyExists("error")) {
 		auto error = def.GetObject("error");
@@ -260,14 +267,8 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				member.location_name = entry.second.KeyExists("locationName")
 				                           ? FromAws(entry.second.GetString("locationName"))
 				                           : member.name;
-				if (entry.second.KeyExists("xmlNamespace")) {
-					auto ns = entry.second.GetObject("xmlNamespace");
-					if (ns.IsObject() && ns.KeyExists("uri")) {
-						member.xml_namespace = FromAws(ns.GetString("uri"));
-					} else if (ns.IsString()) {
-						member.xml_namespace = FromAws(ns.AsString());
-					}
-				}
+				ParseXmlNamespace(entry.second, member.xml_namespace, member.xml_namespace_prefix);
+				member.xml_attribute = entry.second.KeyExists("xmlAttribute") && entry.second.GetBool("xmlAttribute");
 				if (entry.second.KeyExists("timestampFormat")) {
 					member.timestamp_format = FromAws(entry.second.GetString("timestampFormat"));
 				}
@@ -313,6 +314,7 @@ AwsShape ParseShape(const string &name, JsonView def) {
 		if (member.KeyExists("locationName")) {
 			shape.list_member_location_name = FromAws(member.GetString("locationName"));
 		}
+		ParseXmlNamespace(member, shape.list_member_xml_namespace, shape.list_member_xml_namespace_prefix);
 		break;
 	}
 	case AwsShapeType::MAP: {
@@ -633,6 +635,32 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			tokens.insert("member:ref:flattened");
 		}
 		shape.gate_tokens.assign(tokens.begin(), tokens.end());
+	}
+	// C2J reference resolution for xmlNamespace (botocore model.py resolve_shape_ref): a
+	// trait on a member reference overrides the target shape's own, and a target-shape
+	// trait fills in when the reference carries none. The serializers read only the merged
+	// member/list fields, so the merge happens once here, now that every shape is parsed.
+	// (Map key/value references never carry xmlNamespace in any baked model; the XML map
+	// writer refuses maps outright, so there is nothing to merge for them.)
+	for (auto &entry : model->shapes) {
+		auto &shape = entry.second;
+		for (auto &member : shape.members) {
+			if (!member.xml_namespace.empty()) {
+				continue;
+			}
+			auto target = model->shapes.find(member.shape);
+			if (target != model->shapes.end()) {
+				member.xml_namespace = target->second.shape_xml_namespace;
+				member.xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+			}
+		}
+		if (shape.type == AwsShapeType::LIST && shape.list_member_xml_namespace.empty()) {
+			auto target = model->shapes.find(shape.list_member_shape);
+			if (target != model->shapes.end()) {
+				shape.list_member_xml_namespace = target->second.shape_xml_namespace;
+				shape.list_member_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+			}
+		}
 	}
 	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: recovered
 	// from the raw JSON text, because XML request bodies are ordered (xs:sequence).

@@ -36,8 +36,16 @@ struct AwsMember {
 	string location;
 	//! The name on the wire; defaults to the member name
 	string location_name;
-	//! rest-xml: the xmlns URI the member's XML element declares ("" for none)
+	//! rest-xml: the xmlns URI the member's XML element declares ("" for none): the member
+	//! reference's xmlNamespace, else the target shape's (C2J reference resolution, merged
+	//! by ParseServiceModel)
 	string xml_namespace;
+	//! The xmlns prefix: "" declares xmlns="uri", otherwise xmlns:<prefix>="uri"
+	string xml_namespace_prefix;
+	//! rest-xml: the member serializes as an XML ATTRIBUTE on the enclosing element
+	//! (locationName is the attribute name - S3 Grantee's xsi:type), and response parsing
+	//! reads it from the element's attributes
+	bool xml_attribute = false;
 	//! Member-level timestampFormat override ("" for none; shape-level and the location
 	//! default apply in that order after it)
 	string timestamp_format;
@@ -82,6 +90,10 @@ struct AwsShape {
 	//! list (query/rest-xml): the element name of one entry; "" means the protocol default
 	//! ("member" for query and wrapped rest-xml lists)
 	string list_member_location_name;
+	//! list (rest-xml): the xmlns one entry element declares: the list's member reference,
+	//! else the element shape's own (merged by ParseServiceModel)
+	string list_member_xml_namespace;
+	string list_member_xml_namespace_prefix;
 	//! list/map (query/rest-xml): flattened = entries repeat under the parent, no wrapper element
 	bool flattened = false;
 	//! list/map (JSON protocols): null entries are kept as JSON null instead of dropped
@@ -90,6 +102,7 @@ struct AwsShape {
 	string shape_location_name;
 	//! The xmlns the shape's root element declares (rest-xml inputs without a payload)
 	string shape_xml_namespace;
+	string shape_xml_namespace_prefix;
 	//! map: key and value shapes
 	string map_key_shape;
 	string map_value_shape;

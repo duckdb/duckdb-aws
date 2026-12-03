@@ -23,7 +23,6 @@
 //!   in:/out: + shape:timestampFormat:<v>
 //!   in:/out: + member:<key>          member-level key
 //!   in:/out: + member:location:<v>   value-qualified member location
-//!   in:/out: + member:xmlNamespace:payload   xmlns on a payload root (vs a nested member)
 //!   in:/out: + member:flattened[Map] flattened on a structure member reference, refined by
 //!                                    the target's kind; member:ref:flattened is the same
 //!                                    key on a list/map member reference (always refused)
@@ -109,7 +108,9 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "member:location:querystring", // query-string members (scalar, list, map, map-of-list)
     "member:location:uri",         // requestUri template labels
     "member:locationName",         // wire names everywhere the serializers look
-    "member:xmlNamespace:payload", // xmlns on the payload root element (rest-xml)
+    "member:xmlAttribute",         // the member is an XML attribute of the enclosing element
+    "member:xmlNamespace",         // xmlns the member's element declares (payload roots included)
+    "shape:xmlNamespace",          // xmlns a structure's element declares (S3 Grantee's xmlns:xsi)
     // --- member level, direction-specific ---
     "in:member:flattened",            // flattened LISTS via a member reference, like shape:flattened
     "in:member:hostLabel",            // fills the operation's endpoint.hostPrefix labels
@@ -151,25 +152,6 @@ bool ProtocolConditional(const string &token, const string &protocol, bool &impl
 	}
 	if (token == "out:member:flattenedMap") {
 		implemented = !xml_responses;
-		return true;
-	}
-	// xmlNamespace / xmlAttribute matter only where XML is on the wire; for JSON and
-	// form-encoded bodies they have no effect.
-	if (token == "in:member:xmlNamespace" || token == "in:shape:xmlNamespace") {
-		implemented = !xml_requests; // nested-member/shape xmlns is not written yet
-		return true;
-	}
-	if (token == "out:member:xmlNamespace" || token == "out:shape:xmlNamespace") {
-		// Response parsing matches local element names; the declaration itself is inert.
-		implemented = true;
-		return true;
-	}
-	if (token == "in:member:xmlAttribute") {
-		implemented = !xml_requests;
-		return true;
-	}
-	if (token == "out:member:xmlAttribute") {
-		implemented = !xml_responses; // the XML reader does not surface attributes yet
 		return true;
 	}
 	// Shape-level locationName renames XML elements (list entries, structure roots); the

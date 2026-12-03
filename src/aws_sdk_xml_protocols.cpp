@@ -14,6 +14,7 @@
 #include "aws_xml.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
 
@@ -129,23 +130,71 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const string &shape_name, JsonView node,
                    const string &member_format = string());
 
+//! Call `fun(member)` for each member in model-file order (xml_order) when the baked model
+//! carries it: rest-xml bodies are xs:sequence, so element order is part of the wire format.
+template <class FUN>
+void ForEachMemberInXmlOrder(const AwsShape &shape, FUN fun) {
+	if (!shape.xml_order.empty()) {
+		for (auto member_idx : shape.xml_order) {
+			fun(shape.members[member_idx]);
+		}
+		return;
+	}
+	for (auto &member : shape.members) {
+		fun(member);
+	}
+}
+
+//! The attributes of one XML element, mirroring botocore's RestXMLSerializer: the xmlns
+//! declaration (when the merged model carries one) first, then - when the element's content
+//! is a structure - its xmlAttribute members (S3 Grantee's xsi:type), in model order.
+vector<pair<string, string>> XmlElementAttrs(const AwsServiceModel &model, const string &ns_prefix,
+                                             const string &ns_uri, optional_ptr<const AwsShape> content_shape,
+                                             JsonView node) {
+	vector<pair<string, string>> attrs;
+	if (!ns_uri.empty()) {
+		attrs.emplace_back(ns_prefix.empty() ? string("xmlns") : "xmlns:" + ns_prefix, ns_uri);
+	}
+	if (content_shape && content_shape->type == AwsShapeType::STRUCTURE) {
+		ForEachMemberInXmlOrder(*content_shape, [&](const AwsMember &member) {
+			if (!member.xml_attribute) {
+				return;
+			}
+			auto key = ToAws(member.name);
+			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
+				return;
+			}
+			attrs.emplace_back(member.location_name, AwsJsonScalarToText(node.GetObject(key),
+			                                                             model.RequireShape(member.shape), "body",
+			                                                             member.timestamp_format));
+		});
+	}
+	return attrs;
+}
+
 void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const AwsMember &member, JsonView node) {
 	auto &member_shape = model.RequireShape(member.shape);
 	if (member_shape.type == AwsShapeType::LIST) {
 		auto array = node.AsArray();
 		auto inner_name =
 		    member_shape.list_member_location_name.empty() ? "member" : member_shape.list_member_location_name;
+		auto &entry_shape = model.RequireShape(member_shape.list_member_shape);
+		auto entry_attrs = [&](JsonView entry) {
+			return XmlElementAttrs(model, member_shape.list_member_xml_namespace_prefix,
+			                       member_shape.list_member_xml_namespace, &entry_shape, entry);
+		};
 		if (member_shape.flattened || member.flattened) {
 			// Repeated <locationName> elements straight under the parent.
 			for (size_t i = 0; i < array.GetLength(); i++) {
-				writer.Open(member.location_name);
+				writer.Open(member.location_name, entry_attrs(array[i]));
 				WriteXmlShape(writer, model, member_shape.list_member_shape, array[i]);
 				writer.Close();
 			}
 		} else {
-			writer.Open(member.location_name);
+			writer.Open(member.location_name,
+			            XmlElementAttrs(model, member.xml_namespace_prefix, member.xml_namespace, nullptr, node));
 			for (size_t i = 0; i < array.GetLength(); i++) {
-				writer.Open(inner_name);
+				writer.Open(inner_name, entry_attrs(array[i]));
 				WriteXmlShape(writer, model, member_shape.list_member_shape, array[i]);
 				writer.Close();
 			}
@@ -153,7 +202,10 @@ void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const Aw
 		}
 		return;
 	}
-	writer.Open(member.location_name);
+	writer.Open(member.location_name, XmlElementAttrs(model, member.xml_namespace_prefix, member.xml_namespace,
+	                                                  member_shape.type == AwsShapeType::STRUCTURE ? &member_shape
+	                                                                                               : nullptr,
+	                                                  node));
 	WriteXmlShape(writer, model, member.shape, node, member.timestamp_format);
 	writer.Close();
 }
@@ -163,24 +215,15 @@ void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const str
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
-		// Model-file order (xml_order) when the baked model carries it: rest-xml bodies are
-		// xs:sequence, so element order is part of the wire format.
-		vector<idx_t> fallback_order;
-		const auto *order = &shape.xml_order;
-		if (order->empty()) {
-			for (idx_t i = 0; i < shape.members.size(); i++) {
-				fallback_order.push_back(i);
-			}
-			order = &fallback_order;
-		}
-		for (auto member_idx : *order) {
-			auto &member = shape.members[member_idx];
+		ForEachMemberInXmlOrder(shape, [&](const AwsMember &member) {
 			auto key = ToAws(member.name);
-			if (!member.location.empty() || !node.KeyExists(key) || node.GetObject(key).IsNull()) {
-				continue;
+			// xmlAttribute members were already written as attributes of the enclosing element.
+			if (!member.location.empty() || member.xml_attribute || !node.KeyExists(key) ||
+			    node.GetObject(key).IsNull()) {
+				return;
 			}
 			WriteXmlMember(writer, model, member, node.GetObject(key));
-		}
+		});
 		break;
 	}
 	case AwsShapeType::MAP: {
@@ -273,6 +316,29 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 				continue; // filled from the response headers by the caller
 			}
 			auto &member_shape = model.RequireShape(member.shape);
+			if (member.xml_attribute) {
+				// The member is an ATTRIBUTE of this element, named by its locationName
+				// (S3 Grantee's xsi:type). botocore matches a prefixed name by its local
+				// part under any prefix bound on the wire; mirror that, and never fall
+				// through to the child-element lookup - the attribute must not leak there.
+				auto local_part = [](const string &name) {
+					auto colon = name.find(':');
+					return colon == string::npos ? name : name.substr(colon + 1);
+				};
+				bool prefixed = member.location_name.find(':') != string::npos;
+				for (auto &attr : node.attributes) {
+					bool match = attr.first == member.location_name;
+					if (!match && prefixed && attr.first.find(':') != string::npos &&
+					    !StringUtil::StartsWith(attr.first, "xmlns:")) {
+						match = local_part(attr.first) == local_part(member.location_name);
+					}
+					if (match) {
+						result.WithObject(ToAws(member.name), XmlScalarToJson(member_shape, attr.second));
+						break;
+					}
+				}
+				continue;
+			}
 			if (member_shape.type == AwsShapeType::LIST && (member_shape.flattened || member.flattened)) {
 				// Flattened (on the shape or on the member reference): repeated elements named by
 				// the member's locationName (falling back to the list member's own name) directly
@@ -494,11 +560,10 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 				}
 			} else {
 				AwsXmlWriter writer;
-				vector<pair<string, string>> attrs;
-				if (!member.xml_namespace.empty()) {
-					attrs.emplace_back("xmlns", member.xml_namespace);
-				}
-				writer.Open(member.location_name, attrs);
+				writer.Open(member.location_name,
+				            XmlElementAttrs(model, member.xml_namespace_prefix, member.xml_namespace,
+				                            member_shape.type == AwsShapeType::STRUCTURE ? &member_shape : nullptr,
+				                            node));
 				WriteXmlShape(writer, model, member.shape, node);
 				writer.Close();
 				request.body = writer.Finish();

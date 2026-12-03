@@ -51,7 +51,8 @@ member:location:querystring
 member:location:uri
 member:locationName
 member:queryName
-member:xmlNamespace:payload
+member:xmlAttribute
+member:xmlNamespace
 op:auth:smithy.api#noAuth
 op:authtype:none
 op:deprecated
@@ -102,6 +103,7 @@ shape:sensitive
 shape:synthetic
 shape:union
 shape:wrapper
+shape:xmlNamespace
 shape:xmlOrder
 
 #===----------------------------------------------------------------------===#
@@ -172,6 +174,30 @@ FROM aws_sdk_call('testsvc json-value-thing', inputs := {meta: 'x1'},
                               endpoint: 'https://testsvc.example.com'});
 ----
 IngxIg==
+
+# xmlAttribute + shape xmlNamespace (S3 Grantee): the member rides as an attribute named
+# by its locationName (xsi:type) on the element, which declares the shape's xmlns:xsi; it
+# must never appear as a child element. The exact bytes are byte-compared against
+# botocore's serializer by scripts/aws_sdk_call_conformance/run_restxml_oracle.py; this
+# pins the shape of the output so a regression fails offline too.
+query I
+SELECT call_request.body
+FROM aws_sdk_call('s3 put-bucket-acl',
+                  inputs := {Bucket: 'examplebucket',
+                             AccessControlPolicy: {Grants: [{Grantee: {ID: 'id1', Type: 'CanonicalUser'},
+                                                             Permission: 'READ'}]}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>id1</ID></Grantee><Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>
+
+# The reader surfaces attributes to the model-driven parser: Grantee.Type fills from
+# xsi:type, and the attribute does not leak into child members.
+query I
+SELECT aws_sdk_parse_response('s3 get-bucket-acl', 200, '{}',
+    '<AccessControlPolicy><Owner><ID>owner1</ID></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee><Permission>WRITE</Permission></Grant></AccessControlList></AccessControlPolicy>',
+    false)::VARCHAR;
+----
+{"output":{"Grants":[{"Grantee":{"Type":"Group","URI":"http://acs.amazonaws.com/groups/global/AllUsers"},"Permission":"WRITE"}],"Owner":{"ID":"owner1"}}}
 
 #===----------------------------------------------------------------------===#
 # Non-gated operations of the same service still bind and dry_run fine
