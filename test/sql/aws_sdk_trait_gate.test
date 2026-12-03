@@ -81,10 +81,12 @@ out:member:eventheader
 out:member:eventpayload
 out:member:flattened
 out:member:location:statusCode
+out:member:streaming
 out:member:timestampFormat:iso8601
 out:member:timestampFormat:rfc822
 out:shape:event
 out:shape:eventstream
+out:shape:streaming
 out:shape:timestampFormat:iso8601
 out:shape:timestampFormat:rfc822
 shape:box
@@ -267,6 +269,14 @@ FROM (DESCRIBE FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'b', Key: '
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('glacier upload-archive', inputs := {accountId: '-', vaultName: 'v'}));
+
+# Response-side streaming blobs pass the gate as bounded blobs too (buffered whole up to
+# options.max_body_size, a BLOB column).
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 get-object-torrent', inputs := {Bucket: 'b', Key: 'k'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('mediastore-data get-object', inputs := {Path: 'p'}));
 
 statement ok
 FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));

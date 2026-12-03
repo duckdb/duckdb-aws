@@ -234,6 +234,58 @@ FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x'},
 ----
 (empty)	true
 
+#===----------------------------------------------------------------------===#
+# Streaming blob members as BOUNDED blobs (response side): the body is buffered
+# whole (up to options.max_body_size) and exposed as a BLOB column named after
+# the payload member, alongside every modeled header member.
+#===----------------------------------------------------------------------===#
+
+# The bind-time schema: the streaming payload is a plain BLOB column.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-blob-thing',
+    inputs := {name: 'x'}, options := {models_path: 'test/data/aws_models'}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+contentType	VARCHAR
+data	BLOB
+etag	VARCHAR
+meta	MAP(VARCHAR, VARCHAR)
+
+# A BINARY body (base64 'AAH/' = bytes 00 01 FF) lands base64 in the canonical tree next
+# to the header-located members - raw bytes cannot ride a JSON string.
+query I
+SELECT aws_sdk_parse_response('testsvc get-blob-thing', 200,
+    '{"Content-Type":"application/octet-stream","ETag":"\"e1\"","x-test-meta-team":"data"}',
+    'AAH/', true, 'test/data/aws_models');
+----
+{"output":{"data":"AAH/","contentType":"application/octet-stream","etag":"\"e1\"","meta":{"team":"data"}}}
+
+# rest-xml response payload blobs are base64 in the canonical tree too (s3
+# get-object-torrent's Body member; the raw-XML path is unaffected).
+query I
+SELECT aws_sdk_parse_response('s3 get-object-torrent', 200, '{}', 'AAH/', true);
+----
+{"output":{"Body":"AAH/"}}
+
+# max_body_size option forms: bytes, a unit suffix, and the error cases.
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, max_body_size: '64MiB',
+                              endpoint: 'https://s3tables.us-east-1.amazonaws.com'});
+----
+true
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, max_body_size: '64 lightyears'});
+----
+unknown unit 'lightyears'
+
+statement error
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, max_body_size: -1});
+----
+must not be negative
+
 query IIIII
 SELECT call_status.ok, call_status.http_status IS NULL, call_request.method, call_request.url, call_request.body
 FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2, prefix: 'x'},

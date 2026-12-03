@@ -406,6 +406,20 @@ class Handler(BaseHTTPRequestHandler):
         if len(seg) == 2 and seg[0] == "tag":
             self._send(200, {"tags": {"created-by": "duckdb", "team": "data"}})
             return
+        if len(seg) == 2 and seg[0] == "blob-things":
+            # testsvc GetBlobThing (streaming blob payload, bounded-blob response path):
+            # "big" exceeds any small max_body_size a test sets; everything else answers a
+            # BINARY body (embedded NUL) plus the modeled header members.
+            data = b"x" * 4096 if seg[1] == "big" else b"blob \x00\x01 bytes"
+            self.send_response(200)
+            self.send_header("content-type", "application/x-blob")
+            self.send_header("ETag", '"bt-1"')
+            self.send_header("x-test-meta-team", "data")
+            self.send_header("x-amzn-requestid", "req-blob")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self._bad()
 
     def do_PUT(self):
@@ -478,4 +492,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", 18931), Handler).serve_forever()
+    import sys
+
+    # Default 18931; an argv port lets several checkouts run their own instance.
+    HTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 18931), Handler).serve_forever()

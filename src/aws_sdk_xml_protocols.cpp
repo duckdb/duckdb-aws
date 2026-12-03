@@ -678,7 +678,10 @@ Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, c
 			if (payload_shape.type == AwsShapeType::STRING || payload_shape.type == AwsShapeType::BLOB) {
 				JsonValue result;
 				result.AsObject(JsonValue());
-				result.WithObject(ToAws(member.name), JsonValue().AsString(ToAws(body)));
+				// Blob payloads are base64 in the canonical tree, like the JSON protocols:
+				// the body can be arbitrary binary, which a JSON string cannot carry raw.
+				auto text = payload_shape.type == AwsShapeType::BLOB ? Blob::ToBase64(string_t(body)) : body;
+				result.WithObject(ToAws(member.name), JsonValue().AsString(ToAws(text)));
 				return result;
 			}
 			// A structure payload: the response root element IS that member.

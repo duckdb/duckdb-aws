@@ -124,6 +124,19 @@
     "shape": "ThingResponse"
    }
   },
+  "GetBlobThing": {
+   "name": "GetBlobThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/blob-things/{name}"
+   },
+   "input": {
+    "shape": "GetBlobThingRequest"
+   },
+   "output": {
+    "shape": "GetBlobThingResponse"
+   }
+  },
   "PutBlobThing": {
    "name": "PutBlobThing",
    "http": {
@@ -288,6 +301,52 @@
     "events": {
      "shape": "ThingEventStream"
     }
+   }
+  },
+  "GetBlobThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    }
+   }
+  },
+  "GetBlobThingResponse": {
+   "type": "structure",
+   "members": {
+    "data": {
+     "shape": "StreamingBlob"
+    },
+    "contentType": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "Content-Type"
+    },
+    "etag": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "ETag"
+    },
+    "meta": {
+     "shape": "MetaMap",
+     "location": "headers",
+     "locationName": "x-test-meta-"
+    }
+   },
+   "payload": "data"
+  },
+  "MetaMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
    }
   },
   "PutBlobThingRequest": {

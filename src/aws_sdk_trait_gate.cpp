@@ -126,6 +126,10 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "member:queryName",               // the ec2 protocol's form-key name; inert elsewhere
     "out:member:eventheader",         // event frame headers land in the per-event row
     "out:member:flattened",           // response side of member-level flattened lists
+    "out:member:streaming",           // streaming blob responses buffered whole up to
+                                      // options.max_body_size (default 64 MiB), exposed as
+                                      // a BLOB column; above the cap the call is an error row
+    "out:shape:streaming",            // same, trait on the blob shape
     "out:member:eventpayload",        // the event's payload member fills the row
     "out:shape:event",                // response event shapes decode to VARIANT rows
     "out:shape:eventstream",          // response event streams: one row per decoded frame

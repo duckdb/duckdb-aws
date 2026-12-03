@@ -41,6 +41,9 @@ struct AwsCallOptions {
 	int64_t retry_budget_ms = 0;
 	//! Per-request transport timeout; 0 keeps the transport default
 	idx_t timeout_seconds = 0;
+	//! Response bodies are buffered whole (streaming blob outputs included); a body larger
+	//! than this is an error row instead of an unbounded allocation. Bytes; default 64 MiB.
+	idx_t max_body_size = DEFAULT_MAX_BODY_SIZE;
 	bool paginate = true;
 	bool raise_on_error = false;
 	bool dry_run = false;
@@ -60,6 +63,7 @@ struct AwsCallOptions {
 	bool json_pages = false;
 
 	static constexpr int64_t DEFAULT_RETRIES = 2;
+	static constexpr idx_t DEFAULT_MAX_BODY_SIZE = 64ULL * 1024 * 1024;
 
 	idx_t MaxAttempts() const {
 		return NumericCast<idx_t>((retries < 0 ? DEFAULT_RETRIES : retries) + 1);

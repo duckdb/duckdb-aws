@@ -180,3 +180,55 @@ true	initial-response	NULL	NULL	NULL
 true	thing	thing-a	NULL	NULL
 true	thing	thing-b	NULL	NULL
 true	ThingTrouble	NULL	stream trouble	exception
+
+#===----------------------------------------------------------------------===#
+# Bounded streaming blob responses: the body (binary included) is buffered whole
+# and lands in a BLOB column named after the payload member, next to the modeled
+# header members; above options.max_body_size the call is an error row naming
+# the cap, with the output columns NULL.
+#===----------------------------------------------------------------------===#
+
+query IIII
+SELECT data, contentType, etag, meta['team']
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'},
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+blob \x00\x01 bytes	application/x-blob	"bt-1"	data
+
+# The same body through variant mode arrives base64 (binary cannot ride a JSON string).
+query II
+SELECT call_status.ok, output.data::VARCHAR
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'}, output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	YmxvYiAAASBieXRlcw==
+
+# Above the cap: an error row that names max_body_size; nothing is thrown by default.
+query IIIII
+SELECT call_status.ok, call_status.code,
+       call_status.message LIKE '%4096 bytes, over options.max_body_size (100)%',
+       data IS NULL, etag IS NULL
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ResponseTooLarge	true	true	true
+
+# A big-enough cap buffers the same response fine.
+query II
+SELECT call_status.ok, octet_length(data)
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: '4KiB',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	4096
+
+# on_error := 'raise' turns the cap breach into an exception.
+statement error
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                              on_error: 'raise', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+ResponseTooLarge

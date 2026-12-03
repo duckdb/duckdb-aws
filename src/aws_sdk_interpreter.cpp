@@ -1423,6 +1423,42 @@ static int64_t ParseDurationMs(const string &text, const char *what) {
 	throw InvalidInputException("invalid %s '%s': unknown unit '%s'", what, text, unit);
 }
 
+//! "67108864", "64MiB", "64mb", "256 KiB", "1gib" - binary units, bytes without a suffix.
+static idx_t ParseSizeBytes(const string &text, const char *what) {
+	idx_t pos = 0;
+	while (pos < text.size() && (StringUtil::CharacterIsDigit(text[pos]) || text[pos] == '.')) {
+		pos++;
+	}
+	double number;
+	try {
+		if (pos == 0) {
+			throw std::invalid_argument(text);
+		}
+		number = std::stod(text.substr(0, pos));
+	} catch (std::exception &) {
+		throw InvalidInputException("invalid %s '%s': expected a byte count with an optional KiB/MiB/GiB suffix", what,
+		                            text);
+	}
+	auto unit = StringUtil::Lower(StringUtil::Replace(text.substr(pos), " ", ""));
+	double factor;
+	if (unit.empty() || unit == "b") {
+		factor = 1;
+	} else if (unit == "kb" || unit == "kib" || unit == "k") {
+		factor = 1024.0;
+	} else if (unit == "mb" || unit == "mib" || unit == "m") {
+		factor = 1024.0 * 1024;
+	} else if (unit == "gb" || unit == "gib" || unit == "g") {
+		factor = 1024.0 * 1024 * 1024;
+	} else {
+		throw InvalidInputException("invalid %s '%s': unknown unit '%s'", what, text, unit);
+	}
+	auto bytes = number * factor;
+	if (!(bytes >= 0) || bytes >= static_cast<double>(NumericLimits<int64_t>::Maximum())) {
+		throw InvalidInputException("invalid %s '%s': size out of range", what, text);
+	}
+	return static_cast<idx_t>(bytes);
+}
+
 AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 	AwsCallOptions result;
 	if (options.IsNull()) {
@@ -1476,6 +1512,16 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 				auto ms = ParseDurationMs(StringValue::Get(value), "options.timeout");
 				result.timeout_seconds = NumericCast<idx_t>((ms + 999) / 1000);
 			}
+		} else if (key == "max_body_size") {
+			if (value.type().IsNumeric()) {
+				auto bytes = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+				if (bytes < 0) {
+					throw InvalidInputException("aws_sdk_call: options.max_body_size must not be negative");
+				}
+				result.max_body_size = NumericCast<idx_t>(bytes);
+			} else {
+				result.max_body_size = ParseSizeBytes(StringValue::Get(value), "options.max_body_size");
+			}
 		} else if (key == "paginate") {
 			result.paginate = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "fips") {
@@ -1500,8 +1546,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			}
 		} else {
 			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
-			                            "retry, timeout, paginate, on_error, dry_run, models_path, fips, dualstack, "
-			                            "force_path_style, accelerate",
+			                            "retry, timeout, paginate, on_error, dry_run, models_path, max_body_size, "
+			                            "fips, dualstack, force_path_style, accelerate",
 			                            entry.first);
 		}
 	}
@@ -2021,6 +2067,23 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 		parse_error_info(response, status);
 		if (status.error_code.empty()) {
 			status.error_code = "HTTP" + std::to_string(response.status);
+		}
+		return result;
+	}
+
+	if (response.body.size() > options.max_body_size) {
+		// Response bodies are buffered whole (streaming blob outputs are BOUNDED blobs here);
+		// a body over the cap is an error row, not an unbounded allocation handed to a column.
+		status.ok = false;
+		status.error_code = "ResponseTooLarge";
+		auto base = StringUtil::Format("the %s %s response body is %llu bytes, over options.max_body_size (%llu)",
+		                               model.service_name, AwsOperationToKebab(operation.name), response.body.size(),
+		                               options.max_body_size);
+		if (model.service_name == "s3") {
+			status.error_message =
+			    base + "; read large objects through httpfs instead, e.g. FROM read_blob('s3://<bucket>/<key>')";
+		} else {
+			status.error_message = base + "; raise options.max_body_size to buffer a larger response";
 		}
 		return result;
 	}
