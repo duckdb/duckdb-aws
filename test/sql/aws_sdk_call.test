@@ -117,6 +117,24 @@ SELECT aws_sdk_parse_response('s3 get-bucket-lifecycle-configuration', 200, '{}'
 ----
 {"output":{"Rules":[{"Expiration":{"Days":30},"Filter":{"And":{"Prefix":"logs/","Tags":[{"Key":"team","Value":"data"},{"Key":"env","Value":"prod"}]}},"ID":"r1","Status":"Enabled"}]}}
 
+# GetBucketLocation: the single scalar output member IS the response root element (the
+# payload-root special case botocore handles in parse_get_bucket_location - its generic
+# parser cannot model it either). The empty-element us-east-1 convention maps to
+# 'us-east-1'; botocore hands the empty value through - a documented divergence.
+query I
+SELECT aws_sdk_parse_response('s3 get-bucket-location', 200, '{}',
+    '<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-central-1</LocationConstraint>',
+    false);
+----
+{"output":{"LocationConstraint":"eu-central-1"}}
+
+query I
+SELECT aws_sdk_parse_response('s3 get-bucket-location', 200, '{}',
+    '<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>',
+    false);
+----
+{"output":{"LocationConstraint":"us-east-1"}}
+
 # A dotted bucket name cannot ride the TLS wildcard, so the ruleset keeps it path-style;
 # an endpoint override whose host is an IP literal is path-style too (the ruleset's
 # parseURL(...).isIp branch - what lets the stub harness serve S3 calls).

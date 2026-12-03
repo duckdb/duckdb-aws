@@ -697,6 +697,31 @@ Aws::Utils::Json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, c
 	}
 
 	auto root = ParseAwsXml(body);
+	// A rest-xml output without a payload whose single scalar member IS the response root
+	// element: <LocationConstraint>eu-central-1</LocationConstraint> - the generic walk
+	// would look for a CHILD of that name inside the root and find nothing (botocore
+	// cannot model this either; its parse_get_bucket_location handler reads the root's
+	// text the same way).
+	if (model.protocol == "rest-xml" && output_shape.payload.empty() && output_shape.members.size() == 1) {
+		auto &member = output_shape.members[0];
+		auto &member_shape = model.RequireShape(member.shape);
+		bool scalar = member_shape.type != AwsShapeType::STRUCTURE && member_shape.type != AwsShapeType::LIST &&
+		              member_shape.type != AwsShapeType::MAP;
+		if (scalar && member.location.empty() && root->name == member.location_name) {
+			auto text = root->text;
+			if (model.service_name == "s3" && operation.name == "GetBucketLocation" && text.empty()) {
+				// The S3 convention: a bucket in us-east-1 answers an EMPTY
+				// LocationConstraint. botocore hands the empty value through (None);
+				// mapping it to the region it stands for is a deliberate, documented
+				// convenience divergence.
+				text = "us-east-1";
+			}
+			JsonValue result;
+			result.AsObject(JsonValue());
+			result.WithObject(ToAws(member.name), XmlScalarToJson(member_shape, text));
+			return result;
+		}
+	}
 	const AwsXmlNode *result_node = root.get();
 	if (model.protocol == "query" && !operation.result_wrapper.empty()) {
 		auto wrapped = root->Child(operation.result_wrapper);
