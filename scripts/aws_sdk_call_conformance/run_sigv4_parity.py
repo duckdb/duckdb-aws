@@ -62,6 +62,17 @@ CASES = [
      {"tableBucketARN": "arn:aws:s3tables:eu-central-1:123456789012:bucket/parity-bucket",
       "namespace": "ns1"},
      "double", "s3tables"),
+    # The two calls the aws_system_tables()/aws_system_table() listing path rides on: the
+    # table-bucket ARN travels as a single percent-encoded uri label, so their canonical
+    # path discriminates the signer modes - a regression here is InvalidSignatureException
+    # on every system-tables listing.
+    ("s3tables list-namespaces ARN label", "s3tables list-namespaces",
+     {"tableBucketARN": "arn:aws:s3tables:eu-central-1:123456789012:bucket/aws-s3"},
+     "double", "s3tables"),
+    ("s3tables get-table-metadata-location ARN + name labels", "s3tables get-table-metadata-location",
+     {"tableBucketARN": "arn:aws:s3tables:eu-central-1:123456789012:bucket/aws-s3",
+      "namespace": "b_bucket", "name": "journal"},
+     "double", "s3tables"),
     # s3outposts has no uri labels in this model revision (everything rides the query
     # string); it stays here because it signs as "s3-outposts" with plain SigV4 - the
     # family-name trap the round-6 F2 fix was about - and reserved characters in its

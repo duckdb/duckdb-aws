@@ -3,6 +3,11 @@
 for running the typed s3tables_* functions both ways (aws_use_model_interpreter on/off; the
 SDK path reaches it through AWS_ENDPOINT_URL_S3TABLES, the interpreter honors the same env).
 
+Every s3tables-scoped request is SigV4-VERIFIED against the fixture credentials
+(AKIDEXAMPLE); a signature over the wrong canonical path (the percent-encoded bucket-ARN
+uri label class) answers 403 InvalidSignatureException exactly like AWS, so the s3tables
+tests double as a signing regression guard.
+
 S3 Tables surface (rest-json), stateless and deterministic:
   GET    /buckets                      ListTableBuckets, paginated (3 fixed buckets)
   GET    /buckets/<arn>                GetTableBucket: 200 for the fixture bucket, else 404
@@ -41,9 +46,12 @@ rest-xml (S3, path-style - the test pins the endpoint, so no virtual host):
   POST /<bucket>?delete        DeleteResult; key "locked.parquet" produces a per-key <Error>
   GET  /?...                   ListAllMyBucketsResult with 2 buckets, ContinuationToken paging
 """
+import hashlib
+import hmac
 import json
+import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 FIXTURE_ARN = "arn:aws:s3tables:us-east-1:123456789012:bucket/b0"
 
@@ -96,6 +104,18 @@ CALL_COUNTS = {}
 NOT_FOUND = ({"message": "The specified resource does not exist."},
              {"x-amzn-errortype": "NotFoundException"})
 
+# SigV4 verification for s3tables-scoped requests: the tests' fixture credentials (the
+# AWS SigV4 test-vector pair). A request signed over the wrong canonical path - the bug
+# class where a percent-encoded bucket ARN travels as a uri label - answers 403
+# InvalidSignatureException here just like AWS, so the typed s3tables_* functions cannot
+# regress silently while this stub's tests stay green.
+SIGV4_CREDENTIALS = {"AKIDEXAMPLE": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+
+SIGV4_AUTH_RE = re.compile(
+    r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request, "
+    r"SignedHeaders=([^,]+), Signature=([0-9a-f]{64})"
+)
+
 
 CFN_STACKS_XML = ["""
       <member>
@@ -120,6 +140,63 @@ CFN_STACKS_XML = ["""
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def _raw_body(self):
+        # The body is read once and cached: SigV4 verification needs it before the route
+        # handler does.
+        if not hasattr(self, "_cached_body"):
+            length = int(self.headers.get("content-length", "0"))
+            self._cached_body = self.rfile.read(length) if length else b""
+        return self._cached_body
+
+    def _verify_sigv4(self):
+        """Recompute the SigV4 signature of an s3tables-scoped request against the fixture
+        credentials and return an error string on mismatch (None = nothing to verify or OK).
+
+        The canonical request is rebuilt the way a double-encoding service (plain SigV4,
+        which is what s3tables is) canonicalizes what arrived on the wire: the canonical
+        URI is ONE more strict RFC3986 encode of the raw request path ('%' -> '%25', so a
+        percent-encoded ARN label stays one segment), the canonical query re-encodes each
+        decoded pair strictly and sorts, and only the headers the client signed are used.
+        """
+        match = SIGV4_AUTH_RE.match(self.headers.get("authorization") or "")
+        if not match:
+            return None
+        key_id, date, region, service, signed_headers, signature = match.groups()
+        if service != "s3tables" or key_id not in SIGV4_CREDENTIALS:
+            return None
+        url = urlparse(self.path)
+        canonical_uri = quote(url.path, safe="/") or "/"
+        pairs = []
+        if url.query:
+            for kv in url.query.split("&"):
+                key, _, value = kv.partition("=")
+                pairs.append((quote(unquote(key), safe=""), quote(unquote(value), safe="")))
+        canonical_query = "&".join(f"{key}={value}" for key, value in sorted(pairs))
+        header_names = signed_headers.split(";")
+        canonical_headers = "".join(
+            f"{name}:{' '.join((self.headers.get(name) or '').split())}\n" for name in header_names)
+        payload_hash = self.headers.get("x-amz-content-sha256") or hashlib.sha256(self._raw_body()).hexdigest()
+        canonical = "\n".join([self.command, canonical_uri, canonical_query, canonical_headers,
+                               signed_headers, payload_hash])
+        scope = f"{date}/{region}/{service}/aws4_request"
+        string_to_sign = "\n".join(["AWS4-HMAC-SHA256", self.headers.get("x-amz-date") or "", scope,
+                                    hashlib.sha256(canonical.encode()).hexdigest()])
+        key = ("AWS4" + SIGV4_CREDENTIALS[key_id]).encode()
+        for part in (date, region, service, "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        expected = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+        if expected != signature:
+            return "signature mismatch; expected canonical request:\n" + canonical
+        return None
+
+    def _reject_bad_signature(self):
+        """403 like AWS when an s3tables request's signature does not verify."""
+        error = self._verify_sigv4()
+        if error is None:
+            return False
+        self._send(403, {"message": error}, {"x-amzn-errortype": "InvalidSignatureException"})
+        return True
 
     def _send_xml(self, status, body, headers=None, request_id="req-xml"):
         data = body.encode() if body else b""
@@ -263,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
 </ListVersionsResult>""")
             return
         if "delete" in q and self.command == "POST":
-            raw = self.rfile.read(int(self.headers.get("content-length", "0"))).decode()
+            raw = self._raw_body().decode()
             error = ""
             if "locked.parquet" in raw:
                 error = ("<Error><Key>locked.parquet</Key><Code>AccessDenied</Code>"
@@ -376,8 +453,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(400, {"__type": "com.amazonaws.s3tables#BadRequestException", "message": "bad path"})
 
     def _read_body(self):
-        length = int(self.headers.get("content-length", "0"))
-        raw = self.rfile.read(length) if length else b""
+        raw = self._raw_body()
         try:
             return json.loads(raw) if raw else {}
         except ValueError:
@@ -389,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
         return [unquote(part) for part in urlparse(self.path).path.split("/") if part]
 
     def do_HEAD(self):
+        if self._reject_bad_signature():
+            return
         seg = self._segments()
         if len(seg) == 1:
             self._do_s3(seg[0], {})
@@ -396,6 +474,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_xml(400, "")
 
     def do_GET(self):
+        if self._reject_bad_signature():
+            return
         url = urlparse(self.path)
         q = parse_qs(url.query, keep_blank_values=True)
         seg = self._segments()
@@ -463,6 +543,8 @@ class Handler(BaseHTTPRequestHandler):
         self._bad()
 
     def do_PUT(self):
+        if self._reject_bad_signature():
+            return
         seg = self._segments()
         if seg == ["buckets"]:
             body = self._read_body()
@@ -475,6 +557,8 @@ class Handler(BaseHTTPRequestHandler):
         self._bad()
 
     def do_DELETE(self):
+        if self._reject_bad_signature():
+            return
         seg = self._segments()
         # DeleteTableBucket / DeleteTableBucketPolicy / DeleteNamespace / DeleteTable all
         # answer 204 with no body: the empty-body success path. Stateless: reads never change.
@@ -484,6 +568,8 @@ class Handler(BaseHTTPRequestHandler):
         self._bad()
 
     def do_POST(self):
+        if self._reject_bad_signature():
+            return
         # rest-xml S3: POST /<bucket>?delete (DeleteObjects).
         url = urlparse(self.path)
         q = parse_qs(url.query, keep_blank_values=True)
@@ -497,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # The query protocol: a form-encoded Action body.
         if "x-www-form-urlencoded" in self.headers.get("content-type", ""):
-            raw = self.rfile.read(int(self.headers.get("content-length", "0"))).decode()
+            raw = self._raw_body().decode()
             self._do_query_action(parse_qs(raw, keep_blank_values=True))
             return
         target = self.headers.get("x-amz-target", "")

@@ -25,3 +25,4 @@ stubtest.log
 suite_time.txt
 *.log
 .cache/
+scripts/aws_sdk_call_test/__pycache__/

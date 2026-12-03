@@ -11,6 +11,13 @@
 #              it documents what was compared. The functions reach the stub through
 #              AWS_ENDPOINT_URL_S3TABLES. Start the stub and set the env: see
 #              scripts/aws_sdk_call_test/README.md.
+#
+#              The stub VERIFIES the SigV4 signature of every s3tables request against the
+#              fixture credentials (403 InvalidSignatureException on mismatch), so every
+#              `statement ok` below also pins that the signed canonical path - including
+#              the percent-encoded bucket-ARN uri label of ListNamespaces and
+#              GetTableMetadataLocation, which aws_system_tables()/aws_system_table()
+#              ride on - matches what AWS would recompute.
 
 require-env AWS_SDK_CALL_STUB_ENDPOINT
 

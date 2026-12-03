@@ -222,8 +222,14 @@ status bookkeeping, XML/query result unwrapping, error rows, the event-stream de
 (frames crafted by the stub, CRCs validated), and the bounded-blob paths - a BINARY
 streaming body into a BLOB column (columns and variant mode), the max_body_size error row,
 s3 get-object with Range (206 + Content-Range) and response checksum validation
-(ChecksumMode ENABLED: ok / mismatch / composite-multipart skip / mode-off ignore). The
-moto leg exercises one operation per protocol end to end against an independent server
+(ChecksumMode ENABLED: ok / mismatch / composite-multipart skip / mode-off ignore). The stub also VERIFIES the SigV4 signature
+of every s3tables-scoped request against the fixture credentials (recomputed stdlib-side,
+403 InvalidSignatureException on mismatch, like AWS), so the typed s3tables functions -
+the path aws_system_tables() / aws_system_table() ride on, where the table-bucket ARN is
+a percent-encoded uri label - cannot regress their canonical-path signing while
+`s3tables_interpreter_stub.test` stays green; `test/sql/s3tables/s3tables_signing.test`
+pins the same two wire requests offline and the parity harness (3b) pins their signatures
+byte-for-byte. The moto leg exercises one operation per protocol end to end against an independent server
 implementation with real request parsing - sts (query), dynamodb (json, with the
 ResourceNotFoundException error row), s3 (rest-xml, with NoSuchBucket), ec2, apigateway
 (rest-json) - plus a full PutObject/GetObject round trip: body, tags, metadata, content
