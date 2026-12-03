@@ -166,9 +166,9 @@ vector<pair<string, string>> XmlElementAttrs(const AwsServiceModel &model, const
 			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
 				return;
 			}
-			attrs.emplace_back(member.location_name, AwsJsonScalarToText(node.GetObject(key),
-			                                                             model.RequireShape(member.shape), "body",
-			                                                             member.timestamp_format));
+			attrs.emplace_back(member.location_name,
+			                   AwsJsonScalarToText(node.GetObject(key), model.RequireShape(member.shape), "body",
+			                                       member.timestamp_format));
 		});
 	}
 	return attrs;
@@ -204,10 +204,9 @@ void WriteXmlMember(AwsXmlWriter &writer, const AwsServiceModel &model, const Aw
 		}
 		return;
 	}
-	writer.Open(member.location_name, XmlElementAttrs(model, member.xml_namespace_prefix, member.xml_namespace,
-	                                                  member_shape.type == AwsShapeType::STRUCTURE ? &member_shape
-	                                                                                               : nullptr,
-	                                                  node));
+	writer.Open(member.location_name,
+	            XmlElementAttrs(model, member.xml_namespace_prefix, member.xml_namespace,
+	                            member_shape.type == AwsShapeType::STRUCTURE ? &member_shape : nullptr, node));
 	WriteXmlShape(writer, model, member.shape, node, member.timestamp_format);
 	writer.Close();
 }
@@ -268,7 +267,8 @@ void WriteXmlShape(AwsXmlWriter &writer, const AwsServiceModel &model, const str
 		for (size_t i = 0; i < array.GetLength(); i++) {
 			writer.Open(inner_name,
 			            XmlElementAttrs(model, shape.list_member_xml_namespace_prefix, shape.list_member_xml_namespace,
-			                            entry_shape.type == AwsShapeType::STRUCTURE ? &entry_shape : nullptr, array[i]));
+			                            entry_shape.type == AwsShapeType::STRUCTURE ? &entry_shape : nullptr,
+			                            array[i]));
 			WriteXmlShape(writer, model, shape.list_member_shape, array[i]);
 			writer.Close();
 		}
@@ -637,9 +637,8 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 			    operation.name);
 		}
 		AwsXmlWriter writer;
-		writer.Open(operation.input_location_name,
-		            XmlElementAttrs(model, operation.input_xml_namespace_prefix, operation.input_xml_namespace,
-		                            input_shape, inputs));
+		writer.Open(operation.input_location_name, XmlElementAttrs(model, operation.input_xml_namespace_prefix,
+		                                                           operation.input_xml_namespace, input_shape, inputs));
 		WriteXmlShape(writer, model, operation.input_shape, inputs);
 		writer.Close();
 		request.body = writer.Finish();

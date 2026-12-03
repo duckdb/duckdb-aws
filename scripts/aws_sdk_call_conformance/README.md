@@ -46,6 +46,12 @@ via the `conformance*` make targets or directly):
   botocore (no checkout) - the baked models resolve the services. This is the only piece
   that compares signature BYTES; everything else strips them (the sweep) or asserts
   signing properties (the endpoint vectors).
+- `run_restxml_oracle.py` — rest-xml fixed-input parity: the three S3 Grantee kinds
+  (`xsi:type` picks DIFFERENT child members, which generated all-members inputs cannot
+  exercise), the header-only x-amz-grant-* PutBucketAcl form and the shape-locationName
+  renames, byte-compared against botocore's serializer at run time; plus a mixed-grantee
+  GetBucketAcl fixture through `aws_sdk_parse_response` against botocore's parser. Needs
+  only the pip botocore, like the sigv4 runner.
 - `botocore_oracle.py` / `duckdb_runner.py` / `common.py` — the shared plumbing: the
   before-send capture (nothing leaves the machine; the SDK::Endpoint builtin side effect
   of AWS_DATA_PATH is undone so endpoint rules resolve like a default client), the

@@ -68,9 +68,11 @@ real service exercises (non-finite floats, quoted header lists, label escaping, 
 and - via the local vectors - sparse collections). **Cannot catch:** real-model interactions (the vectors' models are
 synthetic) and endpoint resolution (their endpoints are fixed).
 
-Expected state: FAIL 0; GATED = cases using gated traits (querystring xmlName variants,
-XML attributes, flattened XML maps on responses, request event streams); SKIP = botocore's
-own ignore list. Local vectors: all PASS. Extend: new protocol = nothing (the runner picks up every vector file);
+Expected state: FAIL 0; GATED = cases using gated traits (flattened XML maps, XML
+unixTimestamp responses, request event streams); SKIP = botocore's own ignore list.
+XML bodies compare canonically with runs of `<entry>` siblings SORTED: a C2J map is
+unordered, and the DuckDB side's canonical tree iterates map keys alphabetically while
+botocore keeps the caller's dict order - entry order is representation, not wire meaning. Local vectors: all PASS. Extend: new protocol = nothing (the runner picks up every vector file);
 new trait = implement until its cases leave GATED.
 
 ## Layer 2: the endpoint-rules vectors
@@ -171,6 +173,26 @@ bytes - this interpreter pins botocore's wire, so it always signs with
 stores the wire-encoded label for double-encoding services and the decoded label for the
 S3 family. The storage choice, not the signer flag, carries the mode.
 
+## Layer 3c: rest-xml fixed-input parity (the grantee oracle)
+
+    make conformance-restxml        # needs `pip install botocore` only, no checkout
+
+`run_restxml_oracle.py`: fixed-input rest-xml cases the sweep's generator structurally
+cannot produce, byte-compared both ways against botocore at run time (nothing hand-typed).
+The request side serializes the three S3 Grantee kinds - `xsi:type` picks DIFFERENT child
+members per kind, while the generator fills every member at once - plus the header-only
+x-amz-grant-* form of PutBucketAcl and the shape-locationName renames (SSE-KMS / SSE-S3,
+SimplePrefix / PartitionedPrefix, DefaultStorageClassConfiguration); bodies must match
+botocore's serializer byte-for-byte (modulo its leading `<?xml?>` declaration). The
+response side runs a mixed-grantee GetBucketAcl fixture through `aws_sdk_parse_response`
+and compares with botocore's rest-xml parser - the sweep never parses a response.
+Offline, deterministic, ~5 s.
+
+**Proves:** value-dependent XML serialization (attributes, namespaces, renames) and
+model-driven response parsing against the real oracle. **Cannot catch:** anything outside
+its case list - add a case whenever a trait's wire effect depends on the VALUE, not just
+the presence, of an input.
+
 ## Layer 4: offline integration - the stub server and moto
 
     python3 scripts/aws_sdk_call_test/stub_server.py &          # port 18931
@@ -237,7 +259,7 @@ environment per release.
   resolving the per-account endpoint needs a DescribeEndpoints round trip and a cache;
   optional discovery (dynamodb) is a no-op like botocore's default.
 - Smaller gated traits, all named in the gate table and counted in the coverage doc:
-  flattened XML maps and XML attributes on responses, nested (non-payload) xmlNamespace
-  on requests, out-direction XML-unixTimestamp timestamps, sparse collections on XML
-  wires, `requestcompression`, member-level `enum`. (Out-direction rfc822 left the gate in
-  round 6: response timestamps parse in every wire rendering.)
+  flattened XML maps, out-direction XML-unixTimestamp timestamps, sparse collections on
+  XML wires, `requestcompression`, member-level `enum`. (Out-direction rfc822 left the
+  gate in round 6; XML attributes, xmlNamespace in every position, shape-level
+  locationName and non-payload rest-xml bodies left it in round 9.)
