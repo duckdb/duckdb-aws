@@ -402,6 +402,35 @@ true	GET
 # Bind-time schemas
 #===----------------------------------------------------------------------===#
 
+# dry_run binds call_request SECOND and then the SAME output columns a real call would
+# (NULL on the one emitted row, first page only), so SQL written against the real schema
+# binds and runs under dry_run instead of stopping at the first call of a chain.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true}));
+----
+call_status
+call_request
+arn
+createdAt
+name
+ownerAccountId
+tableBucketId
+type
+
+query IIII
+SELECT call_status.ok, call_request.method, name IS NULL, arn IS NULL
+FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, region: 'us-east-1'});
+----
+true	GET	true	true
+
+# ... in variant mode too: a NULL VARIANT output column rides along.
+query II
+SELECT call_request.method, output IS NULL
+FROM aws_sdk_call('s3tables list-table-buckets', output_format := 'variant',
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+GET	true
+
 # A paginated operation unnests its result_key: the item's fields become the columns,
 # call_status always first.
 query II
@@ -618,7 +647,8 @@ SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-un
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
 output	VARIANT
 
-# ... and dry_run never reaches the output schema, so it works in columns mode too.
+# ... and dry_run skips the union-output refusal (its row is about the REQUEST; a union
+# output binds no output columns there), so it works in columns mode too.
 query I
 SELECT call_request.url
 FROM aws_sdk_call('testsvc get-union-thing',

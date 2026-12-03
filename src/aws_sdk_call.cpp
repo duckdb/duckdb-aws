@@ -108,9 +108,11 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	return_types.push_back(AwsCallStatusType());
 
 	if (result->options.dry_run) {
+		// call_request second - and then the SAME output columns a real call would bind,
+		// all NULL on the one emitted row, so a recipe chain written against the real
+		// schema binds and runs under dry_run instead of stopping at the first call.
 		names.emplace_back("call_request");
 		return_types.push_back(AwsCallRequestType());
-		return std::move(result);
 	}
 
 	if (result->options.paginate) {
@@ -135,6 +137,11 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 		return std::move(result);
 	}
 	auto &output_shape = model.RequireShape(operation.output_shape);
+	if (output_shape.is_union && result->options.dry_run) {
+		// A union output has no faithful columns shape (the real call refuses below); the
+		// dry_run row is about the REQUEST, so it simply carries no output columns here.
+		return std::move(result);
+	}
 	if (output_shape.is_union) {
 		// Exactly one member of a union is ever set, so one column per member would be a row of
 		// NULLs with a single value - there is no faithful columns shape for it. No real AWS
@@ -264,9 +271,18 @@ void RunAwsSdkCall(ClientContext &context, const AwsSdkCallBindData &data, AwsSd
 	auto result = AwsSdkCall::Execute(context, data.op, inputs, options);
 
 	if (data.options.dry_run) {
+		// One row: status, the signed request, and the output columns as typed NULLs (the
+		// first page only - nothing was fetched), so downstream SQL binds and runs.
 		vector<Value> row;
 		row.push_back(result.status.ToValue());
 		row.push_back(AwsCallRequestValue(result.request));
+		if (data.variant_mode) {
+			row.emplace_back(Value(LogicalType::VARIANT()));
+		} else {
+			for (auto &type : data.output_types) {
+				row.emplace_back(Value(type));
+			}
+		}
 		state.rows.push_back(std::move(row));
 		return;
 	}
@@ -657,6 +673,8 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "`options` "
 	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, on_error, dry_run, models_path). "
 	    "The synthetic call_status column always comes first; service errors become rows, not exceptions. "
+	    "dry_run adds call_request second and keeps the real call's output columns, NULL on its one row, so "
+	    "SQL written against the real schema binds and runs. "
 	    "Operations with a modelled paginator are followed to the end and unnested to one row per item of the "
 	    "primary (first) result key unless options.paginate is false; a paginator with several result keys adds "
 	    "one column per secondary key carrying that page's value, and one with a more_results member stops when "
