@@ -18,6 +18,7 @@
 #include "duckdb/main/database.hpp"
 
 #include <aws/core/auth/AWSAuthSigner.h>
+#include <aws/core/auth/signer/AWSAuthSignerHelper.h>
 #include <aws/core/http/URI.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 #include <aws/core/utils/DateTime.h>
@@ -1360,6 +1361,77 @@ UnsignedRequest BuildUnsignedRequest(const AwsServiceModel &model, const AwsOper
 	return request;
 }
 
+//! SigV4 with the payload hash pinned to UNSIGNED-PAYLOAD, for authtype v4-unsigned-body /
+//! unsignedPayload operations - what botocore sends for them on every scheme. The SDK's
+//! AWSAuthV4Signer cannot produce this on the header-signing path (its signBody flag is
+//! ignored there and ComputePayloadHash is not virtual), so the canonical request is built
+//! here with the SDK's own public helpers: same canonicalization
+//! (CanonicalizeRequestSigningString with urlEscapePath=false - the storage carries the
+//! encoding mode, see BuildAwsSdkRequest), same unsigned-header set, same HMAC chain.
+bool SignAwsRequestV4UnsignedPayload(Aws::Http::HttpRequest &request,
+                                     const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                                     const string &service, const string &region) {
+	using Aws::Utils::HashingUtils;
+	using Aws::Utils::ByteBuffer;
+	static const char *UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
+
+	auto credentials = provider->GetAWSCredentials();
+	if (credentials.GetAWSAccessKeyId().empty() || credentials.GetAWSSecretKey().empty()) {
+		return true; // anonymous requests go out unsigned, like the SDK signer
+	}
+	if (!credentials.GetSessionToken().empty()) {
+		request.SetAwsSessionToken(credentials.GetSessionToken());
+	}
+	request.SetHeaderValue("x-amz-content-sha256", UNSIGNED_PAYLOAD);
+	auto now = Aws::Utils::DateTime::Now();
+	auto date_value = now.ToGmtString(Aws::Utils::DateFormat::ISO_8601_BASIC);
+	request.SetHeaderValue("x-amz-date", date_value);
+
+	Aws::StringStream headers_stream, signed_stream;
+	for (const auto &header : Aws::Auth::AWSAuthHelper::CanonicalizeHeaders(request.GetHeaders())) {
+		auto name = FromAws(header.first);
+		// The SDK signer's unsigned set (its m_unsignedHeaders).
+		if (name == "user-agent" || name == "x-amzn-trace-id" || name == "transfer-encoding") {
+			continue;
+		}
+		headers_stream << header.first << ":" << header.second << "\n";
+		signed_stream << header.first << ";";
+	}
+	auto signed_headers = signed_stream.str();
+	if (!signed_headers.empty()) {
+		signed_headers.pop_back();
+	}
+
+	auto canonical = Aws::Auth::AWSAuthHelper::CanonicalizeRequestSigningString(request, /*urlEscapePath=*/false);
+	canonical += headers_stream.str();
+	canonical += "\n";
+	canonical += signed_headers;
+	canonical += "\n";
+	canonical += UNSIGNED_PAYLOAD;
+
+	auto canonical_hash = HashingUtils::HexEncode(HashingUtils::CalculateSHA256(canonical));
+	auto simple_date = now.ToGmtString(Aws::Auth::AWSAuthHelper::SIMPLE_DATE_FORMAT_STR);
+	auto scope = simple_date + "/" + ToAws(region) + "/" + ToAws(service) + "/aws4_request";
+	auto string_to_sign = Aws::String("AWS4-HMAC-SHA256\n") + date_value + "\n" + scope + "\n" + canonical_hash;
+
+	auto hmac = [](const Aws::String &data, const ByteBuffer &key) {
+		return HashingUtils::CalculateSHA256HMAC(
+		    ByteBuffer(reinterpret_cast<const unsigned char *>(data.data()), data.size()), key);
+	};
+	auto secret = "AWS4" + credentials.GetAWSSecretKey();
+	auto key = ByteBuffer(reinterpret_cast<const unsigned char *>(secret.data()), secret.size());
+	key = hmac(simple_date, key);
+	key = hmac(ToAws(region), key);
+	key = hmac(ToAws(service), key);
+	key = hmac("aws4_request", key);
+	auto signature = HashingUtils::HexEncode(hmac(string_to_sign, key));
+
+	auto authorization = Aws::String("AWS4-HMAC-SHA256 Credential=") + credentials.GetAWSAccessKeyId() + "/" + scope +
+	                     ", SignedHeaders=" + signed_headers + ", Signature=" + signature;
+	request.SetAwsAuthorization(authorization);
+	return true;
+}
+
 Aws::Http::HttpMethod ParseHttpMethod(const string &method) {
 	if (method == "GET") {
 		return Aws::Http::HttpMethod::HTTP_GET;
@@ -1847,6 +1919,17 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	if (operation.auth_none) {
 		// authtype none / smithy.api#noAuth (e.g. sts AssumeRoleWithWebIdentity): the request
 		// must go out unsigned - credentials may not even exist for these calls.
+	} else if (operation.unsigned_payload) {
+		// authtype v4-unsigned-body / unsignedPayload: SigV4 over UNSIGNED-PAYLOAD, like
+		// botocore - the streaming services behind these operations do not read a payload
+		// hash. The endpoint rules' signing overrides apply here too.
+		auto signing_name =
+		    (resolved && !resolved->signing_name.empty()) ? resolved->signing_name : model.SigningName();
+		auto signing_region = (resolved && !resolved->signing_region.empty()) ? resolved->signing_region : region;
+		if (!SignAwsRequestV4UnsignedPayload(*request, credentials, signing_name, signing_region)) {
+			throw IOException("aws_sdk_call: failed to sign the %s request (are the credentials resolvable?)",
+			                  operation.name);
+		}
 	} else {
 		// The endpoint rules may override the signing name/region (S3 access points sign for
 		// the access point's region, for example).

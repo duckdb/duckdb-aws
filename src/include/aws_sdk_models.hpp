@@ -176,6 +176,9 @@ struct AwsOperation {
 	string host_prefix;
 	//! authtype none / auth [smithy.api#noAuth]: the request is sent unsigned
 	bool auth_none = false;
+	//! authtype v4-unsigned-body / unsignedPayload: signed with
+	//! x-amz-content-sha256: UNSIGNED-PAYLOAD, like botocore
+	bool unsigned_payload = false;
 	//! endpointoperation: the DescribeEndpoints op itself; botocore adds x-amz-api-version
 	bool endpoint_operation = false;
 	//! staticContextParams: endpoint-rules parameter name -> value (as compact JSON text)

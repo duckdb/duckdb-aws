@@ -47,6 +47,8 @@ const char *const IMPLEMENTED_TRAITS[] = {
     // --- operation level ---
     "op:auth:smithy.api#noAuth",               // the request goes out unsigned
     "op:authtype:none",                        // same, the legacy spelling
+    "op:authtype:v4-unsigned-body",            // signed with x-amz-content-sha256: UNSIGNED-PAYLOAD
+    "op:unsignedPayload",                      // same, the modern spelling
     "op:deprecated",                           // metadata
     "op:deprecatedMessage",                    // metadata
     "op:deprecatedSince",                      // metadata

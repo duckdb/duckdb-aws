@@ -216,6 +216,21 @@ FROM aws_sdk_call('glacier upload-archive',
 ----
 POST	https://glacier.us-east-1.amazonaws.com/-/vaults/v1/archives	b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
 
+# authtype v4-unsigned-body (mediastore-data put-object, and unsignedPayload ops alike):
+# SigV4 over the UNSIGNED-PAYLOAD hash, like botocore - the hash header is signed, the
+# body is not. The signature bytes are proven against botocore's signer in the sigv4
+# parity harness (scripts/aws_sdk_call_conformance/run_sigv4_parity.py).
+query III
+SELECT call_request.headers['x-amz-content-sha256'],
+       call_request.headers['authorization'] LIKE 'AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/%/us-east-1/mediastore/aws4_request%',
+       call_request.headers['authorization'] LIKE '%SignedHeaders=%x-amz-content-sha256%'
+FROM aws_sdk_call('mediastore-data put-object',
+                  inputs := {Path: 'dir/file.bin', Body: 'raw body'},
+                  options := {dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://data.mediastore.us-east-1.amazonaws.com'});
+----
+UNSIGNED-PAYLOAD	true	true
+
 # Shape-level streaming via the testsvc fixture: a VARCHAR is the raw bytes, a missing
 # payload is an empty body.
 query II

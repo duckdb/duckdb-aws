@@ -799,6 +799,10 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 		if (def.KeyExists("authtype")) {
 			auto authtype = FromAws(def.GetString("authtype"));
 			op.auth_none = authtype == "none";
+			op.unsigned_payload = authtype == "v4-unsigned-body";
+		}
+		if (def.KeyExists("unsignedPayload") && def.GetBool("unsignedPayload")) {
+			op.unsigned_payload = true;
 		}
 		if (def.KeyExists("auth") && def.GetObject("auth").IsListType()) {
 			auto auth = def.GetArray("auth");

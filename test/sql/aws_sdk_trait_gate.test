@@ -58,6 +58,7 @@ member:xmlAttribute
 member:xmlNamespace
 op:auth:smithy.api#noAuth
 op:authtype:none
+op:authtype:v4-unsigned-body
 op:deprecated
 op:deprecatedMessage
 op:deprecatedSince
@@ -78,6 +79,7 @@ op:idempotent
 op:operationContextParams
 op:readonly
 op:staticContextParams
+op:unsignedPayload
 out:member:eventheader
 out:member:eventpayload
 out:member:flattened

@@ -76,6 +76,13 @@ CASES = [
     ("mediastore-data greedy path with spaces", "mediastore-data describe-object",
      {"Path": "dir with space/été/file:colon.parquet"},
      "double", "mediastore"),
+    # authtype v4-unsigned-body: the interpreter signs UNSIGNED-PAYLOAD (never the body
+    # hash); botocore's signer reads the hash from the x-amz-content-sha256 header under
+    # test, so a regression that signs the real body hash while sending UNSIGNED-PAYLOAD
+    # (or vice versa) breaks the byte comparison here.
+    ("mediastore-data unsigned-payload streaming put", "mediastore-data put-object",
+     {"Path": "dir with space/file:colon.bin", "Body": "eDE="},
+     "double", "mediastore"),
     # --- S3 family: the canonical path is the single (wire) encoding ---------------
     # get-object itself is gated (httpChecksum/streaming traits); get-object-tagging walks
     # the same /{Bucket}/{Key+} template and adds a bare subresource key to the signature.
