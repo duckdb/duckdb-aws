@@ -487,6 +487,15 @@ class Handler(BaseHTTPRequestHandler):
         if not seg and ("max-buckets" in q or "continuation-token" in q or "bucket-region" in q):
             self._do_list_buckets(q)
             return
+        if seg == ["workgroups"]:
+            # athena ListWorkGroups (rest-json GET): NO paginators-1 entry - pagination by
+            # convention (NextToken in + out, MaxResults limit, single list WorkGroups).
+            if q.get("NextToken", [""])[0] == "wg-page2":
+                self._send(200, {"WorkGroups": [{"Name": "analytics", "State": "ENABLED"}]})
+                return
+            self._send(200, {"WorkGroups": [{"Name": "primary", "State": "ENABLED"}],
+                             "NextToken": "wg-page2"})
+            return
         if seg == ["buckets"]:
             start = int(q.get("continuationToken", ["0"])[0])
             limit = int(q.get("maxBuckets", ["100"])[0])

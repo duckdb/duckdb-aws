@@ -208,8 +208,15 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 
 	auto op_label = model.service_name + " " + AwsOperationToKebab(operation.name);
 	optional_ptr<const AwsPaginator> paginator;
+	AwsPaginator convention_paginator;
 	if (options.paginate) {
 		paginator = model.FindPaginator(operation.name);
+		if (!paginator) {
+			convention_paginator = AwsConventionPaginator(model, operation);
+			if (convention_paginator.supported) {
+				paginator = &convention_paginator;
+			}
+		}
 	}
 
 	string previous_token;

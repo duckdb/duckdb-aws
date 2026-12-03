@@ -1011,6 +1011,105 @@ optional_ptr<const AwsPaginator> AwsServiceModel::FindPaginator(const string &op
 	return &it->second;
 }
 
+AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation) {
+	AwsPaginator result;
+	// Only for operations WITHOUT a paginators-1 entry: a modelled entry - interpretable
+	// or not - is botocore's word on how (or whether) the operation paginates. botocore
+	// itself has NO convention fallback (can_paginate() is false for these operations);
+	// paginating them is a deliberate, documented divergence, opted out of with
+	// options.paginate := false.
+	if (model.paginators.find(operation.name) != model.paginators.end()) {
+		return result;
+	}
+	if (operation.input_shape.empty() || operation.output_shape.empty()) {
+		return result;
+	}
+	auto in_it = model.shapes.find(operation.input_shape);
+	auto out_it = model.shapes.find(operation.output_shape);
+	if (in_it == model.shapes.end() || out_it == model.shapes.end()) {
+		return result;
+	}
+	auto &input_shape = in_it->second;
+	auto &output_shape = out_it->second;
+	auto member_of_type = [&](const AwsShape &shape, const char *name, AwsShapeType type) -> const AwsMember * {
+		for (auto &member : shape.members) {
+			if (member.name != name) {
+				continue;
+			}
+			auto target = model.shapes.find(member.shape);
+			if (target != model.shapes.end() && target->second.type == type) {
+				return &member;
+			}
+			return nullptr;
+		}
+		return nullptr;
+	};
+	// The token convention: a STRING token member in the input, answered by the matching
+	// STRING member in the output (Marker-style listings answer with NextMarker).
+	struct TokenPair {
+		const char *input;
+		const char *output;
+		const char *output_fallback;
+	};
+	static constexpr TokenPair TOKEN_PAIRS[] = {
+	    {"NextToken", "NextToken", nullptr},
+	    {"nextToken", "nextToken", nullptr},
+	    {"Marker", "NextMarker", "Marker"},
+	    {"ContinuationToken", "NextContinuationToken", "ContinuationToken"},
+	};
+	for (auto &pair : TOKEN_PAIRS) {
+		if (!member_of_type(input_shape, pair.input, AwsShapeType::STRING)) {
+			continue;
+		}
+		if (member_of_type(output_shape, pair.output, AwsShapeType::STRING)) {
+			result.input_token = pair.input;
+			result.output_token = pair.output;
+			break;
+		}
+		if (pair.output_fallback && member_of_type(output_shape, pair.output_fallback, AwsShapeType::STRING)) {
+			result.input_token = pair.input;
+			result.output_token = pair.output_fallback;
+			break;
+		}
+	}
+	if (result.input_token.empty()) {
+		return result;
+	}
+	// A page-size limit must exist - without one the token pair may not be a listing at all.
+	const AwsMember *limit = member_of_type(input_shape, "MaxResults", AwsShapeType::INTEGER);
+	if (!limit) {
+		limit = member_of_type(input_shape, "maxResults", AwsShapeType::INTEGER);
+	}
+	if (!limit) {
+		limit = member_of_type(input_shape, "MaxResults", AwsShapeType::LONG);
+	}
+	if (!limit) {
+		limit = member_of_type(input_shape, "maxResults", AwsShapeType::LONG);
+	}
+	if (!limit) {
+		return result;
+	}
+	result.limit_key = limit->name;
+	// The listing itself: exactly ONE top-level list member in the output. Zero or several
+	// means the shape of the result is not the convention this fallback understands.
+	for (auto &member : output_shape.members) {
+		auto target = model.shapes.find(member.shape);
+		if (target == model.shapes.end() || target->second.type != AwsShapeType::LIST) {
+			continue;
+		}
+		if (!result.result_keys.empty()) {
+			result.result_keys.clear();
+			return result;
+		}
+		result.result_keys.push_back(member.name);
+	}
+	if (result.result_keys.empty()) {
+		return result;
+	}
+	result.supported = true;
+	return result;
+}
+
 string AwsServiceModel::SigningName() const {
 	return signing_name.empty() ? endpoint_prefix : signing_name;
 }

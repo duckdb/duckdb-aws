@@ -157,6 +157,24 @@ FROM aws_sdk_call('cloudwatch list-metrics',
 ----
 2	[111111111111]	m-page2
 
+# Pagination by CONVENTION (athena ListWorkGroups has no paginators-1 entry): the
+# NextToken/MaxResults convention is followed to the end and unnested; paginate := false
+# opts out and keeps the raw first page.
+query III
+SELECT call_status.ok, Name, State
+FROM aws_sdk_call('athena list-work-groups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	primary	ENABLED
+true	analytics	ENABLED
+
+query II
+SELECT len(WorkGroups), NextToken
+FROM aws_sdk_call('athena list-work-groups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+1	wg-page2
+
 # The PUT transport path: CreateTableBucket echoes the name back in the new bucket's ARN.
 query II
 SELECT call_status.ok, arn

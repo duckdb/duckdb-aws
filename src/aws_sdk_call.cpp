@@ -44,8 +44,11 @@ struct AwsSdkCallBindData : public TableFunctionData {
 	string inputs_json;
 	AwsCallOptions options;
 	bool variant_mode = false;
-	//! Set when the operation has a supported paginator and options.paginate is on
+	//! Set when the operation has a supported paginator and options.paginate is on;
+	//! points into the model, or at `convention_paginator` for the convention fallback
 	optional_ptr<const AwsPaginator> paginator;
+	//! Owns a paginator synthesized by convention (AwsConventionPaginator)
+	unique_ptr<AwsPaginator> convention_paginator;
 	//! Columns mode with a paginator: emit one row per item of the PRIMARY result key
 	bool unnest = false;
 	//! Columns beyond call_status: (member, type); for unnest these are the item's members.
@@ -112,6 +115,13 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 
 	if (result->options.paginate) {
 		result->paginator = model.FindPaginator(operation.name);
+		if (!result->paginator) {
+			auto convention = AwsConventionPaginator(model, operation);
+			if (convention.supported) {
+				result->convention_paginator = make_uniq<AwsPaginator>(std::move(convention));
+				result->paginator = result->convention_paginator.get();
+			}
+		}
 	}
 
 	if (result->variant_mode) {
@@ -650,7 +660,10 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "Operations with a modelled paginator are followed to the end and unnested to one row per item of the "
 	    "primary (first) result key unless options.paginate is false; a paginator with several result keys adds "
 	    "one column per secondary key carrying that page's value, and one with a more_results member stops when "
-	    "it turns false, like botocore.",
+	    "it turns false, like botocore. An operation without a modelled paginator still paginates when it follows "
+	    "the token convention (a string NextToken/nextToken - or Marker/ContinuationToken - in both input and "
+	    "output, a MaxResults/maxResults limit, exactly one list member in the output); botocore has no such "
+	    "fallback, and options.paginate := false opts out.",
 	    "FROM aws_sdk_call('s3tables list-table-buckets', options := {region: 'us-east-1'})", "aws_sdk"));
 
 	ScalarFunctionSet variant_set("aws_sdk_call_variant");

@@ -242,6 +242,15 @@ public:
 //! Translate a PascalCase operation name to its CLI kebab-case form (ListTableBuckets -> list-table-buckets).
 string AwsOperationToKebab(const string &name);
 
+//! Pagination by convention, for operations WITHOUT a paginators-1 entry (athena
+//! list-work-groups, glue list-crawlers, ...): a STRING token member in both input and
+//! output (NextToken/nextToken; Marker and ContinuationToken answered by their Next*
+//! forms), an integer MaxResults/maxResults limit, and exactly one top-level list member
+//! in the output (the result key). `supported` is false when the convention does not
+//! apply. botocore has no such fallback - a deliberate, documented divergence; opt out
+//! with options.paginate := false.
+AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation);
+
 //! Load (and cache) the model for `service`. When models_path is empty, only baked services resolve;
 //! otherwise <models_path>/<service>/<api-version>/service-2.json is read through DuckDB's FileSystem.
 //! Throws with the known candidates when the service is not found.

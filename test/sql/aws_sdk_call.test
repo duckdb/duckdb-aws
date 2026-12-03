@@ -417,6 +417,37 @@ MetricName
 Namespace
 OwningAccounts
 
+# An operation WITHOUT a paginators-1 entry still paginates when it follows the token
+# convention - a STRING NextToken/nextToken (or Marker/ContinuationToken) in both input
+# and output, a MaxResults/maxResults limit, and exactly one list member in the output,
+# which unnests like a modelled result key. botocore has NO such fallback (its
+# can_paginate() is false here) - a deliberate, documented divergence; options.paginate
+# := false opts out.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('athena list-work-groups'));
+----
+call_status
+CreationTime
+Description
+EngineVersion
+IdentityCenterApplicationArn
+Name
+State
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('glue list-crawlers'));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL)
+CrawlerNames	VARCHAR
+
+# The opt-out keeps the raw single-page schema.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('athena list-work-groups', options := {paginate: false}));
+----
+call_status
+NextToken
+WorkGroups
+
 # paginate := false keeps the raw page: the list member and the continuation token as columns.
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets', options := {paginate: false}));
