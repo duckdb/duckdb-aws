@@ -52,6 +52,12 @@ via the `conformance*` make targets or directly):
   renames, byte-compared against botocore's serializer at run time; plus a mixed-grantee
   GetBucketAcl fixture through `aws_sdk_parse_response` against botocore's parser. Needs
   only the pip botocore, like the sigv4 runner.
+- `run_scoped_inputs_oracle.py` — fixed-input parity for the input-scoped trait gate:
+  requests that OMIT optional members (a PutObject without Body, a lifecycle rule without
+  tags inside a list element, an UpdateFunctionCode without ZipFile) must serialize
+  byte-identical to botocore from the same inputs - the sweep's generator fills every
+  member, so it can never show that an absent member has no wire effect. Needs only the
+  pip botocore.
 - `botocore_oracle.py` / `duckdb_runner.py` / `common.py` — the shared plumbing: the
   before-send capture (nothing leaves the machine; the SDK::Endpoint builtin side effect
   of AWS_DATA_PATH is undone so endpoint rules resolve like a default client), the

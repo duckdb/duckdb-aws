@@ -154,11 +154,9 @@ void CollectShapeGateTokens(AwsShape &shape, JsonView def) {
 			tokens.insert("shape:" + key);
 		}
 	}
-	if (def.KeyExists("members")) {
-		for (const auto &entry : def.GetObject("members").GetAllObjects()) {
-			CollectMemberGateTokens(entry.second, tokens);
-		}
-	}
+	// A STRUCTURE member's own tokens are collected per member (AwsMember::gate_tokens, in
+	// ParseShape), so the input-scoped gate can skip absent members. A list's member and a
+	// map's key/value reference stay here: their traits apply to the container as a whole.
 	for (auto key : {"member", "key", "value"}) {
 		if (def.KeyExists(key) && def.GetObject(key).IsObject()) {
 			CollectMemberGateTokens(def.GetObject(key), tokens);
@@ -294,6 +292,9 @@ AwsShape ParseShape(const string &name, JsonView def) {
 				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
 				member.json_value = entry.second.KeyExists("jsonvalue") && entry.second.GetBool("jsonvalue");
 				member.required = required.count(member.name) > 0;
+				set<string> member_tokens;
+				CollectMemberGateTokens(entry.second, member_tokens);
+				member.gate_tokens.assign(member_tokens.begin(), member_tokens.end());
 				shape.members.push_back(std::move(member));
 			}
 		}
@@ -625,25 +626,24 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	// "flattened": false is the default wrapped form and gates nothing.
 	for (auto &entry : model->shapes) {
 		auto &shape = entry.second;
-		auto generic = std::find(shape.gate_tokens.begin(), shape.gate_tokens.end(), "member:flattened");
-		if (generic == shape.gate_tokens.end()) {
-			continue;
-		}
-		set<string> tokens(shape.gate_tokens.begin(), shape.gate_tokens.end());
-		tokens.erase("member:flattened");
-		if (shape.type == AwsShapeType::STRUCTURE) {
-			for (auto &member : shape.members) {
-				if (!member.flattened) {
-					continue;
-				}
-				auto target = model->shapes.find(member.shape);
-				bool is_map = target != model->shapes.end() && target->second.type == AwsShapeType::MAP;
-				tokens.insert(is_map ? "member:flattenedMap" : "member:flattened");
+		for (auto &member : shape.members) {
+			auto generic = std::find(member.gate_tokens.begin(), member.gate_tokens.end(), "member:flattened");
+			if (generic == member.gate_tokens.end()) {
+				continue;
 			}
-		} else {
-			tokens.insert("member:ref:flattened");
+			if (!member.flattened) {
+				member.gate_tokens.erase(generic);
+				continue;
+			}
+			auto target = model->shapes.find(member.shape);
+			bool is_map = target != model->shapes.end() && target->second.type == AwsShapeType::MAP;
+			*generic = is_map ? "member:flattenedMap" : "member:flattened";
 		}
-		shape.gate_tokens.assign(tokens.begin(), tokens.end());
+		// A list's member / a map's key/value reference: the token sits on the shape.
+		auto generic = std::find(shape.gate_tokens.begin(), shape.gate_tokens.end(), "member:flattened");
+		if (generic != shape.gate_tokens.end()) {
+			*generic = "member:ref:flattened";
+		}
 	}
 	// C2J reference resolution for locationName and xmlNamespace (botocore model.py
 	// resolve_shape_ref): a trait on a member reference overrides the target shape's own,

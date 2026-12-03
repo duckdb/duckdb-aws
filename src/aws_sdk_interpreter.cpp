@@ -1644,9 +1644,12 @@ AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string 
 	AwsSdkOp result;
 	result.model = LoadAwsServiceModel(context, service, models_path);
 	result.operation = &result.model->RequireOperation(op_name);
-	// The trait gate: refuse an operation whose model carries traits the interpreter does
-	// not implement - at bind time, before anything could go on the wire (dry_run included).
-	CheckAwsSdkTraitGate(*result.model, *result.operation);
+	// The trait gate's unconditional part: refuse an operation whose op-level or OUTPUT
+	// traits the interpreter does not implement - at resolve time, before anything could
+	// go on the wire (dry_run included). Input-side traits are gated against the members
+	// the call actually passes, once the inputs are normalized (CheckAwsSdkTraitGateForInputs
+	// in Execute and in aws_sdk_call's bind) - an absent member has no wire effect.
+	CheckAwsSdkTraitGateUnconditional(*result.model, *result.operation);
 	return result;
 }
 

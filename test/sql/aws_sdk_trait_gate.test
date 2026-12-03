@@ -115,23 +115,32 @@ shape:xmlNamespace
 shape:xmlOrder
 
 #===----------------------------------------------------------------------===#
-# Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass)
+# Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass).
+#
+# The INPUT half of the gate is scoped to the members a call actually passes: an absent
+# member has no wire effect (no serializer emits a header, query parameter, uri label or
+# body node for a member the canonical input tree does not contain), so its traits cannot
+# make the request non-conformant. Operation-level traits and the whole OUTPUT tree gate
+# unconditionally - responses arrive whole, the caller does not choose their members.
 #===----------------------------------------------------------------------===#
 
-# A REQUEST event stream (a bidirectional operation) stays refused - the transport cannot
-# stream frames out; several traits gate at once and the message names them all.
+# A REQUEST event stream (a bidirectional operation) stays refused once the stream member
+# is passed - the transport cannot stream frames out.
 statement error
 FROM aws_sdk_call('testsvc put-thing-stream',
+                  inputs := {events: {thing: {name: 'x'}}},
                   options := {models_path: 'test/data/aws_models', dry_run: true});
 ----
 operation PutThingStream uses model traits 'in:shape:event', 'in:shape:eventstream' which aws_sdk_call does not implement yet
 
-# The gate runs before input validation and before any credentials are touched.
-statement error
-FROM aws_sdk_call('testsvc put-thing-stream',
-                  options := {models_path: 'test/data/aws_models'});
+# Without the stream member the same operation serializes: nothing stream-shaped can
+# reach the wire (testsvc models `events` as optional; real bidirectional operations
+# require their stream member, so they cannot dodge the gate this way).
+query I
+SELECT call_request.body FROM aws_sdk_call('testsvc put-thing-stream',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
 ----
-which aws_sdk_call does not implement yet
+{}
 
 # A RESPONSE event stream passes the gate; columns mode refuses at bind and points to
 # variant mode (one row per decoded event - exercised against the stub server in
@@ -141,6 +150,72 @@ FROM aws_sdk_call('testsvc stream-things',
                   options := {models_path: 'test/data/aws_models'});
 ----
 is an event stream; use output_format := 'variant'
+
+#===----------------------------------------------------------------------===#
+# The input-scoped gate, per member location (testsvc GatedMemberThing carries an
+# unimplemented trait on an optional header member, an optional querystring member, the
+# target shape of an optional body member, and the target shape of a member nested inside
+# list elements). Absent, each serializes nothing - the pinned request proves no header,
+# no query parameter and no body node exists for them; present, each refuses. A uri-label
+# member cannot be omitted: template expansion fails loudly before anything is signed.
+#===----------------------------------------------------------------------===#
+
+# None of the gated members passed: the request carries only what was given.
+query II
+SELECT call_request.url, call_request.body
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+https://testsvc.example.com/gated-member-things	{"name":"x"}
+
+query I
+SELECT count(*) FROM (
+    SELECT unnest(map_keys(call_request.headers)) AS h
+    FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
+                      options := {models_path: 'test/data/aws_models', dry_run: true,
+                                  endpoint: 'https://testsvc.example.com'})
+) WHERE h ILIKE '%gated%';
+----
+0
+
+# A gated header member passed -> refused before anything is built.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedHeader: 'v'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
+
+# A gated querystring member passed -> refused.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedQuery: 'v'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
+
+# A body member whose TARGET SHAPE carries the unimplemented trait -> refused when passed.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedBody: {"inner": 'v'}},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
+
+# The scoping recurses into LIST elements: an element without the trait-carrying member
+# serializes; an element with it refuses (the lifecycle-rule-without-tags class).
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {rules: [{status: 'Enabled'}]},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"rules":[{"status":"Enabled"}]}
+
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing',
+                  inputs := {rules: [{status: 'Enabled'}, {status: 'Enabled', deep: {"inner": 'v'}}]},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
 
 #===----------------------------------------------------------------------===#
 # Implemented traits, pinned behavior

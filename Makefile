@@ -48,8 +48,16 @@ sql-aws-session-token:
 BOTOCORE_CHECKOUT ?= $(PROJ_DIR)botocore
 AWS_SDK_JS_CHECKOUT ?= $(PROJ_DIR)aws-sdk-js-v3
 
-.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints conformance-sigv4 conformance-restxml
-conformance: conformance-vectors conformance-sigv4 conformance-restxml conformance-sweep
+.PHONY: conformance conformance-vectors conformance-sweep conformance-endpoints conformance-sigv4 conformance-restxml conformance-scoped
+conformance: conformance-vectors conformance-sigv4 conformance-restxml conformance-scoped conformance-sweep
+
+# Fixed-input parity for the input-scoped trait gate (needs only `pip install botocore`):
+# requests that OMIT optional members must be byte-identical to botocore's - the
+# sweep cannot show this, its generator fills every member.
+conformance-scoped:
+	cd "$(PROJ_DIR)scripts/aws_sdk_call_conformance" && python3 run_scoped_inputs_oracle.py \
+	    --duckdb "$(PROJ_DIR)build/release/duckdb" \
+	    --extension "$(PROJ_DIR)build/release/extension/aws/aws.duckdb_extension"
 
 # rest-xml fixed-input parity (needs only `pip install botocore`): request bytes for the
 # S3 Grantee kinds (xsi:type picks different members - the sweep's generated inputs cannot

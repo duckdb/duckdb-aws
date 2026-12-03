@@ -13,6 +13,18 @@ never *silently wrong on the wire*. Every layer below counts GATED separately fr
 PASS/FAIL, and growing the implemented set means moving operations from GATED to PASS
 with the layers as the referee.
 
+The gate's INPUT half is **scoped to the members a call actually passes**: operation-level
+traits and the whole output tree gate unconditionally at resolve time (responses arrive
+whole), while input-side traits are checked against the normalized input tree - at bind
+for `aws_sdk_call` (dry_run included), and on every `Execute` (per row for the variant
+scalar, whose inputs may differ row to row). An absent member has no wire effect - no
+serializer emits a header, query parameter, uri label or body node for a member the
+canonical input tree does not contain - so its traits cannot make the request
+non-conformant; layer 3d proves the byte-equality against botocore, and
+`test/sql/aws_sdk_trait_gate.test` pins per-location behavior (header, querystring, body
+payload, members nested in list elements). A member that IS passed still refuses exactly
+as before.
+
 ## Layer 0: the offline unit suite
 
 `make test`, or `./build/release/test/unittest "test/*"` (the host needs python ≥ 3.10 for
@@ -206,6 +218,23 @@ Offline, deterministic, ~5 s.
 model-driven response parsing against the real oracle. **Cannot catch:** anything outside
 its case list - add a case whenever a trait's wire effect depends on the VALUE, not just
 the presence, of an input.
+
+## Layer 3d: scoped-inputs parity (absent members have no wire effect)
+
+    make conformance-scoped         # needs `pip install botocore` only, no checkout
+
+`run_scoped_inputs_oracle.py`: fixed inputs that OMIT optional members of different
+location kinds on real models - a PutObject without its Body payload, a lifecycle rule
+whose Filter.And has no Tags (inside a list element), an UpdateFunctionCode without its
+ZipFile blob - byte-compared against the request botocore builds from the same inputs
+(the sweep's comparison, canonicalized the same way). Offline, deterministic, ~5 s.
+
+**Proves:** the soundness condition of the input-scoped trait gate - omitting a member
+leaves no trace on the wire, so an operation admitted because its unimplemented traits sit
+only on omitted members serializes exactly what botocore would send. (Which real models
+still carry such traits shifts as the implemented set grows; the per-location gate
+behaviour itself is pinned on testsvc in `test/sql/aws_sdk_trait_gate.test`.) **Cannot catch:** anything outside its case list; add a case
+whenever scoping newly admits an operation class.
 
 ## Layer 4: offline integration - the stub server and moto
 

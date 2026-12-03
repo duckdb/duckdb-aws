@@ -146,9 +146,6 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 	D_ASSERT(op.model && op.operation);
 	auto &model = *op.model;
 	auto &operation = *op.operation;
-	// Resolve() already gated; this entry takes a caller-resolved op, so gate again here -
-	// no path may serialize an operation whose model traits are not implemented.
-	CheckAwsSdkTraitGate(model, operation);
 	AwsInstanceBinding aws_binding(db);
 
 	auto inputs_json = NormalizeAwsSdkInputs(model, operation, inputs);
@@ -173,6 +170,11 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 			inputs_json.WithString(key, ToAws(token));
 		}
 	}
+
+	// The trait gate, scoped to the members this call actually passes. It also re-checks
+	// the op/output half Resolve already ran: this entry takes a caller-resolved op, so no
+	// path may serialize an operation whose reachable model traits are unimplemented.
+	CheckAwsSdkTraitGateForInputs(model, operation, inputs_json.View());
 
 	// Endpoint resolution: the model's endpoint ruleset when it ships one (driven by the
 	// region, the FIPS/dual-stack/path-style options, context parameters bound from the

@@ -30,6 +30,14 @@ AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string 
 Aws::Utils::Json::JsonValue NormalizeAwsSdkInputs(const AwsServiceModel &model, const AwsOperation &operation,
                                                   const Value &inputs);
 
+//! The trait gate, scoped to the members a call actually passes: operation-level tokens
+//! and the full output tree unconditionally, input-side tokens only for the members the
+//! normalized input tree contains (recursively - an absent member has no wire effect, so
+//! its traits cannot make the request non-conformant). Run after NormalizeAwsSdkInputs on
+//! every path that could serialize; throws like CheckAwsSdkTraitGate.
+void CheckAwsSdkTraitGateForInputs(const AwsServiceModel &model, const AwsOperation &operation,
+                                   Aws::Utils::Json::JsonView inputs);
+
 //! The DuckDB type a model shape maps to (structure->STRUCT, list->LIST, map->MAP, union->UNION,
 //! document->JSON, blob->BLOB, timestamp->TIMESTAMPTZ, enum->VARCHAR, ...). Recursive shapes
 //! degrade to JSON at the point of recursion.

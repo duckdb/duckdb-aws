@@ -71,6 +71,11 @@ struct AwsMember {
 	string context_param;
 	//! ec2 protocol: the form-key name ("" -> upper-first locationName, else the member name)
 	string query_name;
+	//! Trait-gate tokens this member REFERENCE carries ("member:..." syntax,
+	//! aws_sdk_trait_gate.cpp). Kept per member - not folded into the containing shape's
+	//! gate_tokens - so the input-scoped gate can skip the tokens of members a call does
+	//! not pass (an absent member has no wire effect).
+	vector<string> gate_tokens;
 };
 
 struct AwsShape {
@@ -130,8 +135,10 @@ struct AwsShape {
 	string map_key_xml_namespace_prefix;
 	string map_value_xml_namespace;
 	string map_value_xml_namespace_prefix;
-	//! Trait-gate tokens: every C2J key this shape (and its immediate member entries) carries
-	//! beyond the structural skeleton, in the gate's token syntax (aws_sdk_trait_gate.cpp).
+	//! Trait-gate tokens: every C2J key this shape carries beyond the structural skeleton,
+	//! plus the member tokens of a list's member / a map's key/value reference, in the
+	//! gate's token syntax (aws_sdk_trait_gate.cpp). A STRUCTURE member's own tokens live
+	//! on AwsMember::gate_tokens instead, so the input-scoped gate can skip absent members.
 	//! The gate walks an operation's shapes and refuses anything not in the implemented set.
 	vector<string> gate_tokens;
 };
@@ -256,6 +263,12 @@ const vector<string> &AwsSdkImplementedTraits();
 //! shape and member tokens of the input/output shape trees), sorted and de-duplicated.
 vector<string> AwsSdkCollectOpTraits(const AwsServiceModel &model, const AwsOperation &operation);
 //! Throws NotImplementedException naming the operation and every unimplemented trait.
+//! This is the whole-shape gate (inputs unknown): the full input tree is walked as if
+//! every member were passed. Use it when the inputs are not available.
 void CheckAwsSdkTraitGate(const AwsServiceModel &model, const AwsOperation &operation);
+//! The unconditional part only: operation-level tokens plus the full OUTPUT tree
+//! (responses arrive whole). Input-side tokens are checked where the inputs are known -
+//! CheckAwsSdkTraitGateForInputs (aws_sdk_interpreter.hpp), run on every Execute.
+void CheckAwsSdkTraitGateUnconditional(const AwsServiceModel &model, const AwsOperation &operation);
 
 } // namespace duckdb

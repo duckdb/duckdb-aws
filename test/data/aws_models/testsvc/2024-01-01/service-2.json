@@ -185,6 +185,19 @@
    "output": {
     "shape": "ThingResponse"
    }
+  },
+  "GatedMemberThing": {
+   "name": "GatedMemberThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/gated-member-things"
+   },
+   "input": {
+    "shape": "GatedMemberThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
   }
  },
  "shapes": {
@@ -443,6 +456,58 @@
   },
   "Timestamp": {
    "type": "timestamp"
+  },
+  "GatedMemberThingRequest": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    },
+    "gatedHeader": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "x-gated-header",
+     "notImplementedTrait": true
+    },
+    "gatedQuery": {
+     "shape": "String",
+     "location": "querystring",
+     "locationName": "gated",
+     "notImplementedTrait": true
+    },
+    "gatedBody": {
+     "shape": "GatedPayloadShape"
+    },
+    "rules": {
+     "shape": "GatedRuleList"
+    }
+   }
+  },
+  "GatedPayloadShape": {
+   "type": "structure",
+   "notImplementedShapeTrait": true,
+   "members": {
+    "inner": {
+     "shape": "String"
+    }
+   }
+  },
+  "GatedRuleList": {
+   "type": "list",
+   "member": {
+    "shape": "GatedRule"
+   }
+  },
+  "GatedRule": {
+   "type": "structure",
+   "members": {
+    "status": {
+     "shape": "String"
+    },
+    "deep": {
+     "shape": "GatedPayloadShape"
+    }
+   }
   },
   "QueryThingRequest": {
    "type": "structure",

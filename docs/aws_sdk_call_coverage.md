@@ -64,7 +64,11 @@ numbers.
 Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
 trait gate refused the operation up front (bind time, dry_run included) because its model
 uses a trait the interpreter does not implement; nothing non-conformant can reach the
-wire. **EXCLUDED** - neither side applies: botocore itself cannot build the request from a
+wire. Since round 11 the gate's INPUT half is scoped to the members a call actually
+passes (an absent member has no wire effect; op-level and output-side traits still gate
+unconditionally) - the sweep's generated inputs fill every member, so its GATED counts
+are unchanged by the scoping, and `make conformance-scoped` byte-compares the
+omitted-member requests against botocore. **EXCLUDED** - neither side applies: botocore itself cannot build the request from a
 generated input (ARN-shaped parameters fed `x1`, bearer-token-only services, required
 recursion beyond the generator's cap) or the operation is a named exclusion (request event
 streams). **FAIL** - a real conformance difference; the green condition is FAIL = 0.
@@ -94,7 +98,7 @@ with the harness's fake credentials (see "Structural blind spots" below).
 
 | layer | result |
 |---|---|
-| official protocol vectors (input + output, 6 protocols) | 620 pass / **0 fail** / 34 gated / 78 on botocore's own ignore list (round 8: 583 / 71 gated; round 9's rest-xml work un-gated 37 cases, all passing - the remaining 34 are flattened XML maps, XML unixTimestamp responses and request event streams) |
+| official protocol vectors (input + output, 6 protocols) | 621 pass / **0 fail** / 33 gated / 78 on botocore's own ignore list (round 8: 583 / 71 gated; round 9's rest-xml work un-gated 37 cases; round 11's input-scoped gate admits one more - a case whose gating trait sits on a member its params omit - the remaining 33 are flattened XML maps, XML unixTimestamp responses and request event streams) |
 | rest-xml fixed-input oracle (`make conformance-restxml`: the three Grantee kinds + x-amz-grant headers byte-compared against botocore's serializer, a mixed-grantee GetBucketAcl fixture against its parser) | **11 / 11 match** |
 | repo-local protocol vectors (`test/aws_sdk_call_vectors`: sparse nulls json/rest-json/cbor both directions, CBOR timestamps past 2^63) | **14 / 14 pass** |
 | smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass**, URL **and** signing properties: the 811 cases with `authSchemes` expectations assert signingName / signingRegion / disableDoubleEncoding (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |

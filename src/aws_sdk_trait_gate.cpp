@@ -36,6 +36,7 @@
 #include "duckdb/common/string_util.hpp"
 
 #include <algorithm>
+#include <aws/core/utils/json/JsonSerializer.h>
 
 namespace duckdb {
 
@@ -232,11 +233,129 @@ void WalkShapeTree(const AwsServiceModel &model, const string &shape_name, const
 		tokens.insert(direction + token);
 	}
 	for (auto &member : shape.members) {
+		for (auto &token : member.gate_tokens) {
+			tokens.insert(direction + token);
+		}
 		WalkShapeTree(model, member.shape, direction, tokens, visited);
 	}
 	WalkShapeTree(model, shape.list_member_shape, direction, tokens, visited);
 	WalkShapeTree(model, shape.map_key_shape, direction, tokens, visited);
 	WalkShapeTree(model, shape.map_value_shape, direction, tokens, visited);
+}
+
+//! The input tree restricted to what the call actually passes: tokens of a shape count
+//! when the walk REACHES it, member tokens (and the member's subtree) only when the
+//! normalized inputs carry that member. The walk is guided by the input VALUE, which is
+//! finite and acyclic, so no visited set is needed - a recursive shape is walked only as
+//! deep as the data goes. An absent member has no wire effect: no serializer emits a
+//! header, query parameter, uri label or body node for a member the canonical input tree
+//! does not contain, so its traits cannot make the request non-conformant.
+void WalkInputTreeScoped(const AwsServiceModel &model, const string &shape_name, Aws::Utils::Json::JsonView node,
+                         set<string> &tokens) {
+	if (shape_name.empty()) {
+		return;
+	}
+	auto it = model.shapes.find(shape_name);
+	if (it == model.shapes.end()) {
+		return;
+	}
+	auto &shape = it->second;
+	for (auto &token : shape.gate_tokens) {
+		tokens.insert("in:" + token);
+	}
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE:
+		if (!node.IsObject()) {
+			return;
+		}
+		for (auto &member : shape.members) {
+			Aws::String key(member.name.data(), member.name.size());
+			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
+				continue;
+			}
+			for (auto &token : member.gate_tokens) {
+				tokens.insert("in:" + token);
+			}
+			WalkInputTreeScoped(model, member.shape, node.GetObject(key), tokens);
+		}
+		return;
+	case AwsShapeType::LIST: {
+		if (!node.IsListType()) {
+			return;
+		}
+		auto array = node.AsArray();
+		for (size_t i = 0; i < array.GetLength(); i++) {
+			if (!array[i].IsNull()) {
+				WalkInputTreeScoped(model, shape.list_member_shape, array[i], tokens);
+			}
+		}
+		return;
+	}
+	case AwsShapeType::MAP: {
+		if (!node.IsObject()) {
+			return;
+		}
+		bool first = true;
+		for (const auto &entry : node.GetAllObjects()) {
+			if (first) {
+				// Map keys are strings on every wire; their shape's own tokens (enum, ...)
+				// count once when any entry exists.
+				WalkInputTreeScoped(model, shape.map_key_shape, Aws::Utils::Json::JsonView(), tokens);
+				first = false;
+			}
+			if (!entry.second.IsNull()) {
+				WalkInputTreeScoped(model, shape.map_value_shape, entry.second, tokens);
+			}
+		}
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+//! The tokens every call carries regardless of its inputs: operation-level tokens plus
+//! the full output tree (responses arrive whole; the caller does not choose their members).
+void CollectUnconditionalTokens(const AwsServiceModel &model, const AwsOperation &operation, set<string> &tokens) {
+	for (auto &token : operation.gate_tokens) {
+		tokens.insert(token);
+	}
+	set<string> visited;
+	WalkShapeTree(model, operation.output_shape, "out:", tokens, visited);
+}
+
+[[noreturn]] void ThrowUnimplementedTraits(const AwsServiceModel &model, const AwsOperation &operation,
+                                           const vector<string> &unimplemented) {
+	// The S3 data plane is deliberately out of scope: object bodies are streaming blobs
+	// (GetObject, PutObject, ...), and DuckDB already streams them through httpfs. Say so
+	// - the trait name stays in the message, and so does the exact "does not implement
+	// yet" phrase the conformance harness classifies GATED by.
+	string httpfs_hint;
+	if (model.service_name == "s3") {
+		for (auto &token : unimplemented) {
+			if (StringUtil::Contains(token, ":streaming")) {
+				httpfs_hint = ". S3 object bodies stream through httpfs instead: read them with "
+				              "read_parquet/read_csv/read_text on s3:// paths and write them with "
+				              "COPY TO 's3://...'; aws_sdk_call covers the S3 control plane";
+				break;
+			}
+		}
+	}
+	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet%s",
+	                              operation.name, unimplemented.size() == 1 ? "" : "s",
+	                              StringUtil::Join(unimplemented, "', '"), httpfs_hint);
+}
+
+void CheckTokens(const AwsServiceModel &model, const AwsOperation &operation, const set<string> &tokens) {
+	vector<string> unimplemented;
+	for (auto &token : tokens) {
+		if (!TraitImplemented(token, model.protocol)) {
+			unimplemented.push_back(token);
+		}
+	}
+	if (!unimplemented.empty()) {
+		ThrowUnimplementedTraits(model, operation, unimplemented);
+	}
 }
 
 } // namespace
@@ -267,33 +386,25 @@ vector<string> AwsSdkCollectOpTraits(const AwsServiceModel &model, const AwsOper
 }
 
 void CheckAwsSdkTraitGate(const AwsServiceModel &model, const AwsOperation &operation) {
-	vector<string> unimplemented;
-	for (auto &token : AwsSdkCollectOpTraits(model, operation)) {
-		if (!TraitImplemented(token, model.protocol)) {
-			unimplemented.push_back(token);
-		}
-	}
-	if (unimplemented.empty()) {
-		return;
-	}
-	// The S3 data plane is deliberately out of scope: object bodies are streaming blobs
-	// (GetObject, PutObject, UploadPart, ...), and DuckDB already streams them through
-	// httpfs. Say so - the trait name stays in the message, and so does the exact
-	// "does not implement yet" phrase the conformance harness classifies GATED by.
-	string httpfs_hint;
-	if (model.service_name == "s3") {
-		for (auto &token : unimplemented) {
-			if (StringUtil::Contains(token, ":streaming")) {
-				httpfs_hint = ". S3 object bodies stream through httpfs instead: read them with "
-				              "read_parquet/read_csv/read_text on s3:// paths and write them with "
-				              "COPY TO 's3://...'; aws_sdk_call covers the S3 control plane";
-				break;
-			}
-		}
-	}
-	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet%s",
-	                              operation.name, unimplemented.size() == 1 ? "" : "s",
-	                              StringUtil::Join(unimplemented, "', '"), httpfs_hint);
+	set<string> tokens;
+	CollectUnconditionalTokens(model, operation, tokens);
+	set<string> visited;
+	WalkShapeTree(model, operation.input_shape, "in:", tokens, visited);
+	CheckTokens(model, operation, tokens);
+}
+
+void CheckAwsSdkTraitGateUnconditional(const AwsServiceModel &model, const AwsOperation &operation) {
+	set<string> tokens;
+	CollectUnconditionalTokens(model, operation, tokens);
+	CheckTokens(model, operation, tokens);
+}
+
+void CheckAwsSdkTraitGateForInputs(const AwsServiceModel &model, const AwsOperation &operation,
+                                   Aws::Utils::Json::JsonView inputs) {
+	set<string> tokens;
+	CollectUnconditionalTokens(model, operation, tokens);
+	WalkInputTreeScoped(model, operation.input_shape, inputs, tokens);
+	CheckTokens(model, operation, tokens);
 }
 
 } // namespace duckdb

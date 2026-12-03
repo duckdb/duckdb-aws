@@ -78,7 +78,11 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	auto &operation = *result->op.operation;
 
 	auto inputs_value = NamedParam(input, "inputs");
-	result->inputs_json = FromAws(NormalizeAwsSdkInputs(model, operation, inputs_value).View().WriteCompact());
+	auto inputs_json = NormalizeAwsSdkInputs(model, operation, inputs_value);
+	// The input half of the trait gate, scoped to the members this call passes - at bind
+	// time, dry_run included (Resolve ran the op/output half; Execute re-checks both).
+	CheckAwsSdkTraitGateForInputs(model, operation, inputs_json.View());
+	result->inputs_json = FromAws(inputs_json.View().WriteCompact());
 
 	auto output_value = NamedParam(input, "output_format");
 	string output_mode = "columns";
