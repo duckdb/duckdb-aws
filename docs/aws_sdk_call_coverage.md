@@ -1,4 +1,4 @@
-# aws_sdk_call conformance coverage (rounds 9 + 10 merged: rest-xml completed, bounded streaming blobs)
+# aws_sdk_call conformance coverage (round 11, on rounds 9 + 10 merged)
 
 The interpreter measured against botocore as the oracle: for every operation of every
 service in a botocore `data` checkout (botocore 1.44.17 @ 68dc87f, 2026-12-01; 488
@@ -61,6 +61,22 @@ numbers.
 
 **Merged (rounds 9 + 10 together):** **20,122 PASS / 459 GATED / 114 EXCLUDED / 0 FAIL** (full 455-service re-run). rest-xml is at 461 PASS / 1 GATED (one s3control PATCH) - round 9's XML traits and round 10's bounded blobs together leave nothing else gated there; what remains overall is PATCH (424), required endpoint discovery (32) and three one-off traits.
 
+**Round 11 closed a batch of behaviour gaps** on top of that (all offline-tested; the sweep
+re-ran IDENTICAL at 20,122 / 459 / 114 / 0, since its generated inputs fill every member
+and it parses no responses): the **input half of the trait gate is scoped to the members a
+call passes** (op-level and output traits stay unconditional; `make conformance-scoped`
+proves omitted members leave the request byte-identical to botocore's); **multi-result-key
+paginators** (cloudwatch ListMetrics, kinesis ListStreams with `more_results`) unnest the
+primary key and carry the others as per-page columns, and operations **without** a
+modelled paginator paginate **by convention** (NextToken/MaxResults style; botocore has no
+such fallback - opt out with `paginate := false`); S3 **301 region redirects** retry once in
+`x-amz-bucket-region` like botocore's S3RegionRedirector; `s3 get-bucket-location` parses
+its payload-root scalar (and maps the empty us-east-1 form); **dry_run keeps the real output
+columns** (NULL) so recipe chains bind; `options.empty_status`; and the `aws.system-table`
+recipe enables the **Glue catalog export and Athena** families through the interpreter. The
+s3tables signing path (the system-tables listing functions) is pinned by three layers - the
+stub now verifies SigV4 on every s3tables request (testing doc, layer 4).
+
 Verdicts: **PASS** - byte-conformant with the request botocore sends. **GATED** - the
 trait gate refused the operation up front (bind time, dry_run included) because its model
 uses a trait the interpreter does not implement; nothing non-conformant can reach the
@@ -98,15 +114,16 @@ with the harness's fake credentials (see "Structural blind spots" below).
 
 | layer | result |
 |---|---|
-| official protocol vectors (input + output, 6 protocols) | 621 pass / **0 fail** / 33 gated / 78 on botocore's own ignore list (round 8: 583 / 71 gated; round 9's rest-xml work un-gated 37 cases; round 11's input-scoped gate admits one more - a case whose gating trait sits on a member its params omit - the remaining 33 are flattened XML maps, XML unixTimestamp responses and request event streams) |
+| official protocol vectors (input + output, 6 protocols) | 621 pass / **0 fail** / 33 gated / 78 on botocore's own ignore list (round 8: 583 / 71 gated; round 9's rest-xml work un-gated 37 cases; round 11's input-scoped gate admits one more - a case whose gating trait sits on a member its params omit; round 10 alone left them unchanged, the official suites carry zero streaming cases - the remaining 33 are flattened XML maps, XML unixTimestamp responses and request event streams) |
 | rest-xml fixed-input oracle (`make conformance-restxml`: the three Grantee kinds + x-amz-grant headers byte-compared against botocore's serializer, a mixed-grantee GetBucketAcl fixture against its parser) | **11 / 11 match** |
 | repo-local protocol vectors (`test/aws_sdk_call_vectors`: sparse nulls json/rest-json/cbor both directions, CBOR timestamps past 2^63) | **14 / 14 pass** |
 | smithy endpoint-rules vectors (aws-sdk-js-v3 corpus) | **11,942 / 11,942 pass**, URL **and** signing properties: the 811 cases with `authSchemes` expectations assert signingName / signingRegion / disableDoubleEncoding (2,933 skipped structurally: operationInputs-style cases, services without a botocore model) |
-| SigV4 signature parity vs botocore's signer (`make conformance-sigv4`) | **14 / 14** Authorization headers byte-identical, incl. an UNSIGNED-PAYLOAD streaming case |
+| SigV4 signature parity vs botocore's signer (`make conformance-sigv4`) | **16 / 16** Authorization headers byte-identical, incl. an UNSIGNED-PAYLOAD streaming case and (round 11) the s3tables ListNamespaces / GetTableMetadataLocation listing path |
+| scoped-inputs oracle (`make conformance-scoped`: requests that OMIT optional members - PutObject without Body, a lifecycle rule without tags, UpdateFunctionCode without ZipFile - byte-compared against botocore) | **5 / 5 match** |
 | event-stream decoder, crafted + fuzzed frames under ASAN | 13 crafted CRC-valid malformed frames pinned in SQL; 5,013 frames ASAN-clean (round 5's decoder: heap-buffer-overflow READ 65535) |
-| offline stub tests (responses, pagination, retries, event streams, bounded blobs, checksum validation, max_body_size) | 91 + 81 + 63 assertions green |
-| moto server-mode integration (one op per protocol, error rows, the put/get round trip with tags + metadata + checksums + Range) | 39 assertions green |
-| offline unit suite | 24 cases green |
+| offline stub tests (responses, pagination incl. multi-result-key / more_results / convention, retries, S3 301 redirect, event streams, bounded blobs, checksum validation, max_body_size; the stub VERIFIES SigV4 on every s3tables request) | 133 + 87 + 63 assertions green |
+| moto server-mode integration (one op per protocol, error rows, the put/get round trip with tags + metadata + checksums + Range) | 40 assertions green, on a FRESH server |
+| offline unit suite | 912 assertions / 25 cases green |
 
 ## Structural blind spots (why green is not the whole story)
 
