@@ -306,6 +306,19 @@ class Handler(BaseHTTPRequestHandler):
 <RequestId>req-s3-err</RequestId></Error>""")
 
     def _do_s3(self, bucket, q):
+        if bucket == "redirect-bucket":
+            # In "another region": 301 + x-amz-bucket-region until the request is SIGNED
+            # for eu-central-1, then served normally - pins the one-retry region redirect
+            # re-signs for the right region (the 301 body is empty, like a HEAD's).
+            match = SIGV4_AUTH_RE.match(self.headers.get("authorization") or "")
+            if (match.group(3) if match else "") != "eu-central-1":
+                self._send_xml(301, "", {"x-amz-bucket-region": "eu-central-1"})
+                return
+        if bucket == "relocated-opaque":
+            # Always 301, whatever the signing region: the single retry must give up and
+            # surface the region in the message instead of looping.
+            self._send_xml(301, "", {"x-amz-bucket-region": "ap-south-1"})
+            return
         if self.command == "HEAD":
             if bucket == "no-such-bucket":
                 # HEAD errors travel body-less; only the status arrives.

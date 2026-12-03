@@ -121,6 +121,26 @@ FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'untagged-bucket'}
 ----
 NoSuchTagSet	req-xml
 
+# The S3 301 region redirect (botocore's S3RegionRedirector): the stub 301s with
+# x-amz-bucket-region until the request is SIGNED for eu-central-1 - the one retry must
+# re-resolve and re-sign for that region, then the call succeeds transparently.
+query III
+SELECT call_status.ok, call_status.http_status, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	200	2
+
+# A bucket that 301s WHATEVER region signs (the stub's relocated-opaque): exactly one
+# retry, then the row keeps the 301 and the message surfaces the region instead of the
+# former bare HTTP301 with no message.
+query III
+SELECT call_status.ok, call_status.code, call_status.message LIKE '%ap-south-1%'
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'relocated-opaque'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+false	HTTP301	true
+
 # ListObjectVersions: FLATTENED Version/DeleteMarker lists; its dual-token paginator is not
 # modelled, so one call is one page, markers and IsTruncated exposed for the caller's loop.
 query IIII

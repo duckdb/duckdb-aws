@@ -220,9 +220,43 @@ AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, cons
 	}
 
 	string previous_token;
+	auto effective_region = region;
+	bool region_redirected = false;
 	for (idx_t page = 0; page < MAX_PAGES; page++) {
-		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, region, endpoint, credentials,
-		                              &resolved);
+		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
+		                              credentials, &resolved);
+		if (!call.status.ok && model.service_name == "s3" && call.status.http_status == 301) {
+			// S3 answers 301 with the bucket's real region in x-amz-bucket-region when a
+			// per-bucket request is signed for the wrong region. Retry ONCE in that region
+			// (botocore's S3RegionRedirector: re-resolve the endpoint, re-sign); when not
+			// retried, surface the region in the message - the row used to read bare
+			// HTTP301 with nothing actionable in it.
+			auto hint = call.response_headers.find("x-amz-bucket-region");
+			auto bucket_region = hint == call.response_headers.end() ? string() : hint->second;
+			if (!bucket_region.empty() && bucket_region != effective_region && !region_redirected) {
+				region_redirected = true;
+				effective_region = bucket_region;
+				resolved = ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region,
+				                                   endpoint_override);
+				endpoint = resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, effective_region);
+				call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
+				                         credentials, &resolved);
+				auto retry_hint = call.response_headers.find("x-amz-bucket-region");
+				bucket_region =
+				    retry_hint == call.response_headers.end() ? string() : retry_hint->second;
+			}
+			if (!call.status.ok && call.status.http_status == 301 && !bucket_region.empty() &&
+			    call.status.error_message.empty()) {
+				call.status.error_message =
+				    bucket_region == effective_region
+				        ? StringUtil::Format("S3 answered 301 with x-amz-bucket-region '%s' even though the request "
+				                             "was signed for that region",
+				                             bucket_region)
+				        : StringUtil::Format(
+				              "the bucket is in region '%s' (x-amz-bucket-region); the request was signed for '%s'",
+				              bucket_region, effective_region);
+			}
+		}
 		result.status = call.status;
 		result.response_headers = call.response_headers;
 		if (!call.status.ok) {
