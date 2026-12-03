@@ -1447,11 +1447,16 @@ static int64_t ParseDurationMs(const string &text, const char *what) {
 		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
 	}
 	double number;
+	size_t consumed = 0;
 	try {
 		// The digit/dot scan admits strings stod rejects ('.') or overflows on; both must
 		// surface as the same clean input error, not a raw std exception out of bind.
-		number = std::stod(text.substr(0, pos));
+		number = std::stod(text.substr(0, pos), &consumed);
 	} catch (std::exception &) {
+		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
+	}
+	if (consumed != pos) {
+		// stod parses the longest valid prefix; '1.2.3' must not pass as 1.2.
 		throw InvalidInputException("invalid %s '%s': expected a number with an optional ms/s/m suffix", what, text);
 	}
 	auto to_ms = [&](double factor) {
@@ -1481,12 +1486,18 @@ static idx_t ParseSizeBytes(const string &text, const char *what) {
 		pos++;
 	}
 	double number;
+	size_t consumed = 0;
 	try {
 		if (pos == 0) {
 			throw std::invalid_argument(text);
 		}
-		number = std::stod(text.substr(0, pos));
+		number = std::stod(text.substr(0, pos), &consumed);
 	} catch (std::exception &) {
+		throw InvalidInputException("invalid %s '%s': expected a byte count with an optional KiB/MiB/GiB suffix", what,
+		                            text);
+	}
+	if (consumed != pos) {
+		// stod parses the longest valid prefix; '1.2.3MiB' must not pass as 1.2 MiB.
 		throw InvalidInputException("invalid %s '%s': expected a byte count with an optional KiB/MiB/GiB suffix", what,
 		                            text);
 	}
