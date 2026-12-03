@@ -184,12 +184,18 @@ FROM aws_sdk_call('s3 head-object', inputs := {Bucket: 'moto-bucket', Key: 'roun
 true	19	text/plain	data
 
 # An empty marker object: absent Body = an empty body, and it reads back empty.
-query II
-SELECT call_status.ok,
-       (SELECT octet_length(Body) FROM aws_sdk_call('s3 get-object',
-            inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
-            options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'}))
+# Two statements on purpose: a scalar subquery of the put would be evaluated as its
+# own pipeline BEFORE the outer table function, i.e. the get would run first.
+query I
+SELECT call_status.ok
 FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
                   options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
 ----
-true	0
+true
+
+query I
+SELECT octet_length(Body)
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+0
