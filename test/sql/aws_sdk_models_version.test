@@ -6,6 +6,8 @@ require no_extension_autoloading "EXPECTED: aws_sdk_models_version is not in the
 
 require aws
 
+require httpfs
+
 require json
 
 # Provenance and generated_service_count are properties of the checked-in generated sources
@@ -24,6 +26,14 @@ SELECT v.service_count BETWEEN 1 AND v.generated_service_count
 FROM (SELECT aws_sdk_models_version() AS v);
 ----
 true
+
+# The dry_run below signs its request; give it fixed credentials and a region so the test
+# is independent of the host's credential chain and environment (nothing is sent).
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET models_version_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
 
 # The baked set resolves without any aws_sdk_models_path: a service far outside the old
 # six-service allowlist binds from the baked models alone (dry_run, nothing sent). The

@@ -2,13 +2,10 @@
 # description: the typed s3tables_* functions against the local stub server
 # group: [env]
 
-#              Historically this ran every function BOTH ways — aws_use_model_interpreter
-#              off (the aws-sdk-cpp client) and on (the interpreter) — and diffed the full
-#              results, which is how the round-4 re-pointing was proven. Since round 4 the
-#              interpreter is the only path and the setting is a deprecated no-op, so both
-#              legs below exercise the same code; the structure is kept because the
-#              cross-leg diffs still pin that repeated runs are deterministic, and because
-#              it documents what was compared. The functions reach the stub through
+#              Every function runs twice and the two legs are diffed, pinning that repeated
+#              runs are deterministic (this structure once compared the aws-sdk-cpp client
+#              against the interpreter; the interpreter is the only path now). The functions
+#              reach the stub through
 #              AWS_ENDPOINT_URL_S3TABLES. Start the stub and set the env: see
 #              scripts/aws_sdk_call_test/README.md.
 #
@@ -42,10 +39,7 @@ CREATE SECRET stub_secret (
     REGION 'us-east-1'
 );
 
-# ---- first leg (the deprecated setting is accepted and ignored) ----
-
-statement ok
-SET GLOBAL aws_use_model_interpreter=false;
+# ---- first leg ----
 
 statement ok
 CREATE TABLE sdk_buckets AS FROM s3tables_table_buckets('us-east-1');
@@ -83,9 +77,6 @@ FROM s3tables_get_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/m
 S3 Tables GetTableBucket failed: NotFoundException
 
 # ---- second leg ----
-
-statement ok
-SET GLOBAL aws_use_model_interpreter=true;
 
 statement ok
 CREATE TABLE i_buckets AS FROM s3tables_table_buckets('us-east-1');
@@ -184,9 +175,6 @@ query I
 SELECT status || '/' || sealed FROM i_delete;
 ----
 deleted/true
-
-statement ok
-RESET GLOBAL aws_use_model_interpreter;
 
 # ---- the models_path override of a BAKED service is loud (the r3 review's finding) ----
 

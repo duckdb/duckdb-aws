@@ -72,8 +72,8 @@ struct Redshift {
 
 struct RedshiftServerless {
 	//! Resolve a workgroup or namespace ARN resource ID to the single workgroup endpoint that serves it.
-	//! The context picks the call path (aws_use_model_interpreter) and anchors the interpreter's model
-	//! resolution; the AWS identity stays the caller-resolved `provider`.
+	//! The context anchors the interpreter's model resolution; the AWS identity stays the caller-resolved
+	//! `provider`.
 	static RedshiftTargetInfo ResolveTarget(ClientContext &context,
 	                                        const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                        const string &account_id, RedshiftTargetType target_type,

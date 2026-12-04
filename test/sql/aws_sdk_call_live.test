@@ -86,8 +86,7 @@ FROM aws_sdk_call('s3tables get-table-bucket',
 ----
 NotFoundException
 
-# ---- the typed functions, live (aws_use_model_interpreter is a deprecated no-op; the
-# interpreter is the only path since round 4) ----
+# ---- the typed functions, live; run twice to pin that repeated runs are deterministic ----
 
 statement ok
 CREATE TABLE live_sdk_buckets AS FROM s3tables_table_buckets('{AWS_S3TABLES_REGION}');
@@ -99,9 +98,6 @@ statement ok
 CREATE TABLE live_sdk_tables AS FROM s3tables_tables('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
 
 statement ok
-SET GLOBAL aws_use_model_interpreter=true;
-
-statement ok
 CREATE TABLE live_i_buckets AS FROM s3tables_table_buckets('{AWS_S3TABLES_REGION}');
 
 statement ok
@@ -109,9 +105,6 @@ CREATE TABLE live_i_ns AS FROM s3tables_namespaces('{AWS_S3TABLES_TABLE_BUCKET_A
 
 statement ok
 CREATE TABLE live_i_tables AS FROM s3tables_tables('{AWS_S3TABLES_TABLE_BUCKET_ARN}');
-
-statement ok
-RESET GLOBAL aws_use_model_interpreter;
 
 query I
 SELECT count(*) FROM ((FROM live_sdk_buckets EXCEPT FROM live_i_buckets)
