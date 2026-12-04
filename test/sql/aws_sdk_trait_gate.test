@@ -20,9 +20,10 @@ set ignore_error_messages __never_matched__
 statement ok
 SET allow_persistent_secrets=false;
 
-# Signing needs credentials for the dry_run cases; nothing is sent.
+# Signing needs credentials and a region for the dry_run cases; nothing is sent. The region
+# lives on the secret so the test does not depend on AWS_REGION in the environment.
 statement ok
-CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY');
+CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
 
 #===----------------------------------------------------------------------===#
 # The implemented-trait table, pinned verbatim
