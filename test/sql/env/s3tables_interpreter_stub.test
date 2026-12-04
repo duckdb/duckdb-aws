@@ -1,0 +1,214 @@
+# name: test/sql/env/s3tables_interpreter_stub.test
+# description: the typed s3tables_* functions against the local stub server
+# group: [env]
+
+#              Every function runs twice and the two legs are diffed, pinning that repeated
+#              runs are deterministic (this structure once compared the aws-sdk-cpp client
+#              against the interpreter; the interpreter is the only path now). The functions
+#              reach the stub through
+#              AWS_ENDPOINT_URL_S3TABLES. Start the stub and set the env: see
+#              scripts/aws_sdk_call_test/README.md.
+#
+#              The stub VERIFIES the SigV4 signature of every s3tables request against the
+#              fixture credentials (403 InvalidSignatureException on mismatch), so every
+#              `statement ok` below also pins that the signed canonical path - including
+#              the percent-encoded bucket-ARN uri label of ListNamespaces and
+#              GetTableMetadataLocation, which aws_system_tables()/aws_system_table()
+#              ride on - matches what AWS would recompute.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require-env AWS_ENDPOINT_URL_S3TABLES
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# ---- first leg ----
+
+statement ok
+CREATE TABLE sdk_buckets AS FROM s3tables_table_buckets('us-east-1');
+
+statement ok
+CREATE TABLE sdk_namespaces AS FROM s3tables_namespaces('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE sdk_tables AS FROM s3tables_tables('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE sdk_tables_ns AS FROM s3tables_tables('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', 'ns1');
+
+statement ok
+CREATE TABLE sdk_get AS FROM s3tables_get_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE sdk_meta AS FROM s3tables_table_metadata_location('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', 'ns1', 't1');
+
+statement ok
+CREATE TABLE sdk_tags AS FROM s3tables_table_bucket_tags('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE sdk_create AS FROM s3tables_create_table_bucket('fresh', region := 'us-east-1');
+
+# cascade walks the whole surface: policy probe, seal, list namespaces/tables, delete
+# table/namespace, delete bucket, with the stub answering statelessly.
+statement ok
+CREATE TABLE sdk_delete AS FROM s3tables_delete_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', cascade := true);
+
+# The typed error shape: NotFoundException, S3 Tables prefix.
+statement error
+FROM s3tables_get_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/missing');
+----
+S3 Tables GetTableBucket failed: NotFoundException
+
+# ---- second leg ----
+
+statement ok
+CREATE TABLE i_buckets AS FROM s3tables_table_buckets('us-east-1');
+
+statement ok
+CREATE TABLE i_namespaces AS FROM s3tables_namespaces('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE i_tables AS FROM s3tables_tables('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE i_tables_ns AS FROM s3tables_tables('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', 'ns1');
+
+statement ok
+CREATE TABLE i_get AS FROM s3tables_get_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE i_meta AS FROM s3tables_table_metadata_location('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', 'ns1', 't1');
+
+statement ok
+CREATE TABLE i_tags AS FROM s3tables_table_bucket_tags('arn:aws:s3tables:us-east-1:123456789012:bucket/b0');
+
+statement ok
+CREATE TABLE i_create AS FROM s3tables_create_table_bucket('fresh', region := 'us-east-1');
+
+statement ok
+CREATE TABLE i_delete AS FROM s3tables_delete_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/b0', cascade := true);
+
+# Same error shape on the interpreter path.
+statement error
+FROM s3tables_get_table_bucket('arn:aws:s3tables:us-east-1:123456789012:bucket/missing');
+----
+S3 Tables GetTableBucket failed: NotFoundException
+
+# ---- the two paths must produce identical rows, function by function ----
+
+query II
+SELECT 'buckets', count(*) FROM ((FROM sdk_buckets EXCEPT FROM i_buckets) UNION ALL (FROM i_buckets EXCEPT FROM sdk_buckets));
+----
+buckets	0
+
+query II
+SELECT 'namespaces', count(*) FROM ((FROM sdk_namespaces EXCEPT FROM i_namespaces) UNION ALL (FROM i_namespaces EXCEPT FROM sdk_namespaces));
+----
+namespaces	0
+
+query II
+SELECT 'tables', count(*) FROM ((FROM sdk_tables EXCEPT FROM i_tables) UNION ALL (FROM i_tables EXCEPT FROM sdk_tables));
+----
+tables	0
+
+query II
+SELECT 'tables_ns', count(*) FROM ((FROM sdk_tables_ns EXCEPT FROM i_tables_ns) UNION ALL (FROM i_tables_ns EXCEPT FROM sdk_tables_ns));
+----
+tables_ns	0
+
+query II
+SELECT 'get', count(*) FROM ((FROM sdk_get EXCEPT FROM i_get) UNION ALL (FROM i_get EXCEPT FROM sdk_get));
+----
+get	0
+
+query II
+SELECT 'meta', count(*) FROM ((FROM sdk_meta EXCEPT FROM i_meta) UNION ALL (FROM i_meta EXCEPT FROM sdk_meta));
+----
+meta	0
+
+query II
+SELECT 'tags', count(*) FROM ((FROM sdk_tags EXCEPT FROM i_tags) UNION ALL (FROM i_tags EXCEPT FROM sdk_tags));
+----
+tags	0
+
+query II
+SELECT 'create', count(*) FROM ((FROM sdk_create EXCEPT FROM i_create) UNION ALL (FROM i_create EXCEPT FROM sdk_create));
+----
+create	0
+
+query II
+SELECT 'delete', count(*) FROM ((FROM sdk_delete EXCEPT FROM i_delete) UNION ALL (FROM i_delete EXCEPT FROM sdk_delete));
+----
+delete	0
+
+# And the rows themselves are the expected ones, not accidentally-equal empties.
+query III
+SELECT name, type, created_at FROM i_buckets ORDER BY name;
+----
+b0	customer	2023-11-14T22:13:20Z
+b1	customer	2023-11-14T22:13:21Z
+b2	customer	2023-11-14T22:13:22Z
+
+query II
+SELECT count(*), max(deleted_tables) FROM i_delete;
+----
+1	3
+
+query I
+SELECT status || '/' || sealed FROM i_delete;
+----
+deleted/true
+
+# ---- the models_path override of a BAKED service is loud (the r3 review's finding) ----
+
+# test/data/aws_models carries a trimmed s3tables model (ListTableBuckets only): with
+# aws_sdk_models_path pointing there, the typed functions resolve THAT model instead of
+# the baked one, and announce it with an aws.ModelInterpreter warning naming the directory.
+
+statement ok
+CALL enable_logging();
+
+statement ok
+SET GLOBAL aws_sdk_models_path='test/data/aws_models';
+
+statement ok
+CREATE TABLE override_buckets AS FROM s3tables_table_buckets('us-east-1');
+
+# The call worked off the override model...
+query I
+SELECT count(*) FROM override_buckets WHERE error IS NULL;
+----
+3
+
+# ... and said so. (WARNING passes the default logging threshold.)
+query II
+SELECT log_level, count(*) > 0
+FROM duckdb_logs
+WHERE message LIKE '%aws.ModelInterpreter%' AND message LIKE '%aws_sdk_models_path%'
+  AND message LIKE '%s3tables%'
+GROUP BY log_level;
+----
+WARNING	true
+
+statement ok
+RESET GLOBAL aws_sdk_models_path;
+
+statement ok
+CALL truncate_duckdb_logs();

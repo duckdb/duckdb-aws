@@ -1,5 +1,6 @@
 #include "utils/utils.hpp"
 #include "aws_default_secret_storage.hpp"
+#include "aws_sdk_models.hpp"
 
 #include "aws_client.hpp"
 
@@ -7,9 +8,12 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_helper.hpp"
+
+#include <aws/core/utils/DateTime.h>
 
 #include <cstdlib>
 
@@ -41,6 +45,45 @@ string RegionFromProfile(const string &profile_name) {
 }
 
 } // namespace
+
+void WarnOnUserModelOverride(ClientContext &context, const AwsServiceModel &model) {
+	if (model.source_path.empty()) {
+		return;
+	}
+	DUCKDB_LOG_WARNING(context,
+	                   "aws.ModelInterpreter: the typed %s functions are using the service model from "
+	                   "aws_sdk_models_path '%s' instead of the baked-in one",
+	                   model.service_name, model.source_path);
+}
+
+Value StructFieldByName(const Value &strct, const char *name) {
+	if (strct.IsNull()) {
+		return Value();
+	}
+	auto &type = strct.type();
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		if (StructType::GetChildName(type, i).GetIdentifierName() == name) {
+			return StructValue::GetChildren(strct)[i];
+		}
+	}
+	return Value();
+}
+
+string StructFieldString(const Value &strct, const char *name) {
+	auto value = StructFieldByName(strct, name);
+	return value.IsNull() ? string() : StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+}
+
+string StructFieldIsoTime(const Value &strct, const char *name) {
+	auto value = StructFieldByName(strct, name);
+	Aws::Utils::DateTime dt;
+	if (!value.IsNull()) {
+		auto micros = value.DefaultCastAs(LogicalType::TIMESTAMP_TZ).GetValue<timestamp_tz_t>().value;
+		dt = Aws::Utils::DateTime(static_cast<int64_t>(micros / 1000));
+	}
+	auto iso = dt.ToGmtString(Aws::Utils::DateFormat::ISO_8601);
+	return {iso.data(), iso.size()};
+}
 
 string ResolveAwsRegion(ClientContext &context, const string &explicit_region, const string &profile_name) {
 	if (!explicit_region.empty()) {

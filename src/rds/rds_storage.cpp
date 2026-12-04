@@ -127,7 +127,7 @@ unique_ptr<Catalog> RdsAttach(optional_ptr<StorageExtensionInfo> storage_info, C
 	}
 
 	auto provider = CredentialsProviderFromSecret(secret, "RDS");
-	auto instance = Rds::DescribeDBInstance(provider, instance_id, region);
+	auto instance = Rds::DescribeDBInstance(context, provider, instance_id, region);
 
 	// RDS runs engines DuckDB cannot speak to; only the Postgres ones have an extension to hand off
 	// to. MySQL/MariaDB instances would need the mysql extension, which does not take a connection

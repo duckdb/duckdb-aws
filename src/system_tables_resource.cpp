@@ -38,7 +38,9 @@ string MapLookup(const Value &map_value, const string &key) {
 	}
 	for (auto &entry : MapValue::GetChildren(map_value)) {
 		auto &kv = StructValue::GetChildren(entry);
-		if (!kv[0].IsNull() && StringValue::Get(kv[0]) == key) {
+		// Create params keep the user's casing (core's PEG parser preserves identifiers),
+		// so `(REGION 'x')` arrives with key REGION: compare case-insensitively.
+		if (!kv[0].IsNull() && StringUtil::CIEquals(StringValue::Get(kv[0]), key)) {
 			return kv[1].IsNull() ? string() : StringValue::Get(kv[1]);
 		}
 	}
@@ -103,10 +105,10 @@ void EmitRows(AdapterState &state, DataChunk &output) {
 	auto rows = state.result->Collection().GetRows();
 	for (idx_t i = 0; i < to_emit; i++) {
 		for (idx_t col = 0; col < output.ColumnCount(); col++) {
-			output.data[col].SetValue(i, rows.GetValue(col, state.cursor + i));
+			output.data[col].Append(rows.GetValue(col, state.cursor + i));
 		}
 	}
-	output.SetCardinality(to_emit);
+	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;
 }
 
@@ -162,13 +164,49 @@ void ListFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outp
 // Enables a family of system tables: `type` names the resource type the family is the inventory of
 // (see aws_system_table_families), `region` is required and names the one region it is enabled in,
 // and a family may need a scope, `bucket` for S3 Metadata. The handle is the family, its region and
-// scope. Only the S3 Metadata family can be enabled with the AWS SDK this extension links; the Glue
-// catalog export and Athena need PutDataCatalogExportConfiguration and CreateSystemTableConfiguration,
-// which arrived in aws-sdk-cpp after the version the vcpkg port pins.
+// scope. Three families can be enabled today: S3 Metadata (per general purpose bucket, via the
+// typed s3_*_bucket_metadata_configuration functions), the Glue catalog export (per account and
+// region, glue PutDataCatalogExportConfiguration with per-asset Assets/Lineage/DataQuality
+// toggles) and Athena (per account and region, athena CreateSystemTableConfiguration, whose
+// TableName accepts only ALL). Glue and Athena go through the model-driven interpreter's variant
+// scalar by NAME (aws_sdk_call_variant), which keeps them mockable in tests like the s3_* calls.
 //===--------------------------------------------------------------------===//
 
 const char *S3_METADATA_FAMILY = "s3-metadata";
 const char *S3_BUCKET_TYPE = "aws.s3.bucket";
+const char *GLUE_FAMILY = "glue-catalog-export";
+const char *GLUE_TYPE = "aws.glue";
+const char *ATHENA_FAMILY = "athena-system-tables";
+const char *ATHENA_TYPE = "aws.athena";
+
+//! The glue export's per-asset members, in the model's spelling.
+const char *const GLUE_ASSETS[] = {"Assets", "Lineage", "DataQuality"};
+
+//! The `options` literal of an aws_sdk_call_variant call made by a recipe: pinned region,
+//! service errors raised (the recipe has no row channel to report them in).
+string CallOptionsLiteral(const string &region, const string &secret) {
+	string result = "{region: " + Value(region).ToSQLString() + ", on_error: 'raise'";
+	if (!secret.empty()) {
+		result += ", secret: " + Value(secret).ToSQLString();
+	}
+	return result + "}";
+}
+
+//! The create param of an asset toggle ('ASSETS false' turns one off; default on).
+bool AssetEnabled(const Value &params, const char *key) {
+	auto value = StringUtil::Lower(MapLookup(params, key));
+	return value != "false" && value != "0" && value != "off" && value != "disabled";
+}
+
+//! The glue per-asset input literal: {Assets: {S3TablesExport: 'ENABLED'}, ...} for the
+//! named assets. `state` is ENABLED (create) or DISABLED (destroy).
+string GlueExportInputs(const vector<string> &assets, const char *state) {
+	vector<string> entries;
+	for (auto &asset : assets) {
+		entries.push_back(asset + ": {S3TablesExport: '" + state + "'}");
+	}
+	return "{" + StringUtil::Join(entries, ", ") + "}";
+}
 
 unique_ptr<FunctionData> CreateBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
                                     vector<Identifier> &names) {
@@ -179,13 +217,15 @@ unique_ptr<FunctionData> CreateBind(ClientContext &, TableFunctionBindInput &inp
 	return std::move(result);
 }
 
-Value FamilyHandle(const string &family, const string &type, const string &region, const string &bucket,
-                   const string &secret) {
+Value FamilyHandle(const string &family, const string &type, const string &region, const string &secret,
+                   const vector<pair<string, string>> &extras = {}) {
 	vector<Value> keys {Value("family"), Value("type"), Value("region")};
 	vector<Value> values {Value(family), Value(type), Value(region)};
-	if (!bucket.empty()) {
-		keys.emplace_back("bucket");
-		values.emplace_back(bucket);
+	for (auto &extra : extras) {
+		if (!extra.second.empty()) {
+			keys.emplace_back(extra.first);
+			values.emplace_back(extra.second);
+		}
 	}
 	if (!secret.empty()) {
 		keys.emplace_back("secret");
@@ -213,6 +253,54 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		throw InvalidInputException(
 		    "aws.system-table create: REGION is required, system tables are enabled per region");
 	}
+	if (type == GLUE_TYPE) {
+		// The Glue catalog export, per account and region: one PutDataCatalogExportConfiguration
+		// with the chosen assets ENABLED ('ASSETS false' / 'LINEAGE false' / 'DATA_QUALITY false'
+		// opt single assets out). The handle records what was enabled, so destroy disables
+		// exactly that - the API has no delete, per-asset DISABLED is how the export turns off.
+		vector<string> assets;
+		for (auto asset : GLUE_ASSETS) {
+			auto param = StringUtil::Lower(asset) == "dataquality" ? "data_quality" : StringUtil::Lower(asset);
+			if (AssetEnabled(bind.input, param.c_str())) {
+				assets.emplace_back(asset);
+			}
+		}
+		if (assets.empty()) {
+			throw InvalidInputException("aws.system-table create: every asset of '%s' is turned off; enable at least "
+			                            "one of ASSETS, LINEAGE, DATA_QUALITY",
+			                            type);
+		}
+		auto sql = "SELECT (aws_sdk_call_variant('glue put-data-catalog-export-configuration', " +
+		           GlueExportInputs(assets, "ENABLED") + ", " + CallOptionsLiteral(region, secret) +
+		           ")).call_status.ok::BOOLEAN";
+		RunSQL(context, sql, "aws.system-table create");
+		output.data[0].Append(
+		    FamilyHandle(GLUE_FAMILY, type, region, secret, {{"assets", StringUtil::Join(assets, ",")}}));
+		output.CheckCardinality(1);
+		return;
+	}
+	if (type == ATHENA_TYPE) {
+		// Athena system tables, per account and region: CreateSystemTableConfiguration. The
+		// service accepts only the account-wide form, TableName ALL.
+		auto table_name = MapLookup(bind.input, "table_name");
+		if (!table_name.empty() && table_name != "ALL") {
+			throw InvalidInputException("aws.system-table create: athena system tables are enabled account-wide; "
+			                            "TABLE_NAME must be 'ALL' (got '%s')",
+			                            table_name);
+		}
+		auto kms = MapLookup(bind.input, "kms_key_arn");
+		string inputs = "{TableName: 'ALL'";
+		if (!kms.empty()) {
+			inputs += ", KmsKeyArn: " + Value(kms).ToSQLString();
+		}
+		inputs += "}";
+		auto sql = "SELECT (aws_sdk_call_variant('athena create-system-table-configuration', " + inputs + ", " +
+		           CallOptionsLiteral(region, secret) + ")).call_status.ok::BOOLEAN";
+		RunSQL(context, sql, "aws.system-table create");
+		output.data[0].Append(FamilyHandle(ATHENA_FAMILY, type, region, secret, {{"table_name", "ALL"}}));
+		output.CheckCardinality(1);
+		return;
+	}
 	if (type != S3_BUCKET_TYPE) {
 		auto known = RunSQL(context,
 		                    "SELECT count(*) FROM aws_system_table_families() WHERE resource_type = " +
@@ -223,9 +311,9 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 			                            "aws_system_table_families() lists the known ones",
 			                            type);
 		}
-		throw NotImplementedException("aws.system-table create: enabling the system tables of '%s' needs an AWS SDK "
-		                              "newer than the one this extension was built with; enable them in the owning "
-		                              "service (see aws_system_table_families()) and they are listed by "
+		throw NotImplementedException("aws.system-table create: enabling the system tables of '%s' is not wired up "
+		                              "here yet; enable them in the owning service (see "
+		                              "aws_system_table_families()) and they are listed by "
 		                              "SHOW ALL EXTERNAL RESOURCES",
 		                              type);
 	}
@@ -237,8 +325,8 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 	string sql = "SELECT table_bucket_arn FROM s3_create_bucket_metadata_configuration(" + Value(bucket).ToSQLString() +
 	             ", region := " + Value(region).ToSQLString() + SecretKwarg(secret, true) + ")";
 	RunSQL(context, sql, "aws.system-table create");
-	output.data[0].SetValue(0, FamilyHandle(S3_METADATA_FAMILY, type, region, bucket, secret));
-	output.SetCardinality(1);
+	output.data[0].Append(FamilyHandle(S3_METADATA_FAMILY, type, region, secret, {{"bucket", bucket}}));
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -270,7 +358,56 @@ void StatusFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		auto arn_string = MapLookup(bind.input, "arn");
 		auto secret = MapLookup(bind.input, "secret");
 		if (arn_string.empty()) {
-			if (MapLookup(bind.input, "family") != S3_METADATA_FAMILY) {
+			auto family = MapLookup(bind.input, "family");
+			auto family_region = MapLookup(bind.input, "region");
+			if (family == GLUE_FAMILY) {
+				// 'ready' once every asset the handle enabled reports ENABLED and the
+				// aws-catalog table bucket ARN is known; the per-asset states ride along.
+				vector<string> conditions;
+				for (auto &asset : StringUtil::Split(MapLookup(bind.input, "assets"), ',')) {
+					conditions.push_back("coalesce((v." + asset +
+					                     ".S3TablesExportState.Status)::VARCHAR, '') = 'ENABLED'");
+				}
+				auto all_enabled = conditions.empty() ? string("false") : StringUtil::Join(conditions, " AND ");
+				auto sql =
+				    "WITH cfg AS (SELECT aws_sdk_call_variant('glue get-data-catalog-export-configuration', NULL, " +
+				    CallOptionsLiteral(family_region, secret) +
+				    ") AS v) "
+				    "SELECT CASE WHEN (" +
+				    all_enabled +
+				    ") AND coalesce((v.S3TablesConfiguration.TableBucketArn)::VARCHAR, '') <> '' "
+				    "THEN 'ready' ELSE 'enabling' END AS state, "
+				    "MAP {'uri': coalesce((v.S3TablesConfiguration.TableBucketArn)::VARCHAR, ''), "
+				    "'attached_db_type': 'arn', 'default_schema': 'glue', "
+				    "'assets': coalesce((v.Assets.S3TablesExportState.Status)::VARCHAR, 'DISABLED'), "
+				    "'lineage': coalesce((v.Lineage.S3TablesExportState.Status)::VARCHAR, 'DISABLED'), "
+				    "'data_quality': coalesce((v.DataQuality.S3TablesExportState.Status)::VARCHAR, 'DISABLED')} "
+				    "AS result FROM cfg";
+				state.result = RunSQL(context, sql, "aws.system-table status");
+				state.ran = true;
+				EmitRows(state, output);
+				return;
+			}
+			if (family == ATHENA_FAMILY) {
+				// The configuration answers immediately; 'ready' once the aws-athena table
+				// bucket exists (the service creates it when the first tables land).
+				auto sql = "WITH cfg AS (SELECT aws_sdk_call_variant('athena get-system-table-configuration', "
+				           "{TableName: 'ALL'}, " +
+				           CallOptionsLiteral(family_region, secret) +
+				           ") AS v), "
+				           "b AS (SELECT arn FROM s3tables_table_buckets(" +
+				           Value(family_region).ToSQLString() + SecretKwarg(secret, true) +
+				           ") WHERE name = 'aws-athena' LIMIT 1) "
+				           "SELECT CASE WHEN (SELECT count(*) FROM b) = 1 THEN 'ready' ELSE 'enabling' END AS state, "
+				           "MAP {'uri': coalesce((SELECT arn FROM b), ''), 'attached_db_type': 'arn', "
+				           "'default_schema': 'metadata', 'table_name': coalesce((v.TableName)::VARCHAR, 'ALL'), "
+				           "'created_at': coalesce((v.CreatedAt)::VARCHAR, '')} AS result FROM cfg";
+				state.result = RunSQL(context, sql, "aws.system-table status");
+				state.ran = true;
+				EmitRows(state, output);
+				return;
+			}
+			if (family != S3_METADATA_FAMILY) {
 				throw InvalidInputException("aws.system-table status: handle has neither 'arn' nor a known 'family'");
 			}
 			auto bucket = MapLookup(bind.input, "bucket");
@@ -337,16 +474,41 @@ void DestroyFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 		throw InvalidInputException("aws.system-table destroy: a system table is not deleted on its own; destroy the "
 		                            "resource that enabled its family, or disable the family in the owning service");
 	}
-	if (MapLookup(bind.input, "family") != S3_METADATA_FAMILY) {
+	auto family = MapLookup(bind.input, "family");
+	auto region = MapLookup(bind.input, "region");
+	auto secret = MapLookup(bind.input, "secret");
+	if (family == GLUE_FAMILY) {
+		// The export API has no delete: the assets the handle enabled are set DISABLED (the
+		// exported tables go away with them; nothing else in aws-catalog is touched).
+		auto assets = StringUtil::Split(MapLookup(bind.input, "assets"), ',');
+		if (assets.empty()) {
+			throw InvalidInputException("aws.system-table destroy: handle records no enabled assets");
+		}
+		auto sql = "SELECT (aws_sdk_call_variant('glue put-data-catalog-export-configuration', " +
+		           GlueExportInputs(assets, "DISABLED") + ", " + CallOptionsLiteral(region, secret) +
+		           ")).call_status.ok::BOOLEAN";
+		RunSQL(context, sql, "aws.system-table destroy");
+		output.data[0].Append(Value("disabled"));
+		output.CheckCardinality(1);
+		return;
+	}
+	if (family == ATHENA_FAMILY) {
+		auto sql = "SELECT (aws_sdk_call_variant('athena delete-system-table-configuration', {TableName: 'ALL'}, " +
+		           CallOptionsLiteral(region, secret) + ")).call_status.ok::BOOLEAN";
+		RunSQL(context, sql, "aws.system-table destroy");
+		output.data[0].Append(Value("deleted"));
+		output.CheckCardinality(1);
+		return;
+	}
+	if (family != S3_METADATA_FAMILY) {
 		throw InvalidInputException("aws.system-table destroy: handle has no known 'family'");
 	}
 	auto sql = "SELECT status FROM s3_delete_bucket_metadata_configuration(" +
-	           Value(MapLookup(bind.input, "bucket")).ToSQLString() +
-	           ", region := " + Value(MapLookup(bind.input, "region")).ToSQLString() +
-	           SecretKwarg(MapLookup(bind.input, "secret"), true) + ")";
+	           Value(MapLookup(bind.input, "bucket")).ToSQLString() + ", region := " + Value(region).ToSQLString() +
+	           SecretKwarg(secret, true) + ")";
 	auto res = RunSQL(context, sql, "aws.system-table destroy");
-	output.data[0].SetValue(0, res->Collection().GetRows().GetValue(0, 0));
-	output.SetCardinality(1);
+	output.data[0].Append(res->Collection().GetRows().GetValue(0, 0));
+	output.CheckCardinality(1);
 }
 
 } // namespace

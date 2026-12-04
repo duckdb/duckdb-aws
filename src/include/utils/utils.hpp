@@ -33,6 +33,22 @@ const vector<string> &AwsSecretTypes();
 //! Whether a secret of this type can be used to authenticate an AWS API call.
 bool IsAwsSecretType(const string &type);
 
+class AwsServiceModel;
+//! Typed functions resolve their service model like aws_sdk_call does, so an
+//! aws_sdk_models_path that contains the same service overrides the baked model for them too.
+//! That is deliberate (it is how a newer model can be tried out against the typed surface),
+//! but never silent: this logs a warning naming the overriding directory.
+void WarnOnUserModelOverride(ClientContext &context, const AwsServiceModel &model);
+
+//! Readers for the typed page Values AwsSdkCall::Execute returns, used by the typed functions'
+//! interpreter path. Struct child by member name; Value() / "" when the struct is NULL or the
+//! member absent.
+Value StructFieldByName(const Value &strct, const char *name);
+string StructFieldString(const Value &strct, const char *name);
+//! A TIMESTAMPTZ member formatted through the SDK's DateTime::ToGmtString(ISO_8601), so the
+//! interpreter path prints timestamps exactly as the SDK path does (the epoch when unset).
+string StructFieldIsoTime(const Value &strct, const char *name);
+
 //! Find the secret holding the AWS identity to authenticate with. A named secret must be one of
 //! AwsSecretTypes(); when unnamed, there must be exactly one secret of the most-preferred type
 //! that is present. Throws rather than returning null.

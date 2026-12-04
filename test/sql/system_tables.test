@@ -6,6 +6,30 @@ require no_extension_autoloading "EXPECTED: the callbacks are not in the autoloa
 
 require aws
 
+require httpfs
+
+require json
+
+# sqllogictest silently SKIPS a whole file on an unexpected error containing "HTTP"; a
+# recipe change that starts reaching the network must fail loudly here instead.
+set ignore_error_messages __never_matched__
+
+# No AWS call may leave this file: no default credential chain, and the fixture secret is
+# the SigV4 test-vector pair (only dry_run ever signs with it, below).
+statement ok
+SET GLOBAL aws_default_credentials = false;
+
+statement ok
+SET allow_persistent_secrets = false;
+
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
 # Offline substitutes for the S3 Tables calls. The callbacks run on a separate connection, so the macros must
 # not be temporary. Two AWS-managed buckets and one customer bucket in us-east-1, an AWS-managed bucket the
 # caller may not read in eu-central-1, and one region that answers with an error.
@@ -83,8 +107,7 @@ SELECT * FROM __aws__system_table__status(MAP {'arn': 'arn:aws:s3tables:us-east-
 ----
 expected a table ARN
 
-# Enabling a family: TYPE and REGION are required, only the S3 Metadata family can be enabled with this SDK,
-# unknown types are refused before any call.
+# Enabling a family: TYPE and REGION are required, unknown types are refused before any call.
 statement error
 CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (REGION 'us-east-1');
 ----
@@ -96,9 +119,19 @@ CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.s3.bucket', BUCKET '
 REGION is required
 
 statement error
-CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.glue', REGION 'us-east-1');
+CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.redshift', REGION 'us-east-1');
 ----
-needs an AWS SDK newer
+is not wired up here yet
+
+statement error
+CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.athena', REGION 'us-east-1', TABLE_NAME 'query_executions');
+----
+TABLE_NAME must be 'ALL'
+
+statement error
+CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.glue', REGION 'us-east-1', ASSETS 'false', LINEAGE 'false', DATA_QUALITY 'false');
+----
+every asset of 'aws.glue' is turned off
 
 statement error
 CREATE EXTERNAL RESOURCE 'aws.system-table' AS x (TYPE 'aws.nothing', REGION 'us-east-1');
@@ -166,6 +199,132 @@ query I
 SELECT count(*) FROM duckdb_external_resources() WHERE name = 'meta';
 ----
 0
+
+#===----------------------------------------------------------------------===#
+# The Glue catalog export and Athena families, through the model-driven interpreter.
+#
+# The recipe calls aws_sdk_call_variant BY NAME, so a macro of that name stands in for
+# AWS. It is not a blind stub: every call is (1) checked against the exact call list the
+# recipe is expected to make - op AND inputs - and (2) forwarded to the REAL interpreter
+# with dry_run, so the inputs are validated against the baked glue/athena models (member
+# names, enums like ENABLED/DISABLED, required members) and signed, but nothing is sent.
+# The canned answers model the service's view after enabling.
+#===----------------------------------------------------------------------===#
+
+statement ok
+CREATE TABLE expected_calls (exp_op VARCHAR, exp_inputs VARCHAR);
+
+statement ok
+INSERT INTO expected_calls VALUES
+    ('glue put-data-catalog-export-configuration',
+     '{"Assets":{"S3TablesExport":"ENABLED"},"DataQuality":{"S3TablesExport":"ENABLED"}}'),
+    ('glue get-data-catalog-export-configuration', NULL),
+    ('glue put-data-catalog-export-configuration',
+     '{"Assets":{"S3TablesExport":"DISABLED"},"DataQuality":{"S3TablesExport":"DISABLED"}}'),
+    ('athena create-system-table-configuration', '{"TableName":"ALL"}'),
+    ('athena get-system-table-configuration', '{"TableName":"ALL"}'),
+    ('athena delete-system-table-configuration', '{"TableName":"ALL"}');
+
+statement ok
+CREATE MACRO aws_sdk_call_variant(o, i, opts) AS (
+    CASE
+        WHEN NOT EXISTS (SELECT 1 FROM expected_calls e
+                         WHERE e.exp_op = o AND e.exp_inputs IS NOT DISTINCT FROM to_json(i)::VARCHAR)
+            THEN error('unexpected call: ' || o || ' ' || coalesce(to_json(i)::VARCHAR, 'NULL'))
+        WHEN NOT (system.main.aws_sdk_call_variant(o, i, {region: opts.region, dry_run: true})).call_status.ok::BOOLEAN
+            THEN error('dry_run failed for ' || o)
+        WHEN o = 'glue get-data-catalog-export-configuration' THEN
+            '{"call_status":{"ok":true},
+              "S3TablesConfiguration":{"TableBucketArn":"arn:aws:s3tables:us-east-1:123456789012:bucket/aws-catalog"},
+              "Assets":{"S3TablesExport":"ENABLED","S3TablesExportState":{"Status":"ENABLED"}},
+              "DataQuality":{"S3TablesExport":"ENABLED","S3TablesExportState":{"Status":"ENABLED"}}}'::JSON::VARIANT
+        WHEN o = 'athena get-system-table-configuration' THEN
+            '{"call_status":{"ok":true},"TableName":"ALL","CreatedAt":"2026-12-03T00:00:00Z"}'::JSON::VARIANT
+        ELSE '{"call_status":{"ok":true}}'::JSON::VARIANT
+    END
+);
+
+# Glue: create enables the chosen assets in ONE PutDataCatalogExportConfiguration call
+# (LINEAGE 'false' opts one out) and the handle records what was enabled.
+query IIII
+SELECT handle['family'], handle['type'], handle['region'], handle['assets']
+FROM __aws__system_table__create(MAP {'type': 'aws.glue', 'region': 'us-east-1', 'lineage': 'false'});
+----
+glue-catalog-export	aws.glue	us-east-1	Assets,DataQuality
+
+# Status reads GetDataCatalogExportConfiguration: ready once every enabled asset reports
+# ENABLED and the aws-catalog bucket is known; the attach fields point at that bucket.
+query IIIII
+SELECT state, result['uri'], result['default_schema'], result['assets'], result['lineage']
+FROM __aws__system_table__status(MAP {'family': 'glue-catalog-export', 'region': 'us-east-1', 'assets': 'Assets,DataQuality'});
+----
+ready	arn:aws:s3tables:us-east-1:123456789012:bucket/aws-catalog	glue	ENABLED	DISABLED
+
+# An asset the handle enabled but the service does not report ENABLED yet keeps 'enabling'.
+query I
+SELECT state
+FROM __aws__system_table__status(MAP {'family': 'glue-catalog-export', 'region': 'us-east-1', 'assets': 'Assets,Lineage'});
+----
+enabling
+
+# Destroy sets exactly the recorded assets DISABLED - the API has no delete.
+query I
+SELECT status FROM __aws__system_table__destroy(MAP {'family': 'glue-catalog-export', 'region': 'us-east-1', 'assets': 'Assets,DataQuality'});
+----
+disabled
+
+# The whole lifecycle through the framework (CREATE waits for 'ready' through status; the
+# casing of the create params does not matter).
+statement ok
+CREATE EXTERNAL RESOURCE 'aws.system-table' AS catalog_export (TYPE 'aws.glue', REGION 'us-east-1', LINEAGE 'false');
+
+query II
+SELECT managed, uri FROM duckdb_external_resources() WHERE name = 'catalog_export';
+----
+true	arn:aws:s3tables:us-east-1:123456789012:bucket/aws-catalog
+
+statement ok
+DESTROY EXTERNAL RESOURCE catalog_export;
+
+# Athena: CreateSystemTableConfiguration with the only accepted TableName, ALL.
+query III
+SELECT handle['family'], handle['type'], handle['table_name']
+FROM __aws__system_table__create(MAP {'type': 'aws.athena', 'region': 'us-east-1'});
+----
+athena-system-tables	aws.athena	ALL
+
+# Status: the configuration answers at once, but 'ready' waits for the aws-athena table
+# bucket (absent from this region's mock listing - the service creates it when the first
+# tables land).
+query III
+SELECT state, result['table_name'], result['default_schema']
+FROM __aws__system_table__status(MAP {'family': 'athena-system-tables', 'region': 'us-east-1'});
+----
+enabling	ALL	metadata
+
+query I
+SELECT status FROM __aws__system_table__destroy(MAP {'family': 'athena-system-tables', 'region': 'us-east-1'});
+----
+deleted
+
+# A call outside the expected list fails loudly (the guard itself works).
+statement error
+SELECT aws_sdk_call_variant('athena list-work-groups', NULL, {region: 'us-east-1'});
+----
+unexpected call: athena list-work-groups
+
+statement ok
+DROP MACRO aws_sdk_call_variant;
+
+# The known families are data, not code; each enable-able one names its CREATE form.
+query II
+SELECT DISTINCT family, enable_function IS NOT NULL FROM aws_system_table_families() ORDER BY family;
+----
+athena-system-tables	true
+cloudwatch-logs	false
+glue-catalog-export	true
+redshift-system-tables	false
+s3-metadata	true
 
 # The known families are data, not code.
 query III

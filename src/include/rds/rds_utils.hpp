@@ -36,9 +36,12 @@ struct Rds {
 	//! and ARN delegation through the RDS layer resolve here.
 	static void RegisterStorageExtension(ExtensionLoader &loader);
 
-	//! Look up a DB instance by identifier via the RDS `DescribeDBInstances` API. Throws when the
-	//! instance does not exist or exposes no endpoint (e.g. while it is still being created).
-	static RdsInstanceInfo DescribeDBInstance(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+	//! Look up a DB instance by identifier via the RDS `DescribeDBInstances` API (through the
+	//! model-driven interpreter; the context anchors model resolution, the AWS identity stays the
+	//! caller-resolved provider). Throws when the instance does not exist or exposes no endpoint
+	//! (e.g. while it is still being created).
+	static RdsInstanceInfo DescribeDBInstance(ClientContext &context,
+	                                          const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
 	                                          const string &instance_id, const string &region);
 
 	//! Mint a short-lived (15 minute) IAM authentication token for `db_user` on the given endpoint,

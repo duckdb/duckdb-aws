@@ -1,6 +1,10 @@
 #pragma once
 
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/pair.hpp"
 #include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/common/vector.hpp"
 
 namespace duckdb {
 class DatabaseInstance;
@@ -44,5 +48,23 @@ public:
 private:
 	weak_ptr<DatabaseInstance> previous;
 };
+
+//! One HTTP exchange performed over DuckDB's HTTP layer, outside the AWS SDK's client stack.
+//! Used by aws_sdk_call, whose requests are built from service models and signed directly.
+struct AwsRawHttpResponse {
+	//! False when no HTTP exchange happened at all (connect/DNS/TLS failure); `error` says why.
+	bool request_made = false;
+	int32_t status = 0;
+	case_insensitive_map_t<string> headers;
+	string body;
+	string error;
+};
+
+//! Performs `method` on `url` through DuckDB's HTTP transport (httpfs). Does not throw on HTTP
+//! errors: a response with any status is returned as-is, a transport failure has request_made
+//! false. `timeout_seconds` 0 keeps the transport's default.
+AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url,
+                                         const vector<pair<string, string>> &headers, const string &body,
+                                         idx_t timeout_seconds);
 
 } // namespace duckdb

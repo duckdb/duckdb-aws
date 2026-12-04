@@ -1,0 +1,4 @@
+# Generated data files (pack_aws_models.py): re-wrapping megabytes of string
+# literals is slow and pointless, so formatting is off for this directory.
+DisableFormat: true
+SortIncludes: false

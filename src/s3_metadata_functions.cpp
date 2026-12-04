@@ -2,6 +2,7 @@
 
 #include "aws_client.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -9,24 +10,9 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/CreateBucketMetadataConfigurationRequest.h>
-#include <aws/s3/model/DeleteBucketMetadataConfigurationRequest.h>
-#include <aws/s3/model/GetBucketMetadataConfigurationRequest.h>
-
 namespace duckdb {
 
 namespace {
-
-string FromAws(const Aws::String &s) {
-	return {s.data(), s.size()};
-}
-
-template <class OUTCOME>
-[[noreturn]] void ThrowAwsError(const char *call, const OUTCOME &outcome) {
-	const auto &err = outcome.GetError();
-	throw IOException("S3 %s failed: %s - %s", call, FromAws(err.GetExceptionName()), FromAws(err.GetMessage()));
-}
 
 string StringParam(TableFunctionBindInput &input, const char *key) {
 	for (auto &np : input.named_parameters) {
@@ -55,7 +41,7 @@ int64_t IntParam(TableFunctionBindInput &input, const char *key, int64_t default
 	return default_value;
 }
 
-//! What every function here needs: the bucket, the region its client talks to, and the identity.
+//! What every function here needs: the bucket, the region its calls go to, and the identity.
 struct BucketBindData : public TableFunctionData {
 	string bucket;
 	string region;
@@ -79,7 +65,7 @@ unique_ptr<BucketBindData> BindBucket(ClientContext &context, TableFunctionBindI
 	}
 	result->bucket = StringValue::Get(input.inputs[0]);
 	result->secret_name = StringParam(input, "secret");
-	// The S3 Metadata configuration lives with the bucket, so the client has to be in the bucket's region.
+	// The S3 Metadata configuration lives with the bucket, so the calls have to go to the bucket's region.
 	result->region = ResolveAwsRegion(context, StringParam(input, "region"), "");
 	if (result->region.empty()) {
 		throw InvalidInputException("%s: no region for bucket '%s': pass region := '<region>' or set s3_region, "
@@ -89,12 +75,32 @@ unique_ptr<BucketBindData> BindBucket(ClientContext &context, TableFunctionBindI
 	return result;
 }
 
-Aws::S3::S3Client MakeClient(ClientContext &context, const BucketBindData &data) {
+//! The interpreter caller for this file's rest-xml calls (docs/aws_sdk_call_replacements.md).
+struct MetadataCaller {
+	DatabaseInstance &db;
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
+	shared_ptr<const AwsServiceModel> model;
+	string region;
+
+	AwsCallResult TryCall(const char *operation, const Value &inputs) const {
+		AwsSdkOp op;
+		op.model = model;
+		op.operation = &model->RequireOperation(operation);
+		AwsCallOptions options;
+		return AwsSdkCall::Execute(db, op, inputs, options, provider, region);
+	}
+};
+
+MetadataCaller MakeCaller(ClientContext &context, const BucketBindData &data) {
 	auto entry = FindAwsSecret(context, data.secret_name);
 	auto provider = CredentialsProviderFromSecret(entry->secret->Cast<KeyValueSecret>(), "S3");
-	Aws::S3::S3ClientConfiguration cfg(BuildClientConfigWithCa());
-	cfg.region = data.region.c_str();
-	return Aws::S3::S3Client(provider, nullptr, cfg);
+	auto model = AwsSdkCall::Resolve(context, "s3 get-bucket-metadata-configuration").model;
+	WarnOnUserModelOverride(context, *model);
+	return MetadataCaller {DatabaseInstance::GetDatabase(context), std::move(provider), std::move(model), data.region};
+}
+
+[[noreturn]] void ThrowS3Error(const char *call, const AwsCallStatus &status) {
+	throw IOException("S3 %s failed: %s - %s", call, status.error_code, status.error_message);
 }
 
 void AddConfigurationColumns(vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -106,32 +112,32 @@ void AddConfigurationColumns(vector<LogicalType> &return_types, vector<Identifie
 }
 
 //! One row from GetBucketMetadataConfiguration; false when the bucket has no configuration.
-bool EmitConfiguration(Aws::S3::S3Client &client, const BucketBindData &data, DataChunk &output) {
-	Aws::S3::Model::GetBucketMetadataConfigurationRequest req;
-	req.SetBucket(data.bucket.c_str());
-	auto outcome = client.GetBucketMetadataConfiguration(req);
-	if (!outcome.IsSuccess()) {
-		if (outcome.GetError().GetExceptionName() == "MetadataConfigurationNotFound") {
+bool EmitConfiguration(const MetadataCaller &caller, const BucketBindData &data, DataChunk &output) {
+	auto call = caller.TryCall("GetBucketMetadataConfiguration", Value::STRUCT({{"Bucket", Value(data.bucket)}}));
+	if (!call.status.ok) {
+		if (call.status.error_code == "MetadataConfigurationNotFound") {
 			return false;
 		}
-		ThrowAwsError("GetBucketMetadataConfiguration", outcome);
+		ThrowS3Error("GetBucketMetadataConfiguration", call.status);
 	}
-	const auto &res = outcome.GetResult().GetGetBucketMetadataConfigurationResult().GetMetadataConfigurationResult();
-	const auto &journal = res.GetJournalTableConfigurationResult();
-	const auto &inventory = res.GetInventoryTableConfigurationResult();
-	auto nullable = [](const Aws::String &s) {
-		return s.empty() ? Value(LogicalType::VARCHAR) : Value(FromAws(s));
+	auto res = StructFieldByName(StructFieldByName(call.output, "GetBucketMetadataConfigurationResult"),
+	                             "MetadataConfigurationResult");
+	auto destination = StructFieldByName(res, "DestinationResult");
+	auto journal = StructFieldByName(res, "JournalTableConfigurationResult");
+	auto inventory = StructFieldByName(res, "InventoryTableConfigurationResult");
+	auto nullable = [](const string &s) {
+		return s.empty() ? Value(LogicalType::VARCHAR) : Value(s);
 	};
-	output.data[0].SetValue(0, Value(data.bucket));
-	output.data[1].SetValue(0, Value(data.region));
-	output.data[2].SetValue(0, nullable(res.GetDestinationResult().GetTableBucketArn()));
-	output.data[3].SetValue(0, nullable(res.GetDestinationResult().GetTableNamespace()));
-	output.data[4].SetValue(0, nullable(journal.GetTableStatus()));
-	output.data[5].SetValue(0, nullable(journal.GetTableArn()));
+	output.data[0].Append(Value(data.bucket));
+	output.data[1].Append(Value(data.region));
+	output.data[2].Append(nullable(StructFieldString(destination, "TableBucketArn")));
+	output.data[3].Append(nullable(StructFieldString(destination, "TableNamespace")));
+	output.data[4].Append(nullable(StructFieldString(journal, "TableStatus")));
+	output.data[5].Append(nullable(StructFieldString(journal, "TableArn")));
 	// the inventory table is optional: its status is NULL when it was never enabled
-	output.data[6].SetValue(0, nullable(inventory.GetTableStatus()));
-	output.data[7].SetValue(0, nullable(inventory.GetTableArn()));
-	output.SetCardinality(1);
+	output.data[6].Append(nullable(StructFieldString(inventory, "TableStatus")));
+	output.data[7].Append(nullable(StructFieldString(inventory, "TableArn")));
+	output.CheckCardinality(1);
 	return true;
 }
 
@@ -158,8 +164,8 @@ void GetFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outpu
 		return;
 	}
 	state.done = true;
-	auto client = MakeClient(context, data);
-	EmitConfiguration(client, data, output);
+	auto caller = MakeCaller(context, data);
+	EmitConfiguration(caller, data, output);
 }
 
 //===--------------------------------------------------------------------===//
@@ -193,32 +199,29 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		return;
 	}
 	state.done = true;
-	auto client = MakeClient(context, data);
+	auto caller = MakeCaller(context, data);
 
-	Aws::S3::Model::RecordExpiration expiration;
+	child_list_t<Value> expiration;
 	if (data.journal_expiration_days > 0) {
-		expiration.SetExpiration(Aws::S3::Model::ExpirationState::ENABLED);
-		expiration.SetDays(static_cast<int>(data.journal_expiration_days));
+		expiration.emplace_back("Expiration", Value("ENABLED"));
+		expiration.emplace_back("Days", Value::INTEGER(static_cast<int32_t>(data.journal_expiration_days)));
 	} else {
-		expiration.SetExpiration(Aws::S3::Model::ExpirationState::DISABLED);
+		expiration.emplace_back("Expiration", Value("DISABLED"));
 	}
-	Aws::S3::Model::JournalTableConfiguration journal;
-	journal.SetRecordExpiration(expiration);
-	Aws::S3::Model::MetadataConfiguration configuration;
-	configuration.SetJournalTableConfiguration(journal);
+	child_list_t<Value> configuration;
+	configuration.emplace_back("JournalTableConfiguration",
+	                           Value::STRUCT({{"RecordExpiration", Value::STRUCT(std::move(expiration))}}));
 	if (data.inventory) {
-		Aws::S3::Model::InventoryTableConfiguration inventory;
-		inventory.SetConfigurationState(Aws::S3::Model::InventoryConfigurationState::ENABLED);
-		configuration.SetInventoryTableConfiguration(inventory);
+		configuration.emplace_back("InventoryTableConfiguration",
+		                           Value::STRUCT({{"ConfigurationState", Value("ENABLED")}}));
 	}
-	Aws::S3::Model::CreateBucketMetadataConfigurationRequest req;
-	req.SetBucket(data.bucket.c_str());
-	req.SetMetadataConfiguration(configuration);
-	auto outcome = client.CreateBucketMetadataConfiguration(req);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("CreateBucketMetadataConfiguration", outcome);
+	auto call = caller.TryCall("CreateBucketMetadataConfiguration",
+	                           Value::STRUCT({{"Bucket", Value(data.bucket)},
+	                                          {"MetadataConfiguration", Value::STRUCT(std::move(configuration))}}));
+	if (!call.status.ok) {
+		ThrowS3Error("CreateBucketMetadataConfiguration", call.status);
 	}
-	if (!EmitConfiguration(client, data, output)) {
+	if (!EmitConfiguration(caller, data, output)) {
 		throw IOException("s3_create_bucket_metadata_configuration: the configuration of bucket '%s' was created but "
 		                  "cannot be read back",
 		                  data.bucket);
@@ -248,20 +251,18 @@ void DeleteFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		return;
 	}
 	state.done = true;
-	auto client = MakeClient(context, data);
-	Aws::S3::Model::DeleteBucketMetadataConfigurationRequest req;
-	req.SetBucket(data.bucket.c_str());
-	auto outcome = client.DeleteBucketMetadataConfiguration(req);
-	if (!outcome.IsSuccess()) {
-		if (outcome.GetError().GetExceptionName() == "MetadataConfigurationNotFound") {
-			output.data[0].SetValue(0, Value("absent"));
-			output.SetCardinality(1);
+	auto caller = MakeCaller(context, data);
+	auto call = caller.TryCall("DeleteBucketMetadataConfiguration", Value::STRUCT({{"Bucket", Value(data.bucket)}}));
+	if (!call.status.ok) {
+		if (call.status.error_code == "MetadataConfigurationNotFound") {
+			output.data[0].Append(Value("absent"));
+			output.CheckCardinality(1);
 			return;
 		}
-		ThrowAwsError("DeleteBucketMetadataConfiguration", outcome);
+		ThrowS3Error("DeleteBucketMetadataConfiguration", call.status);
 	}
-	output.data[0].SetValue(0, Value("deleted"));
-	output.SetCardinality(1);
+	output.data[0].Append(Value("deleted"));
+	output.CheckCardinality(1);
 }
 
 } // namespace

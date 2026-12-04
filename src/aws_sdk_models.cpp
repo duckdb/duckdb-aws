@@ -1,0 +1,1255 @@
+#include "aws_sdk_models.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/set.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+
+#include <aws/core/utils/json/JsonSerializer.h>
+#include <algorithm>
+#include <regex>
+#include <zlib.h>
+
+namespace duckdb {
+
+namespace {
+
+using Aws::Utils::Json::JsonValue;
+using Aws::Utils::Json::JsonView;
+
+string FromAws(const Aws::String &s) {
+	return {s.data(), s.size()};
+}
+
+string Inflate(const BakedAwsBlob &blob) {
+	return InflateBakedAwsBlob(blob);
+}
+
+JsonValue ParseJson(const string &text, const char *what) {
+	JsonValue value(Aws::String(text.data(), text.size()));
+	if (!value.WasParseSuccessful()) {
+		throw InvalidInputException("failed to parse %s: %s", what, FromAws(value.GetErrorMessage()));
+	}
+	return value;
+}
+
+AwsShapeType ParseShapeType(const string &type, const string &shape_name) {
+	if (type == "structure") {
+		return AwsShapeType::STRUCTURE;
+	}
+	if (type == "list") {
+		return AwsShapeType::LIST;
+	}
+	if (type == "map") {
+		return AwsShapeType::MAP;
+	}
+	if (type == "string") {
+		return AwsShapeType::STRING;
+	}
+	if (type == "character") {
+		return AwsShapeType::CHARACTER;
+	}
+	if (type == "integer") {
+		return AwsShapeType::INTEGER;
+	}
+	if (type == "long") {
+		return AwsShapeType::LONG;
+	}
+	if (type == "short") {
+		return AwsShapeType::SHORT;
+	}
+	if (type == "byte") {
+		return AwsShapeType::BYTE;
+	}
+	if (type == "float") {
+		return AwsShapeType::FLOAT;
+	}
+	if (type == "double") {
+		return AwsShapeType::DOUBLE;
+	}
+	if (type == "bigdecimal") {
+		return AwsShapeType::BIG_DECIMAL;
+	}
+	if (type == "boolean") {
+		return AwsShapeType::BOOLEAN;
+	}
+	if (type == "blob") {
+		return AwsShapeType::BLOB;
+	}
+	if (type == "timestamp") {
+		return AwsShapeType::TIMESTAMP;
+	}
+	if (type == "document") {
+		return AwsShapeType::DOCUMENT;
+	}
+	throw NotImplementedException("AWS model shape '%s' has unsupported type '%s'", shape_name, type);
+}
+
+//! Parse an xmlNamespace entry ({"uri": ..., "prefix": ...} or a bare uri string) off
+//! `container` into uri/prefix; both stay "" when the key is absent.
+void ParseXmlNamespace(JsonView container, string &uri, string &prefix) {
+	if (!container.KeyExists("xmlNamespace")) {
+		return;
+	}
+	auto ns = container.GetObject("xmlNamespace");
+	if (ns.IsObject()) {
+		if (ns.KeyExists("uri")) {
+			uri = FromAws(ns.GetString("uri"));
+		}
+		if (ns.KeyExists("prefix")) {
+			prefix = FromAws(ns.GetString("prefix"));
+		}
+	} else if (ns.IsString()) {
+		uri = FromAws(ns.AsString());
+	}
+}
+
+//! Gate-token collection (see aws_sdk_trait_gate.cpp): every key beyond the structural
+//! skeleton becomes a token; a few keys carry their value so the gate can discriminate
+//! (location, timestampFormat, authtype). Keys documentation-stripping removes from baked
+//! models still appear in raw botocore directories, so they are skeleton here.
+bool IsStructuralShapeKey(const string &key) {
+	static const char *const keys[] = {"type",  "members", "required",    "member",       "key",
+	                                   "value", "payload", "memberOrder", "documentation"};
+	for (auto k : keys) {
+		if (key == k) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CollectMemberGateTokens(JsonView member_def, set<string> &tokens) {
+	for (const auto &entry : member_def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (key == "shape" || key == "documentation") {
+			continue;
+		}
+		if (key == "location") {
+			tokens.insert("member:location:" + FromAws(entry.second.AsString()));
+		} else if (key == "timestampFormat") {
+			tokens.insert("member:timestampFormat:" + FromAws(entry.second.AsString()));
+		} else {
+			tokens.insert("member:" + key);
+		}
+	}
+}
+
+void CollectShapeGateTokens(AwsShape &shape, JsonView def) {
+	set<string> tokens;
+	for (const auto &entry : def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (IsStructuralShapeKey(key)) {
+			continue;
+		}
+		if (key == "timestampFormat") {
+			tokens.insert("shape:timestampFormat:" + FromAws(entry.second.AsString()));
+		} else if (key == "flattened" && shape.type == AwsShapeType::MAP) {
+			// Flattened lists and flattened maps have different implementation status.
+			tokens.insert("shape:flattenedMap");
+		} else {
+			tokens.insert("shape:" + key);
+		}
+	}
+	// A STRUCTURE member's own tokens are collected per member (AwsMember::gate_tokens, in
+	// ParseShape), so the input-scoped gate can skip absent members. A list's member and a
+	// map's key/value reference stay here: their traits apply to the container as a whole.
+	for (auto key : {"member", "key", "value"}) {
+		if (def.KeyExists(key) && def.GetObject(key).IsObject()) {
+			CollectMemberGateTokens(def.GetObject(key), tokens);
+		}
+	}
+	shape.gate_tokens.assign(tokens.begin(), tokens.end());
+}
+
+void CollectOperationGateTokens(AwsOperation &op, JsonView def) {
+	set<string> tokens;
+	for (const auto &entry : def.GetAllObjects()) {
+		auto key = FromAws(entry.first);
+		if (key == "name" || key == "input" || key == "output" || key == "errors" || key == "documentation" ||
+		    key == "documentationUrl" || key == "examples" || key == "smoke") {
+			continue;
+		}
+		if (key == "http") {
+			continue; // method token below; requestUri/responseCode are skeleton
+		}
+		if (key == "httpChecksum" && entry.second.IsObject()) {
+			for (const auto &sub : entry.second.GetAllObjects()) {
+				tokens.insert("op:httpChecksum." + FromAws(sub.first));
+			}
+		} else if (key == "endpoint" && entry.second.IsObject()) {
+			for (const auto &sub : entry.second.GetAllObjects()) {
+				tokens.insert("op:endpoint." + FromAws(sub.first));
+			}
+		} else if (key == "endpointdiscovery") {
+			// Optional discovery (botocore default: off) has no wire effect; required
+			// discovery changes the endpoint and is gated separately.
+			bool discovery_required =
+			    entry.second.IsObject() && entry.second.KeyExists("required") && entry.second.GetBool("required");
+			tokens.insert(discovery_required ? "op:endpointdiscovery.required" : "op:endpointdiscovery");
+		} else if (key == "authtype") {
+			tokens.insert("op:authtype:" + FromAws(entry.second.AsString()));
+		} else if (key == "auth" && entry.second.IsListType()) {
+			auto values = entry.second.AsArray();
+			for (size_t i = 0; i < values.GetLength(); i++) {
+				tokens.insert("op:auth:" + FromAws(values[i].AsString()));
+			}
+		} else {
+			tokens.insert("op:" + key);
+		}
+	}
+	tokens.insert("op:http.method:" + op.http_method);
+	op.gate_tokens.assign(tokens.begin(), tokens.end());
+}
+
+AwsShape ParseShape(const string &name, JsonView def) {
+	AwsShape shape;
+	shape.name = name;
+	shape.type = ParseShapeType(FromAws(def.GetString("type")), name);
+	if (def.KeyExists("document") && def.GetBool("document")) {
+		// Document shapes are usually spelled {"type":"structure","members":{},"document":true};
+		// they carry arbitrary JSON, exactly like type "document".
+		shape.type = AwsShapeType::DOCUMENT;
+	}
+	shape.is_union = def.KeyExists("union") && def.GetBool("union");
+	shape.sparse = def.KeyExists("sparse") && def.GetBool("sparse");
+	if (def.KeyExists("locationName")) {
+		shape.shape_location_name = FromAws(def.GetString("locationName"));
+	}
+	ParseXmlNamespace(def, shape.shape_xml_namespace, shape.shape_xml_namespace_prefix);
+	shape.exception = def.KeyExists("exception") && def.GetBool("exception");
+	if (def.KeyExists("error")) {
+		auto error = def.GetObject("error");
+		if (error.KeyExists("code")) {
+			shape.error_code = FromAws(error.GetString("code"));
+		}
+	}
+	if (def.KeyExists("timestampFormat")) {
+		shape.timestamp_format = FromAws(def.GetString("timestampFormat"));
+	}
+	if (def.KeyExists("enum")) {
+		auto values = def.GetArray("enum");
+		for (size_t i = 0; i < values.GetLength(); i++) {
+			shape.enum_values.push_back(FromAws(values[i].AsString()));
+		}
+	}
+	if (def.KeyExists("payload")) {
+		shape.payload = FromAws(def.GetString("payload"));
+	}
+	shape.flattened = def.KeyExists("flattened") && def.GetBool("flattened");
+	shape.streaming = def.KeyExists("streaming") && def.GetBool("streaming");
+	shape.requires_length = def.KeyExists("requiresLength") && def.GetBool("requiresLength");
+	switch (shape.type) {
+	case AwsShapeType::STRUCTURE: {
+		set<string> required;
+		if (def.KeyExists("required")) {
+			auto names = def.GetArray("required");
+			for (size_t i = 0; i < names.GetLength(); i++) {
+				required.insert(FromAws(names[i].AsString()));
+			}
+		}
+		if (def.KeyExists("members")) {
+			// NOTE: Aws::Map iteration is alphabetical, so the model's member order is not preserved
+			// here. JSON bodies and query form bodies are order-insensitive on the wire; rest-xml
+			// bodies are not (xs:sequence), which is why the BAKED models carry an explicit
+			// "memberOrder" (pack_aws_models.py) that the block below restores. A raw botocore
+			// directory read via aws_sdk_models_path stays alphabetical.
+			for (const auto &entry : def.GetObject("members").GetAllObjects()) {
+				AwsMember member;
+				member.name = FromAws(entry.first);
+				member.shape = FromAws(entry.second.GetString("shape"));
+				if (entry.second.KeyExists("location")) {
+					member.location = FromAws(entry.second.GetString("location"));
+				}
+				// The reference-resolution pass below fills in the target shape's own
+				// locationName (else the member name) when the reference names none; an
+				// explicit one is kept verbatim, even empty (a match-every-header prefix).
+				if (entry.second.KeyExists("locationName")) {
+					member.location_name = FromAws(entry.second.GetString("locationName"));
+					member.location_name_explicit = true;
+				}
+				ParseXmlNamespace(entry.second, member.xml_namespace, member.xml_namespace_prefix);
+				member.xml_attribute = entry.second.KeyExists("xmlAttribute") && entry.second.GetBool("xmlAttribute");
+				if (entry.second.KeyExists("timestampFormat")) {
+					member.timestamp_format = FromAws(entry.second.GetString("timestampFormat"));
+				}
+				if (entry.second.KeyExists("contextParam")) {
+					auto context = entry.second.GetObject("contextParam");
+					if (context.IsObject() && context.KeyExists("name")) {
+						member.context_param = FromAws(context.GetString("name"));
+					}
+				}
+				if (entry.second.KeyExists("queryName")) {
+					member.query_name = FromAws(entry.second.GetString("queryName"));
+				}
+				member.flattened = entry.second.KeyExists("flattened") && entry.second.GetBool("flattened");
+				member.streaming = entry.second.KeyExists("streaming") && entry.second.GetBool("streaming");
+				member.idempotency_token =
+				    entry.second.KeyExists("idempotencyToken") && entry.second.GetBool("idempotencyToken");
+				member.host_label = entry.second.KeyExists("hostLabel") && entry.second.GetBool("hostLabel");
+				member.json_value = entry.second.KeyExists("jsonvalue") && entry.second.GetBool("jsonvalue");
+				member.required = required.count(member.name) > 0;
+				set<string> member_tokens;
+				CollectMemberGateTokens(entry.second, member_tokens);
+				member.gate_tokens.assign(member_tokens.begin(), member_tokens.end());
+				shape.members.push_back(std::move(member));
+			}
+		}
+		if (def.KeyExists("memberOrder") || def.KeyExists("xmlOrder")) {
+			// The model-file member order, kept SEPARATE from `members` (whose alphabetical order
+			// is pinned behavior for columns mode): only the rest-xml body writer follows it.
+			// "memberOrder" is what pack_aws_models.py bakes; "xmlOrder" is botocore's own key
+			// for shapes whose XML order differs from the member listing.
+			auto order = def.GetArray(def.KeyExists("xmlOrder") ? "xmlOrder" : "memberOrder");
+			for (size_t i = 0; i < order.GetLength(); i++) {
+				auto name = FromAws(order[i].AsString());
+				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+					if (shape.members[member_idx].name == name) {
+						shape.xml_order.push_back(member_idx);
+						break;
+					}
+				}
+			}
+		}
+		break;
+	}
+	case AwsShapeType::LIST: {
+		auto member = def.GetObject("member");
+		shape.list_member_shape = FromAws(member.GetString("shape"));
+		if (member.KeyExists("locationName")) {
+			shape.list_member_location_name = FromAws(member.GetString("locationName"));
+		}
+		ParseXmlNamespace(member, shape.list_member_xml_namespace, shape.list_member_xml_namespace_prefix);
+		break;
+	}
+	case AwsShapeType::MAP: {
+		auto key = def.GetObject("key");
+		auto value = def.GetObject("value");
+		shape.map_key_shape = FromAws(key.GetString("shape"));
+		shape.map_value_shape = FromAws(value.GetString("shape"));
+		if (key.KeyExists("locationName")) {
+			shape.map_key_location_name = FromAws(key.GetString("locationName"));
+		}
+		if (value.KeyExists("locationName")) {
+			shape.map_value_location_name = FromAws(value.GetString("locationName"));
+		}
+		ParseXmlNamespace(key, shape.map_key_xml_namespace, shape.map_key_xml_namespace_prefix);
+		ParseXmlNamespace(value, shape.map_value_xml_namespace, shape.map_value_xml_namespace_prefix);
+		break;
+	}
+	default:
+		break;
+	}
+	CollectShapeGateTokens(shape, def);
+	return shape;
+}
+
+//===--------------------------------------------------------------------===//
+// Member-order scanner
+//
+// The SDK's JSON wrapper (Aws::Map) iterates object keys alphabetically, losing the
+// model-file member order - which is semantic for XML request bodies (xs:sequence). The
+// baked models carry an explicit "memberOrder" (pack_aws_models.py); for a raw botocore
+// directory this single-pass scan of the JSON text recovers each shape's member order.
+//===--------------------------------------------------------------------===//
+
+class MemberOrderScanner {
+public:
+	explicit MemberOrderScanner(const string &text) : text(text) {
+	}
+
+	//! shape name -> member names in file order
+	unordered_map<string, vector<string>> Scan() {
+		unordered_map<string, vector<string>> result;
+		SkipWs();
+		if (Peek() != '{') {
+			return result;
+		}
+		// The top-level object: only the "shapes" member is walked with intent.
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto key = ParseString();
+			Expect(':');
+			if (key == "shapes") {
+				ScanShapes(result);
+			} else {
+				SkipValue();
+			}
+			SkipWs();
+		}
+		return result;
+	}
+
+private:
+	void ScanShapes(unordered_map<string, vector<string>> &result) {
+		SkipWs();
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto shape_name = ParseString();
+			Expect(':');
+			ScanShape(shape_name, result);
+			SkipWs();
+		}
+		if (!AtEnd()) {
+			Expect('}');
+		}
+	}
+
+	void ScanShape(const string &shape_name, unordered_map<string, vector<string>> &result) {
+		SkipWs();
+		if (Peek() != '{') {
+			SkipValue();
+			return;
+		}
+		Expect('{');
+		bool first = true;
+		while (!AtEnd() && Peek() != '}') {
+			if (!first) {
+				Expect(',');
+			}
+			first = false;
+			auto key = ParseString();
+			Expect(':');
+			SkipWs();
+			if (key == "members" && Peek() == '{') {
+				Expect('{');
+				vector<string> order;
+				bool first_member = true;
+				while (!AtEnd() && Peek() != '}') {
+					if (!first_member) {
+						Expect(',');
+					}
+					first_member = false;
+					order.push_back(ParseString());
+					Expect(':');
+					SkipValue();
+					SkipWs();
+				}
+				if (!AtEnd()) {
+					Expect('}');
+				}
+				result[shape_name] = std::move(order);
+			} else {
+				SkipValue();
+			}
+			SkipWs();
+		}
+		if (!AtEnd()) {
+			Expect('}');
+		}
+	}
+
+	bool AtEnd() {
+		SkipWs();
+		return pos >= text.size();
+	}
+	char Peek() {
+		SkipWs();
+		return pos < text.size() ? text[pos] : '\0';
+	}
+	void Expect(char c) {
+		SkipWs();
+		if (pos >= text.size() || text[pos] != c) {
+			throw InvalidInputException("malformed service model JSON at offset %llu (expected '%c')", pos, c);
+		}
+		pos++;
+	}
+	void SkipWs() {
+		while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
+			pos++;
+		}
+	}
+	string ParseString() {
+		Expect('"');
+		string result;
+		while (pos < text.size() && text[pos] != '"') {
+			if (text[pos] == '\\' && pos + 1 < text.size()) {
+				// Member/shape names are plain identifiers; keep escapes verbatim-decoded
+				// only for the simple cases the scanner needs (quote and backslash).
+				pos++;
+				result += text[pos];
+			} else {
+				result += text[pos];
+			}
+			pos++;
+		}
+		Expect('"');
+		return result;
+	}
+	void SkipValue() {
+		SkipWs();
+		if (pos >= text.size()) {
+			return;
+		}
+		char c = text[pos];
+		if (c == '"') {
+			ParseString();
+			return;
+		}
+		if (c == '{' || c == '[') {
+			char open = c;
+			char close = (c == '{') ? '}' : ']';
+			idx_t depth = 0;
+			bool in_string = false;
+			for (; pos < text.size(); pos++) {
+				char ch = text[pos];
+				if (in_string) {
+					if (ch == '\\') {
+						pos++;
+					} else if (ch == '"') {
+						in_string = false;
+					}
+					continue;
+				}
+				if (ch == '"') {
+					in_string = true;
+				} else if (ch == open) {
+					depth++;
+				} else if (ch == close) {
+					depth--;
+					if (depth == 0) {
+						pos++;
+						return;
+					}
+				}
+			}
+			return;
+		}
+		// number / true / false / null
+		while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']') {
+			pos++;
+		}
+	}
+
+	const string &text;
+	idx_t pos = 0;
+};
+
+//! A pagination config value this cut interprets: a plain member name, no JMESPath.
+bool PlainName(JsonView value, string &out) {
+	if (!value.IsString()) {
+		return false;
+	}
+	auto text = FromAws(value.AsString());
+	if (text.empty() || text.find('.') != string::npos || text.find('[') != string::npos ||
+	    text.find("||") != string::npos) {
+		return false;
+	}
+	out = text;
+	return true;
+}
+
+bool IsPlainToken(JsonView parent, const char *key, string &out) {
+	return parent.KeyExists(key) && PlainName(parent.GetObject(key), out);
+}
+
+void ParsePaginators(AwsServiceModel &model, const string &text) {
+	auto doc = ParseJson(text, "paginators-1.json");
+	auto view = doc.View();
+	if (!view.KeyExists("pagination")) {
+		return;
+	}
+	for (const auto &entry : view.GetObject("pagination").GetAllObjects()) {
+		AwsPaginator paginator;
+		auto def = entry.second;
+		paginator.supported = IsPlainToken(def, "input_token", paginator.input_token) &&
+		                      IsPlainToken(def, "output_token", paginator.output_token);
+		// result_key: one plain member name, or a list of them (cloudwatch ListMetrics'
+		// ["Metrics", "OwningAccounts"]); JMESPath expressions stay unsupported.
+		if (paginator.supported && def.KeyExists("result_key")) {
+			auto result_key = def.GetObject("result_key");
+			if (result_key.IsListType()) {
+				auto keys = result_key.AsArray();
+				for (size_t i = 0; paginator.supported && i < keys.GetLength(); i++) {
+					string key;
+					paginator.supported = PlainName(keys[i], key);
+					if (paginator.supported) {
+						paginator.result_keys.push_back(std::move(key));
+					}
+				}
+				paginator.supported = paginator.supported && !paginator.result_keys.empty();
+			} else {
+				string key;
+				paginator.supported = PlainName(result_key, key);
+				if (paginator.supported) {
+					paginator.result_keys.push_back(std::move(key));
+				}
+			}
+		} else {
+			paginator.supported = false;
+		}
+		// more_results (kinesis ListStreams' HasMoreStreams): a plain member name, or the
+		// whole entry is unsupported - ignoring it would paginate past the service's stop.
+		if (paginator.supported && def.KeyExists("more_results")) {
+			paginator.supported = PlainName(def.GetObject("more_results"), paginator.more_results);
+		}
+		if (paginator.supported && def.KeyExists("limit_key")) {
+			paginator.limit_key = FromAws(def.GetString("limit_key"));
+		}
+		if (!paginator.supported) {
+			paginator = AwsPaginator();
+		}
+		model.paginators[FromAws(entry.first)] = std::move(paginator);
+	}
+}
+
+shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const string &service_json,
+                                              const string &paginators_json) {
+	auto model = make_shared_ptr<AwsServiceModel>();
+	model->service_name = service;
+
+	auto doc = ParseJson(service_json, "service-2.json");
+	auto view = doc.View();
+	auto metadata = view.GetObject("metadata");
+	auto get_meta = [&](const char *key) {
+		return metadata.KeyExists(key) ? FromAws(metadata.GetString(key)) : string();
+	};
+	model->api_version = get_meta("apiVersion");
+	model->protocol = get_meta("protocol");
+	if (metadata.KeyExists("protocols") && metadata.GetObject("protocols").IsListType()) {
+		// Dual-protocol services: resolve by botocore's priority order, so the interpreter
+		// speaks what botocore (and the current AWS SDKs) would speak.
+		static const char *const priority[] = {"json", "rest-json", "rest-xml", "smithy-rpc-v2-cbor", "query", "ec2"};
+		auto protocols = metadata.GetArray("protocols");
+		set<string> advertised;
+		for (size_t i = 0; i < protocols.GetLength(); i++) {
+			advertised.insert(FromAws(protocols[i].AsString()));
+		}
+		for (auto candidate : priority) {
+			if (advertised.count(candidate)) {
+				model->protocol = candidate;
+				break;
+			}
+		}
+	}
+	model->json_version = get_meta("jsonVersion");
+	model->target_prefix = get_meta("targetPrefix");
+	model->endpoint_prefix = get_meta("endpointPrefix");
+	model->signing_name = get_meta("signingName");
+	model->signature_version = get_meta("signatureVersion");
+	model->service_id = get_meta("serviceId");
+	model->query_compatible = metadata.KeyExists("awsQueryCompatible");
+
+	for (const auto &entry : view.GetObject("shapes").GetAllObjects()) {
+		auto name = FromAws(entry.first);
+		model->shapes[name] = ParseShape(name, entry.second);
+	}
+	// A member-level "flattened" is collected as the generic gate token "member:flattened"
+	// before the target shapes are known. Refine it now that every shape is parsed: on a
+	// structure member reference C2J merges the trait into the target shape, so the
+	// implementation status is the target's kind - list ("member:flattened", mirroring
+	// "shape:flattened") or map ("member:flattenedMap", mirroring "shape:flattenedMap").
+	// A "flattened" on a list's member or a map's key/value reference keeps its own refused
+	// token: no known model carries one and the serializers do not merge it there. A
+	// "flattened": false is the default wrapped form and gates nothing.
+	for (auto &entry : model->shapes) {
+		auto &shape = entry.second;
+		for (auto &member : shape.members) {
+			auto generic = std::find(member.gate_tokens.begin(), member.gate_tokens.end(), "member:flattened");
+			if (generic == member.gate_tokens.end()) {
+				continue;
+			}
+			if (!member.flattened) {
+				member.gate_tokens.erase(generic);
+				continue;
+			}
+			auto target = model->shapes.find(member.shape);
+			bool is_map = target != model->shapes.end() && target->second.type == AwsShapeType::MAP;
+			*generic = is_map ? "member:flattenedMap" : "member:flattened";
+		}
+		// A list's member / a map's key/value reference: the token sits on the shape.
+		auto generic = std::find(shape.gate_tokens.begin(), shape.gate_tokens.end(), "member:flattened");
+		if (generic != shape.gate_tokens.end()) {
+			*generic = "member:ref:flattened";
+		}
+	}
+	// C2J reference resolution for locationName and xmlNamespace (botocore model.py
+	// resolve_shape_ref): a trait on a member reference overrides the target shape's own,
+	// and a target-shape trait fills in when the reference carries none - so a member
+	// without a locationName takes the target shape's (S3's SSE-KMS / SimplePrefix
+	// renames), and only then the member name. The serializers read only the merged
+	// member/list/map fields, so the merge happens once here, now that every shape is
+	// parsed.
+	for (auto &entry : model->shapes) {
+		auto &shape = entry.second;
+		for (auto &member : shape.members) {
+			auto target = model->shapes.find(member.shape);
+			if (!member.location_name_explicit) {
+				member.location_name = target != model->shapes.end() && !target->second.shape_location_name.empty()
+				                           ? target->second.shape_location_name
+				                           : member.name;
+			}
+			if (member.xml_namespace.empty() && target != model->shapes.end()) {
+				member.xml_namespace = target->second.shape_xml_namespace;
+				member.xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+			}
+		}
+		if (shape.type == AwsShapeType::LIST) {
+			auto target = model->shapes.find(shape.list_member_shape);
+			if (target != model->shapes.end()) {
+				if (shape.list_member_location_name.empty()) {
+					// "" keeps the protocol default ("member") when the target names none.
+					shape.list_member_location_name = target->second.shape_location_name;
+				}
+				if (shape.list_member_xml_namespace.empty()) {
+					shape.list_member_xml_namespace = target->second.shape_xml_namespace;
+					shape.list_member_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+				}
+			}
+		}
+		if (shape.type == AwsShapeType::MAP) {
+			// Same rule for the key/value entry names ("" keeps the "key"/"value" default)
+			// and their xmlns declarations.
+			auto key_target = model->shapes.find(shape.map_key_shape);
+			if (key_target != model->shapes.end()) {
+				if (shape.map_key_location_name.empty()) {
+					shape.map_key_location_name = key_target->second.shape_location_name;
+				}
+				if (shape.map_key_xml_namespace.empty()) {
+					shape.map_key_xml_namespace = key_target->second.shape_xml_namespace;
+					shape.map_key_xml_namespace_prefix = key_target->second.shape_xml_namespace_prefix;
+				}
+			}
+			auto value_target = model->shapes.find(shape.map_value_shape);
+			if (value_target != model->shapes.end()) {
+				if (shape.map_value_location_name.empty()) {
+					shape.map_value_location_name = value_target->second.shape_location_name;
+				}
+				if (shape.map_value_xml_namespace.empty()) {
+					shape.map_value_xml_namespace = value_target->second.shape_xml_namespace;
+					shape.map_value_xml_namespace_prefix = value_target->second.shape_xml_namespace_prefix;
+				}
+			}
+		}
+	}
+	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: recovered
+	// from the raw JSON text, because XML request bodies are ordered (xs:sequence).
+	{
+		auto scanned = MemberOrderScanner(service_json).Scan();
+		for (auto &entry : model->shapes) {
+			auto &shape = entry.second;
+			if (!shape.xml_order.empty() || shape.members.empty()) {
+				continue;
+			}
+			auto it = scanned.find(shape.name);
+			if (it == scanned.end()) {
+				continue;
+			}
+			for (auto &member_name : it->second) {
+				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+					if (shape.members[member_idx].name == member_name) {
+						shape.xml_order.push_back(member_idx);
+						break;
+					}
+				}
+			}
+		}
+	}
+	for (const auto &entry : view.GetObject("operations").GetAllObjects()) {
+		AwsOperation op;
+		op.name = FromAws(entry.first);
+		auto def = entry.second;
+		if (def.KeyExists("http")) {
+			auto http = def.GetObject("http");
+			if (http.KeyExists("method")) {
+				op.http_method = FromAws(http.GetString("method"));
+			}
+			if (http.KeyExists("requestUri")) {
+				op.request_uri = FromAws(http.GetString("requestUri"));
+			}
+		}
+		if (def.KeyExists("input")) {
+			auto input = def.GetObject("input");
+			op.input_shape = FromAws(input.GetString("shape"));
+			// The input reference's locationName/xmlNamespace name the root element of a
+			// rest-xml request without a payload member (route53/s3control style); the
+			// input shape's own fill in when the reference carries none - the same C2J
+			// reference resolution the member merge above applies.
+			if (input.KeyExists("locationName")) {
+				op.input_location_name = FromAws(input.GetString("locationName"));
+			}
+			ParseXmlNamespace(input, op.input_xml_namespace, op.input_xml_namespace_prefix);
+			auto target = model->shapes.find(op.input_shape);
+			if (target != model->shapes.end()) {
+				if (op.input_location_name.empty()) {
+					op.input_location_name = target->second.shape_location_name;
+				}
+				if (op.input_xml_namespace.empty()) {
+					op.input_xml_namespace = target->second.shape_xml_namespace;
+					op.input_xml_namespace_prefix = target->second.shape_xml_namespace_prefix;
+				}
+			}
+		}
+		if (def.KeyExists("output")) {
+			auto output = def.GetObject("output");
+			op.output_shape = FromAws(output.GetString("shape"));
+			if (output.KeyExists("resultWrapper")) {
+				op.result_wrapper = FromAws(output.GetString("resultWrapper"));
+			}
+		}
+		if (def.KeyExists("httpChecksumRequired") && def.GetBool("httpChecksumRequired")) {
+			op.checksum_required = true;
+		}
+		if (def.KeyExists("httpChecksum")) {
+			auto checksum = def.GetObject("httpChecksum");
+			if (checksum.KeyExists("requestChecksumRequired") && checksum.GetBool("requestChecksumRequired")) {
+				op.checksum_required = true;
+			}
+			if (checksum.KeyExists("requestAlgorithmMember")) {
+				op.checksum_algorithm_member = FromAws(checksum.GetString("requestAlgorithmMember"));
+			}
+			if (checksum.KeyExists("requestValidationModeMember")) {
+				op.checksum_validation_member = FromAws(checksum.GetString("requestValidationModeMember"));
+			}
+			if (checksum.KeyExists("responseAlgorithms") && checksum.GetObject("responseAlgorithms").IsListType()) {
+				auto algorithms = checksum.GetArray("responseAlgorithms");
+				for (size_t i = 0; i < algorithms.GetLength(); i++) {
+					op.response_algorithms.push_back(FromAws(algorithms[i].AsString()));
+				}
+			}
+		}
+		if (def.KeyExists("endpoint")) {
+			auto endpoint = def.GetObject("endpoint");
+			if (endpoint.KeyExists("hostPrefix")) {
+				op.host_prefix = FromAws(endpoint.GetString("hostPrefix"));
+			}
+		}
+		if (def.KeyExists("authtype")) {
+			auto authtype = FromAws(def.GetString("authtype"));
+			op.auth_none = authtype == "none";
+			op.unsigned_payload = authtype == "v4-unsigned-body";
+		}
+		if (def.KeyExists("unsignedPayload") && def.GetBool("unsignedPayload")) {
+			op.unsigned_payload = true;
+		}
+		if (def.KeyExists("auth") && def.GetObject("auth").IsListType()) {
+			auto auth = def.GetArray("auth");
+			for (size_t i = 0; i < auth.GetLength(); i++) {
+				if (FromAws(auth[i].AsString()) == "smithy.api#noAuth") {
+					op.auth_none = true;
+				}
+			}
+		}
+		op.endpoint_operation = def.KeyExists("endpointoperation") && def.GetBool("endpointoperation");
+		if (def.KeyExists("staticContextParams")) {
+			for (const auto &entry : def.GetObject("staticContextParams").GetAllObjects()) {
+				if (entry.second.IsObject() && entry.second.KeyExists("value")) {
+					op.static_context_params.emplace_back(
+					    FromAws(entry.first),
+					    FromAws(entry.second.GetObject("value").Materialize().View().WriteCompact()));
+				}
+			}
+		}
+		CollectOperationGateTokens(op, def);
+		model->operations[op.name] = std::move(op);
+	}
+	if (!paginators_json.empty()) {
+		ParsePaginators(*model, paginators_json);
+	}
+	return std::move(model);
+}
+
+//===--------------------------------------------------------------------===//
+// Cache
+//===--------------------------------------------------------------------===//
+
+mutex model_cache_lock;
+unordered_map<string, shared_ptr<const AwsServiceModel>> model_cache;
+
+optional_ptr<const BakedAwsModel> FindBakedModel(const string &service) {
+	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
+		if (StringUtil::CIEquals(BAKED_AWS_MODELS[i]->service, service)) {
+			return BAKED_AWS_MODELS[i];
+		}
+	}
+	return nullptr;
+}
+
+//! The latest api-version directory under <models_path>/<service>, "" when the service has none.
+string LatestApiVersionDir(FileSystem &fs, const string &service_dir) {
+	string latest;
+	fs.ListFiles(service_dir, [&](const string &name, bool is_dir) {
+		if (is_dir && name > latest) {
+			latest = name;
+		}
+	});
+	return latest;
+}
+
+string ReadWholeFile(FileSystem &fs, const string &path) {
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	auto size = NumericCast<idx_t>(handle->GetFileSize());
+	string result;
+	result.resize(size);
+	handle->Read(&result[0], size, 0);
+	return result;
+}
+
+vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_path) {
+	vector<string> result;
+	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
+		result.push_back(BAKED_AWS_MODELS[i]->service);
+	}
+	if (fs && !models_path.empty() && fs->DirectoryExists(models_path)) {
+		fs->ListFiles(models_path, [&](const string &name, bool is_dir) {
+			if (is_dir) {
+				result.push_back(name);
+			}
+		});
+	}
+	return result;
+}
+
+} // namespace
+
+string InflateBakedAwsBlob(const BakedAwsBlob &blob) {
+	// A blob is split into string-literal chunks (aws_baked_models.hpp explains why), so
+	// stream them through one z_stream rather than reassembling a contiguous buffer.
+	string result;
+	result.resize(blob.uncompressed_size);
+	z_stream zs {};
+	auto rc = inflateInit(&zs);
+	if (rc != Z_OK) {
+		throw InternalException("failed to decompress a baked AWS service model (inflateInit rc %d)", rc);
+	}
+	zs.next_out = reinterpret_cast<Bytef *>(&result[0]);
+	zs.avail_out = blob.uncompressed_size;
+	uint32_t remaining = blob.compressed_size;
+	for (uint32_t i = 0; i < blob.chunk_count && rc == Z_OK; i++) {
+		auto len = MinValue<uint32_t>(remaining, BAKED_AWS_CHUNK_BYTES);
+		// zlib's next_in is non-const unless ZLIB_CONST is defined; inflate never writes it.
+		zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(blob.chunks[i]));
+		zs.avail_in = len;
+		remaining -= len;
+		rc = inflate(&zs, i + 1 == blob.chunk_count ? Z_FINISH : Z_NO_FLUSH);
+	}
+	auto total_out = zs.total_out;
+	inflateEnd(&zs);
+	if (rc != Z_STREAM_END || total_out != blob.uncompressed_size) {
+		throw InternalException("failed to decompress a baked AWS service model (zlib rc %d)", rc);
+	}
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// AwsServiceModel
+//===--------------------------------------------------------------------===//
+
+string AwsOperationToKebab(const string &name) {
+	// Mirrors botocore's xform_name ('ListTableBuckets' -> 'list-table-buckets',
+	// 'CreateDBCluster' -> 'create-db-cluster').
+	auto is_upper = [](char c) {
+		return c >= 'A' && c <= 'Z';
+	};
+	auto is_lower = [](char c) {
+		return c >= 'a' && c <= 'z';
+	};
+	string result;
+	for (idx_t i = 0; i < name.size(); i++) {
+		char c = name[i];
+		if (is_upper(c) && i > 0) {
+			char prev = name[i - 1];
+			bool next_is_lower = i + 1 < name.size() && is_lower(name[i + 1]);
+			if (!is_upper(prev) || next_is_lower) {
+				if (prev != '-') {
+					result += '-';
+				}
+			}
+		}
+		result += StringUtil::CharacterToLower(c);
+	}
+	return result;
+}
+
+const AwsOperation &AwsServiceModel::RequireOperation(const string &op_name) const {
+	// Accept the model's PascalCase name directly (case-insensitively) ...
+	auto direct = operations.find(op_name);
+	if (direct != operations.end()) {
+		return direct->second;
+	}
+	// ... and the CLI's kebab-case form.
+	auto lowered = StringUtil::Lower(op_name);
+	for (const auto &entry : operations) {
+		if (AwsOperationToKebab(entry.second.name) == lowered) {
+			return entry.second;
+		}
+	}
+	vector<string> candidates;
+	for (const auto &entry : operations) {
+		candidates.push_back(AwsOperationToKebab(entry.second.name));
+	}
+	throw InvalidInputException("unknown operation '%s' for AWS service '%s'%s", op_name, service_name,
+	                            StringUtil::CandidatesErrorMessage(candidates, lowered, "Did you mean"));
+}
+
+const AwsShape &AwsServiceModel::RequireShape(const string &shape_name) const {
+	auto it = shapes.find(shape_name);
+	if (it == shapes.end()) {
+		throw InternalException("AWS service model '%s' references undefined shape '%s'", service_name, shape_name);
+	}
+	return it->second;
+}
+
+optional_ptr<const AwsPaginator> AwsServiceModel::FindPaginator(const string &operation_name) const {
+	auto it = paginators.find(operation_name);
+	if (it == paginators.end() || !it->second.supported) {
+		return nullptr;
+	}
+	return &it->second;
+}
+
+AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation) {
+	AwsPaginator result;
+	// Only for operations WITHOUT a paginators-1 entry: a modelled entry - interpretable
+	// or not - is botocore's word on how (or whether) the operation paginates. botocore
+	// itself has NO convention fallback (can_paginate() is false for these operations);
+	// paginating them is a deliberate, documented divergence, opted out of with
+	// options.paginate := false.
+	if (model.paginators.find(operation.name) != model.paginators.end()) {
+		return result;
+	}
+	if (operation.input_shape.empty() || operation.output_shape.empty()) {
+		return result;
+	}
+	auto in_it = model.shapes.find(operation.input_shape);
+	auto out_it = model.shapes.find(operation.output_shape);
+	if (in_it == model.shapes.end() || out_it == model.shapes.end()) {
+		return result;
+	}
+	auto &input_shape = in_it->second;
+	auto &output_shape = out_it->second;
+	auto member_of_type = [&](const AwsShape &shape, const char *name, AwsShapeType type) -> const AwsMember * {
+		for (auto &member : shape.members) {
+			if (member.name != name) {
+				continue;
+			}
+			auto target = model.shapes.find(member.shape);
+			if (target != model.shapes.end() && target->second.type == type) {
+				return &member;
+			}
+			return nullptr;
+		}
+		return nullptr;
+	};
+	// The token convention: a STRING token member in the input, answered by the matching
+	// STRING member in the output (Marker-style listings answer with NextMarker).
+	struct TokenPair {
+		const char *input;
+		const char *output;
+		const char *output_fallback;
+	};
+	static constexpr TokenPair TOKEN_PAIRS[] = {
+	    {"NextToken", "NextToken", nullptr},
+	    {"nextToken", "nextToken", nullptr},
+	    {"Marker", "NextMarker", "Marker"},
+	    {"ContinuationToken", "NextContinuationToken", "ContinuationToken"},
+	};
+	for (auto &pair : TOKEN_PAIRS) {
+		if (!member_of_type(input_shape, pair.input, AwsShapeType::STRING)) {
+			continue;
+		}
+		if (member_of_type(output_shape, pair.output, AwsShapeType::STRING)) {
+			result.input_token = pair.input;
+			result.output_token = pair.output;
+			break;
+		}
+		if (pair.output_fallback && member_of_type(output_shape, pair.output_fallback, AwsShapeType::STRING)) {
+			result.input_token = pair.input;
+			result.output_token = pair.output_fallback;
+			break;
+		}
+	}
+	if (result.input_token.empty()) {
+		return result;
+	}
+	// A page-size limit must exist - without one the token pair may not be a listing at all.
+	const AwsMember *limit = member_of_type(input_shape, "MaxResults", AwsShapeType::INTEGER);
+	if (!limit) {
+		limit = member_of_type(input_shape, "maxResults", AwsShapeType::INTEGER);
+	}
+	if (!limit) {
+		limit = member_of_type(input_shape, "MaxResults", AwsShapeType::LONG);
+	}
+	if (!limit) {
+		limit = member_of_type(input_shape, "maxResults", AwsShapeType::LONG);
+	}
+	if (!limit) {
+		return result;
+	}
+	result.limit_key = limit->name;
+	// The listing itself: exactly ONE top-level list member in the output. Zero or several
+	// means the shape of the result is not the convention this fallback understands.
+	for (auto &member : output_shape.members) {
+		auto target = model.shapes.find(member.shape);
+		if (target == model.shapes.end() || target->second.type != AwsShapeType::LIST) {
+			continue;
+		}
+		if (!result.result_keys.empty()) {
+			result.result_keys.clear();
+			return result;
+		}
+		result.result_keys.push_back(member.name);
+	}
+	if (result.result_keys.empty()) {
+		return result;
+	}
+	result.supported = true;
+	return result;
+}
+
+string AwsServiceModel::SigningName() const {
+	return signing_name.empty() ? endpoint_prefix : signing_name;
+}
+
+//===--------------------------------------------------------------------===//
+// Loading
+//===--------------------------------------------------------------------===//
+
+shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
+                                                      const string &models_path) {
+	auto cache_key =
+	    models_path.empty() ? "baked:" + StringUtil::Lower(service) : models_path + ":" + StringUtil::Lower(service);
+	{
+		lock_guard<mutex> guard(model_cache_lock);
+		auto it = model_cache.find(cache_key);
+		if (it != model_cache.end()) {
+			return it->second;
+		}
+	}
+
+	shared_ptr<AwsServiceModel> model;
+	auto &fs = FileSystem::GetFileSystem(context);
+
+	// A models_path takes precedence, so a newer model of a baked service can be tried out.
+	if (!models_path.empty()) {
+		auto service_dir = fs.JoinPath(models_path, StringUtil::Lower(service));
+		if (fs.DirectoryExists(service_dir)) {
+			auto version = LatestApiVersionDir(fs, service_dir);
+			if (!version.empty()) {
+				auto version_dir = fs.JoinPath(service_dir, version);
+				auto service_json = ReadWholeFile(fs, fs.JoinPath(version_dir, "service-2.json"));
+				string paginators_json;
+				auto paginators_path = fs.JoinPath(version_dir, "paginators-1.json");
+				if (fs.FileExists(paginators_path)) {
+					paginators_json = ReadWholeFile(fs, paginators_path);
+				}
+				auto parsed = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+				auto ruleset_path = fs.JoinPath(version_dir, "endpoint-rule-set-1.json");
+				if (fs.FileExists(ruleset_path)) {
+					parsed->endpoint_ruleset_json = ReadWholeFile(fs, ruleset_path);
+				}
+				// Record where the model came from, so callers can tell (and log) that a
+				// models_path overrode a baked model of the same service.
+				parsed->source_path = models_path;
+				model = std::move(parsed);
+			}
+		}
+	}
+	if (!model) {
+		auto baked = FindBakedModel(service);
+		if (baked) {
+			auto service_json = Inflate(baked->service_model);
+			string paginators_json;
+			if (baked->paginators.chunks) {
+				paginators_json = Inflate(baked->paginators);
+			}
+			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json);
+			if (baked->ruleset.chunks) {
+				parsed->endpoint_ruleset_json = Inflate(baked->ruleset);
+			}
+			model = std::move(parsed);
+		}
+	}
+	if (model && !model->endpoint_ruleset_json.empty() &&
+	    (model->service_id == "S3" || model->service_id == "S3 Control")) {
+		// botocore's remove_bucket_from_url_paths_from_model: the S3 endpoint ruleset owns
+		// bucket placement (virtual host, access point, path style), so {Bucket} leaves the
+		// requestUri templates; the Bucket member binds through its contextParam instead.
+		for (auto &entry : model->operations) {
+			auto &uri = entry.second.request_uri;
+			const string bucket_segment = "/{Bucket}";
+			if (StringUtil::StartsWith(uri, bucket_segment)) {
+				uri = uri.substr(bucket_segment.size());
+				if (uri.empty() || uri[0] == '?') {
+					uri = "/" + uri;
+				}
+			}
+			// S3 Control's "{AccountId}." endpoint.hostPrefix is likewise owned by the
+			// ruleset (its url templates already carry {AccountId}); applying both would
+			// double the label - botocore strips the prefix the same way.
+			if (model->service_id == "S3 Control" && entry.second.host_prefix == "{AccountId}.") {
+				entry.second.host_prefix.clear();
+			}
+		}
+	}
+	if (!model) {
+		// Candidates cover the baked set and the models_path directories; with ~445 baked
+		// services, listing every name would drown the message, so only near-misses print.
+		auto candidates = KnownServices(&fs, models_path);
+		throw InvalidInputException(
+		    "unknown AWS service '%s'%s.\n%llu services are built in; other services need a botocore 'data' "
+		    "directory, via options.models_path or SET aws_sdk_models_path",
+		    service, StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean"),
+		    static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
+	}
+
+	// First insert wins: two threads that both missed parse the same model, and the loser
+	// adopts the winner's instance - a model, once handed out, is never replaced, so
+	// anything derived from it (or keyed by it) stays valid for the process lifetime.
+	lock_guard<mutex> guard(model_cache_lock);
+	auto inserted = model_cache.emplace(cache_key, model);
+	return inserted.first->second;
+}
+
+string AwsDnsSuffixForRegion(const string &region) {
+	// Parsed once; partitions.json is a few KB.
+	static mutex partitions_lock;
+	static bool parsed = false;
+	static vector<std::pair<std::regex, string>> partition_patterns;
+	static unordered_map<string, string> explicit_regions;
+
+	lock_guard<mutex> guard(partitions_lock);
+	if (!parsed) {
+		auto doc = ParseJson(Inflate(BAKED_AWS_PARTITIONS), "partitions.json");
+		auto partitions = doc.View().GetArray("partitions");
+		for (size_t partition_idx = 0; partition_idx < partitions.GetLength(); partition_idx++) {
+			const auto &partition = partitions[partition_idx];
+			auto suffix = FromAws(partition.GetObject("outputs").GetString("dnsSuffix"));
+			if (partition.KeyExists("regions")) {
+				for (const auto &entry : partition.GetObject("regions").GetAllObjects()) {
+					explicit_regions[FromAws(entry.first)] = suffix;
+				}
+			}
+			if (partition.KeyExists("regionRegex")) {
+				partition_patterns.emplace_back(std::regex(FromAws(partition.GetString("regionRegex"))), suffix);
+			}
+		}
+		parsed = true;
+	}
+
+	auto it = explicit_regions.find(region);
+	if (it != explicit_regions.end()) {
+		return it->second;
+	}
+	for (const auto &entry : partition_patterns) {
+		if (std::regex_match(region, entry.first)) {
+			return entry.second;
+		}
+	}
+	return "amazonaws.com";
+}
+
+} // namespace duckdb

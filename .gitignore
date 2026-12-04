@@ -12,8 +12,17 @@ test/sql/redshift/serverless/redshift-serverless.env
 /manual_test_with_secrets.sql
 /.manual_test_with_secrets.sql.*
 scripts/__pycache__/
+scripts/aws_sdk_call_conformance/__pycache__/
 test/scripts/__pycache__/
+scripts/aws_sdk_call_conformance/__pycache__/
 
 # Generated fixture environments; resource identifiers and the AWS profile name, never secrets
 test/sql/s3/s3.env
 test/sql/s3tables/s3tables.env
+
+# Local test/measurement scratch output
+stubtest.log
+suite_time.txt
+*.log
+.cache/
+scripts/aws_sdk_call_test/__pycache__/

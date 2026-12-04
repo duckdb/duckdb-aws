@@ -50,6 +50,7 @@ static constexpr const char *NETWORK_VIA_DUCKDB_SETTING = "aws_network_calls_via
 //! Set by AwsInstanceBinding for the duration of an operation, so the process-global
 //! factory can tell which DatabaseInstance an AWS client is being built for.
 static thread_local weak_ptr<DatabaseInstance> bound_instance;
+
 namespace {
 extern mutex fallback_db_mutex;
 extern weak_ptr<DatabaseInstance> fallback_db;
@@ -436,6 +437,117 @@ void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {
 	std::call_once(installed, [] {
 		Aws::Http::SetHttpClientFactory(Aws::MakeShared<DuckDBAwsHttpClientFactory>("DuckDBAwsHttp"));
 	});
+}
+
+AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url_p,
+                                         const vector<pair<string, string>> &request_headers, const string &body,
+                                         idx_t timeout_seconds) {
+	AwsRawHttpResponse result;
+	try {
+		auto &http_util = GetTransport(db);
+		string url = EnsureUrlHasPath(url_p);
+
+		auto params = http_util.InitializeParameters(db, url);
+		if (!params->logger) {
+			params->logger = db.GetLogManager().GlobalLoggerReference();
+		}
+		if (timeout_seconds > 0) {
+			params->timeout = timeout_seconds;
+			params->timeout_usec = 0;
+		}
+		// aws_sdk_call re-signs and retries itself (call_status.attempts counts them), so the
+		// transport must not add its own retry rounds underneath.
+		params->retries = 0;
+		params->retry_quota_throttled = false;
+
+		HTTPHeaders headers(db);
+		string content_type;
+		for (const auto &header : request_headers) {
+			// Same exclusions as DuckDBAwsHttpClient::MakeRequest: the transport (and under wasm
+			// the browser) derives these itself.
+			auto lower = StringUtil::Lower(header.first);
+			if (lower == "host" || lower == "content-length") {
+				continue;
+			}
+			if (lower == "content-type") {
+				content_type = header.second;
+			}
+			headers[header.first] = header.second;
+		}
+
+		unique_ptr<HTTPClient> client;
+		unique_ptr<HTTPResponse> response;
+		string response_body;
+
+		if (method == "GET") {
+			GetRequestInfo info(
+			    url, headers, *params,
+			    [&](const HTTPResponse &) {
+				    response_body.clear();
+				    return true;
+			    },
+			    [&](const_data_ptr_t data, idx_t len) {
+				    response_body.append(const_char_ptr_cast(data), len);
+				    return true;
+			    });
+			info.try_request = true;
+			response = http_util.Request(info, client);
+		} else if (method == "POST") {
+			PostRequestInfo info(url, headers, *params, const_data_ptr_cast(body.c_str()), body.size());
+			info.try_request = true;
+			response = http_util.Request(info, client);
+			response_body = std::move(info.buffer_out);
+		} else if (method == "PUT") {
+			PutRequestInfo info(url, headers, *params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
+			info.try_request = true;
+			response = http_util.Request(info, client);
+		} else if (method == "DELETE") {
+			DeleteRequestInfo info(url, headers, *params);
+			info.try_request = true;
+			response = http_util.Request(info, client);
+		} else if (method == "HEAD") {
+			HeadRequestInfo info(url, headers, *params);
+			info.try_request = true;
+			response = http_util.Request(info, client);
+		} else {
+			throw NotImplementedException("HTTP method %s is not supported for aws_sdk_call", method);
+		}
+		http_util.CloseClient(std::move(client));
+
+		if (!response) {
+			result.error = "No response received";
+			return result;
+		}
+		if (response->status == HTTPStatusCode::INVALID) {
+			result.error = response->GetError();
+			return result;
+		}
+		result.request_made = true;
+		result.status = static_cast<int32_t>(response->status);
+		for (const auto &header : response->headers) {
+			result.headers[header.first] = header.second;
+		}
+		if (response_body.empty()) {
+			response_body = std::move(response->body);
+		}
+		result.body = std::move(response_body);
+	} catch (InterruptException &) {
+		// A cancelled query must stop, not spend MaxAttempts rounds in the caller's backoff loop.
+		throw;
+	} catch (FatalException &) {
+		throw;
+	} catch (NotImplementedException &) {
+		// A programmer error (unsupported method/feature), not a transport failure: retrying it
+		// can never succeed and the message would be buried in a "TransportError" row.
+		throw;
+	} catch (InvalidConfigurationException &) {
+		// "Install httpfs" guidance: actionable immediately, pointless to retry.
+		throw;
+	} catch (std::exception &ex) {
+		result.request_made = false;
+		result.error = ex.what();
+	}
+	return result;
 }
 
 } // namespace duckdb

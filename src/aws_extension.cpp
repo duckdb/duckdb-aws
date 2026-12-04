@@ -9,6 +9,7 @@
 #include "rds/rds_utils.hpp"
 #include "cloudformation_stack_resource.hpp"
 #include "redshift/redshift_utils.hpp"
+#include "aws_sdk_call_functions.hpp"
 #include "s3_metadata_functions.hpp"
 #include "s3tables_functions.hpp"
 #include "s3tables_resource.hpp"
@@ -87,6 +88,21 @@ static void LoadInternal(ExtensionLoader &loader) {
 	S3MetadataFunctions::Register(loader);
 	SystemTablesFunctions::Register(loader);
 	SystemTablesResource::Register(loader);
+
+	// aws_sdk_call: the model-driven interpreter for json/rest-json AWS calls.
+	// GLOBAL scope for the same reason as aws_network_calls_via_duckdb: table functions resolve
+	// settings through contexts the recipe framework may not share a session with.
+	DBConfig::GetConfig(loader.GetDatabaseInstance())
+	    .AddExtensionOption("aws_sdk_models_path",
+	                        "Path to a botocore-style 'data' directory with AWS service models "
+	                        "(<service>/<api-version>/service-2.json). Services found there become callable "
+	                        "through aws_sdk_call in addition to the built-in ones; a directory that contains "
+	                        "a built-in service overrides its baked model - including for the typed functions "
+	                        "- and the override logs a warning naming the directory.",
+	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
+	AwsSdkCallFunctions::Register(loader);
+	RegisterAwsSdkCallApiTests(loader);
+	RegisterAwsXmlTests(loader);
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

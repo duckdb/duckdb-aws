@@ -1,0 +1,52 @@
+# name: test/sql/aws_sdk_models_version.test
+# description: aws_sdk_models_version(): provenance of the baked botocore models. The pinned values change only when scripts/pack_aws_models.py regenerates src/aws_models/ from a new botocore checkout - update them in that commit.
+# group: [sql]
+
+require no_extension_autoloading "EXPECTED: aws_sdk_models_version is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# Provenance and generated_service_count are properties of the checked-in generated sources
+# (aws_baked_support.cpp), so they hold in EVERY build - including one whose
+# AWS_BAKED_SERVICES restricts the compiled-in set (e.g. the six-service wasm default).
+query IIII
+SELECT v.botocore_version, v.botocore_commit, v.botocore_date, v.generated_service_count
+FROM (SELECT aws_sdk_models_version() AS v);
+----
+1.44.17	68dc87f17df7e9645bd73eb81db04c4b956ec865	2026-12-01	455
+
+# service_count is what THIS build compiled in: the full generated set by default, a
+# subset under a restricted AWS_BAKED_SERVICES - never zero, never more than generated.
+query I
+SELECT v.service_count BETWEEN 1 AND v.generated_service_count
+FROM (SELECT aws_sdk_models_version() AS v);
+----
+true
+
+# The dry_run below signs its request; give it fixed credentials and a region so the test
+# is independent of the host's credential chain and environment (nothing is sent).
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET models_version_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
+
+# The baked set resolves without any aws_sdk_models_path: a service far outside the old
+# six-service allowlist binds from the baked models alone (dry_run, nothing sent). The
+# probe self-skips on a restricted build (athena may not be compiled in): the WHERE clause
+# yields no rows there, and bool_and over zero rows coalesces to true. The call is only
+# evaluated for surviving rows - aws_sdk_call_variant is VOLATILE, so it is never
+# constant-folded ahead of the filter.
+query I
+SELECT coalesce(bool_and(
+           ((aws_sdk_call_variant('athena list-work-groups', NULL,
+                                  {dry_run: true, region: 'us-east-1'})::JSON)
+            ->>'$.call_request.url') LIKE 'https://athena.us-east-1%'), true)
+FROM (SELECT aws_sdk_models_version() AS v)
+WHERE v.service_count = v.generated_service_count;
+----
+true

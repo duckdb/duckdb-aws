@@ -1,0 +1,63 @@
+# name: test/sql/s3tables/s3tables_signing.test
+# description: the signed request of the system-tables listing path, pinned offline
+# group: [s3tables]
+
+#              aws_system_tables() / aws_system_table() ride on s3tables ListNamespaces and
+#              GetTableMetadataLocation, whose table-bucket ARN travels as a single
+#              percent-encoded uri label - the request shape where a canonical-path signing
+#              bug surfaces as InvalidSignatureException on every call. This file pins the
+#              WIRE request offline (dry_run; a signature cannot be pinned, it depends on
+#              x-amz-date). The signature itself is guarded twice: byte-for-byte against
+#              botocore's signer by the same two cases in
+#              scripts/aws_sdk_call_conformance/run_sigv4_parity.py, and end-to-end through
+#              src/s3tables_functions.cpp by the stub server, which VERIFIES the SigV4
+#              signature of every s3tables request (test/sql/env/s3tables_interpreter_stub.test).
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# The ARN is ONE path segment, percent-encoded exactly as botocore writes it (':' -> %3A,
+# '/' -> %2F) - never split into path components, never double-encoded on the wire.
+query I
+SELECT call_request.method || ' ' || call_request.url
+FROM aws_sdk_call('s3tables list-namespaces',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/aws-s3'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+GET https://s3tables.us-east-1.amazonaws.com/namespaces/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Faws-s3
+
+query I
+SELECT call_request.method || ' ' || call_request.url
+FROM aws_sdk_call('s3tables get-table-metadata-location',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/aws-s3',
+                             namespace: 'b_bucket', name: 'journal'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+GET https://s3tables.us-east-1.amazonaws.com/tables/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Faws-s3/b_bucket/journal/metadata-location
+
+# Both sign with plain SigV4 (the double-encoding mode): scope service s3tables, and the
+# signature covers host + x-amz-content-sha256 + x-amz-date.
+query I
+SELECT map_extract_value(call_request.headers, 'authorization')
+           LIKE 'AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/%/us-east-1/s3tables/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=%'
+FROM aws_sdk_call('s3tables list-namespaces',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/aws-s3'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+true

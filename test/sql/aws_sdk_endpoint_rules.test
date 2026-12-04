@@ -1,0 +1,110 @@
+# name: test/sql/aws_sdk_endpoint_rules.test
+# description: The endpoint-rules engine: endpoint-rule-set-1.json drives endpoint
+# group: [sql]
+
+#              resolution (region, FIPS, dual-stack, S3 addressing, signing overrides).
+#              The full corpus runs through scripts/aws_sdk_call_conformance/
+#              run_endpoint_tests.py (11,942 official smithy endpointTests vectors);
+#              this pins a representative slice offline against the baked rulesets.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET ep_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY');
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_resolve_endpoint: raw ruleset parameters in, resolved endpoint out
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT aws_sdk_resolve_endpoint('s3tables', '{"Region": "eu-central-1"}');
+----
+{"url":"https://s3tables.eu-central-1.amazonaws.com"}
+
+query I
+SELECT aws_sdk_resolve_endpoint('s3tables', '{"Region": "eu-central-1", "UseFIPS": true}');
+----
+{"url":"https://s3tables-fips.eu-central-1.amazonaws.com"}
+
+query I
+SELECT aws_sdk_resolve_endpoint('cloudformation', '{"Region": "eu-central-1", "UseDualStack": true}');
+----
+{"url":"https://cloudformation.eu-central-1.api.aws"}
+
+# S3 virtual hosting comes out of the ruleset; a dotted bucket stays path-style.
+query I
+SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "my-bucket"}');
+----
+{"url":"https://my-bucket.s3.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+query I
+SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "dotted.bucket"}');
+----
+{"url":"https://s3.eu-central-1.amazonaws.com/dotted.bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+query I
+SELECT aws_sdk_resolve_endpoint('s3', '{"Region": "eu-central-1", "Bucket": "my-bucket", "ForcePathStyle": true}');
+----
+{"url":"https://s3.eu-central-1.amazonaws.com/my-bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+# An S3 access-point ARN resolves to the access-point host and keeps SigV4.
+query I
+SELECT aws_sdk_resolve_endpoint('s3',
+    '{"Region": "eu-central-1", "Bucket": "arn:aws:s3:eu-central-1:123456789012:accesspoint/myap"}');
+----
+{"url":"https://myap-123456789012.s3-accesspoint.eu-central-1.amazonaws.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+# A custom endpoint flows through the rules as SDK::Endpoint: an IP host is never
+# virtual-hosted, a name host is.
+query I
+SELECT aws_sdk_resolve_endpoint('s3',
+    '{"Region": "eu-central-1", "Bucket": "my-bucket", "Endpoint": "http://127.0.0.1:9000"}');
+----
+{"url":"http://127.0.0.1:9000/my-bucket","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+query I
+SELECT aws_sdk_resolve_endpoint('s3',
+    '{"Region": "eu-central-1", "Bucket": "my-bucket", "Endpoint": "https://minio.example.com"}');
+----
+{"url":"https://my-bucket.minio.example.com","signingName":"s3","signingRegion":"eu-central-1","disableDoubleEncoding":true}
+
+# Error rules surface as errors (FIPS+custom endpoint is a modelled contradiction).
+query I
+SELECT aws_sdk_resolve_endpoint('s3tables',
+    '{"Region": "eu-central-1", "UseFIPS": true, "Endpoint": "https://example.com"}');
+----
+{"error":"endpoint rules: Invalid Configuration: FIPS and custom endpoint are not supported"}
+
+#===----------------------------------------------------------------------===#
+# The resolution drives aws_sdk_call itself (dry_run shows the final request URL)
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, region: 'eu-central-1', fips: true});
+----
+https://s3tables-fips.eu-central-1.amazonaws.com/buckets
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('cloudformation describe-stacks',
+                  options := {dry_run: true, region: 'eu-central-1', dualstack: true});
+----
+https://cloudformation.eu-central-1.api.aws
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'my-bucket'},
+                  options := {dry_run: true, region: 'eu-central-1', force_path_style: true});
+----
+https://s3.eu-central-1.amazonaws.com/my-bucket
