@@ -194,6 +194,22 @@ def main():
                 != common.canonical_xml(b"<l><LogEntry>a</LogEntry><LogEntry>b</LogEntry></l>"),
                 "a list whose element name merely ENDS in 'entry' is a sequence and must "
                 "stay order-compared")
+    form_ct = "application/x-www-form-urlencoded; charset=utf-8"
+    suite.check("comparator:form-body-order-is-wire",
+                common.canonical_body(b"Action=X&Version=1&B=2&A=1", form_ct)
+                != common.canonical_body(b"Action=X&Version=1&A=1&B=2", form_ct),
+                "query-protocol form bodies compare as raw bytes: parameter order (Action, "
+                "Version, then the caller's member order) is part of the wire contract")
+    suite.check("comparator:form-body-encoding-is-wire",
+                common.canonical_body(b"Action=X&V=a+b", form_ct)
+                != common.canonical_body(b"Action=X&V=a%20b", form_ct),
+                "'+' vs %20 for a space in a form body is a byte difference the comparison "
+                "must see (botocore sends '+')")
+    suite.check("comparator:form-body-sigv2-params-stripped",
+                common.canonical_body(b"Action=X&Signature=abc&AWSAccessKeyId=k", form_ct)
+                == common.canonical_body(b"Action=X&Signature=zzz&AWSAccessKeyId=q", form_ct),
+                "SigV2 signature parameters are the form-body equivalent of the stripped "
+                "Authorization header and must not fail the comparison")
     # CBOR: bytes "hi" (0x42 6869) vs the text string "aGk=" spelling its base64
     cbor_bytes = bytes([0x42]) + b"hi"
     cbor_text = bytes([0x64]) + b"aGk="
