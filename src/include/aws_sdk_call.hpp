@@ -37,6 +37,10 @@ struct AwsCallOptions {
 	//! endpoint for the region - see ResolveAwsSdkEndpoint.
 	string endpoint;
 	string secret;
+	//! options.unsigned (awscli --no-sign-request): credentials are never resolved and the
+	//! request is sent anonymous (no SigV4). Exclusive with `secret` - a named identity
+	//! contradicts "anonymous".
+	bool unsigned_request = false;
 	//! Where service models come from: "" (the aws_sdk_models_source setting decides, default
 	//! 'baked'), 'baked' (the models compiled into the extension), or a botocore-layout folder
 	//! that is then the ONLY model source. 'cli' is reserved and refused.

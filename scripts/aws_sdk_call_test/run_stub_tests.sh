@@ -73,5 +73,6 @@ else
     "$UNITTEST" "test/sql/env/aws_sdk_call_api_tests_stub.test"
 fi
 run_required "test/sql/env/aws_sdk_call_xml_stub.test"
+run_required "test/sql/env/aws_sdk_call_unsigned_stub.test"
 run_required "test/sql/env/aws_bucket_region_cache_stub.test"
 run_required "test/sql/env/aws_bucket_region_cache_endpoint_scope.test"

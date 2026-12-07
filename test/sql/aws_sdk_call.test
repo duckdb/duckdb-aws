@@ -903,6 +903,45 @@ FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, regi
 ----
 unknown option 'regio'
 
+#===----------------------------------------------------------------------===#
+# options.unsigned (awscli --no-sign-request): anonymous requests
+#===----------------------------------------------------------------------===#
+
+# Credentials are never resolved and the request goes out anonymous - no Authorization
+# header - even though fixture_secret exists and would otherwise sign.
+query II
+SELECT call_status.ok, list_contains(map_keys(call_request.headers), 'Authorization')
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {dry_run: true, unsigned: true, region: 'us-east-1'});
+----
+true	false
+
+# The scalar form, same thing.
+query I
+SELECT lower((aws_sdk_call('sts get-caller-identity',
+        options := {dry_run: true, unsigned: true, region: 'us-east-1'})
+        .call_request.headers)::VARCHAR) NOT LIKE '%authorization%';
+----
+true
+
+# One chunk mixing an unsigned row (first - the poisoning direction) and a signed row:
+# the per-chunk credential cache is keyed by auth class, so the unsigned row's empty
+# resolution is never reused by the signed one, nor the reverse.
+query II
+SELECT u, lower((aws_sdk_call('sts get-caller-identity',
+           options := {dry_run: true, unsigned: u, region: 'us-east-1'})
+           .call_request.headers)::VARCHAR) LIKE '%authorization%'
+FROM (VALUES (true), (false)) t(u) ORDER BY u;
+----
+false	true
+true	false
+
+# A named identity contradicts "anonymous": the combination is refused.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true, unsigned: true, secret: 'fixture_secret'});
+----
+options.unsigned cannot be combined with options.secret
+
 # The pagination option keys (CLI --max-items / --page-size parity) validate at bind.
 statement error
 FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, max_items: 0});

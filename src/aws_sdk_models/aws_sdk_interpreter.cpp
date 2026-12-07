@@ -1786,6 +1786,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			result.endpoint = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
 		} else if (key == "secret") {
 			result.secret = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "unsigned") {
+			result.unsigned_request = BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
 		} else if (key == "models_source") {
 			result.models_source = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
 			// Spelling only ('' and the reserved 'cli' are refused here); a folder value is
@@ -1880,12 +1882,13 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 				                            mode);
 			}
 		} else {
-			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
-			                            "retry, timeout, paginate, max_items, page_size, empty_status, on_error, "
-			                            "dry_run, models_source, max_body_size, "
-			                            "fips, dualstack, force_path_style, accelerate, disable_request_compression, "
-			                            "request_min_compression_size_bytes",
-			                            entry.first);
+			throw InvalidInputException(
+			    "aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
+			    "unsigned, retry, timeout, paginate, max_items, page_size, empty_status, on_error, "
+			    "dry_run, models_source, max_body_size, "
+			    "fips, dualstack, force_path_style, accelerate, disable_request_compression, "
+			    "request_min_compression_size_bytes",
+			    entry.first);
 		}
 	}
 	return result;
@@ -2272,9 +2275,11 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	result.url = wire_url;
 	result.body = std::move(unsigned_request.body);
 
-	if (operation.auth_none) {
+	if (operation.auth_none || (options && options->unsigned_request)) {
 		// authtype none / smithy.api#noAuth (e.g. sts AssumeRoleWithWebIdentity): the request
-		// must go out unsigned - credentials may not even exist for these calls.
+		// must go out unsigned - credentials may not even exist for these calls. Same under
+		// options.unsigned (awscli --no-sign-request): credentials were never resolved and
+		// the request goes out anonymous by request.
 		result.headers = std::move(wire_headers);
 		return result;
 	}

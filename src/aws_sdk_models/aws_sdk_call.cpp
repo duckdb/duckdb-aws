@@ -827,12 +827,15 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		job.options.json_pages = true;
 		job.op = AwsSdkCall::Resolve(context, StringValue::Get(op_value), job.options.models_source);
 		// The auth class is part of the key: resolution skips credentials for an auth-none op
-		// with no named secret but THROWS for a signed op, so an auth-none row's null
-		// resolution must never be reused by a signed row. The modeled target is part of the
-		// key too: two buckets in one chunk may resolve DIFFERENT scoped secrets, so a row's
+		// with no named secret, is SKIPPED entirely under options.unsigned, but THROWS for a
+		// signed op, so neither an auth-none row's null resolution nor an unsigned row's empty
+		// one may ever be reused by a signed row. The modeled target is part of the key too:
+		// two buckets in one chunk may resolve DIFFERENT scoped secrets, so a row's
 		// credentials must never be reused for a row acting on another target.
 		// "\n" cannot appear in a secret name, region option or S3 bucket name.
-		auto auth_class = (job.op.operation && job.op.operation->auth_none) ? "n\n" : "s\n";
+		auto auth_class = job.options.unsigned_request                        ? "u\n"
+		                  : (job.op.operation && job.op.operation->auth_none) ? "n\n"
+		                                                                      : "s\n";
 		auto target_path = job.options.secret.empty() ? AwsSdkCallTargetPath(job.op, job.inputs) : string();
 		auto cache_key = auth_class + job.options.secret + "\n" + job.options.region + "\n" + target_path;
 		auto cached = resolved_cache.find(cache_key);
