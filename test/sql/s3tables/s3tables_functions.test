@@ -105,7 +105,7 @@ CREATE SECRET s3tables_b (TYPE aws, KEY_ID 'AKIAIOSFODNN7EXAMPLE', SECRET 'bogus
 statement error
 SELECT * FROM s3tables_table_buckets('eu-central-1');
 ----
-Found 2 secrets of type "aws"
+Found 2 secrets of type "aws" with equally specific scopes
 
 statement error
 SELECT * FROM s3tables_table_buckets('eu-central-1', secret := 'no_such_secret');

@@ -232,9 +232,12 @@ struct S3Access {
 };
 
 //! Credentials resolve exactly as for the other control-plane functions, so listing, creating and
-//! deleting never disagree about who is acting; see FindAwsSecret for the ambiguity rules.
-S3Access ResolveAccess(ClientContext &context, const string &secret_name, const string &explicit_region) {
-	auto entry = FindAwsSecret(context, secret_name);
+//! deleting never disagree about who is acting; see FindAwsSecret for the resolution rules.
+//! `bucket` is the bucket the call acts on: a secret scoped to it is picked for it, exactly as the
+//! file system picks a secret for reading its objects. Empty for account-level calls.
+S3Access ResolveAccess(ClientContext &context, const string &secret_name, const string &explicit_region,
+                       const string &bucket) {
+	auto entry = FindAwsSecret(context, secret_name, bucket.empty() ? string() : "s3://" + bucket);
 	auto &secret = entry->secret->Cast<KeyValueSecret>();
 	S3Access access {CredentialsProviderFromSecret(secret, "S3"),
 	                 Aws::S3::S3ClientConfiguration(BuildClientConfigWithCa()), string()};
@@ -536,7 +539,7 @@ unique_ptr<GlobalTableFunctionState> S3BucketsInit(ClientContext &context, Table
 	auto &data = input.bind_data->Cast<S3BucketsBindData>();
 	CheckExternalAccess(context, data);
 	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
-	auto access = ResolveAccess(context, data.secret_name, data.region);
+	auto access = ResolveAccess(context, data.secret_name, data.region, "");
 
 	auto result = make_uniq<S3BucketsState>();
 	result->client = MakeClient(access, FromAws(access.config.region));
@@ -637,7 +640,7 @@ void CreateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	}
 	state.done = true;
 
-	auto access = ResolveAccess(context, data.secret_name, data.region);
+	auto access = ResolveAccess(context, data.secret_name, data.region, data.name);
 	// The SDK would quietly fall back to us-east-1; a bucket is too durable to place by accident.
 	if (access.region.empty()) {
 		throw InvalidInputException(
@@ -762,7 +765,7 @@ void GetBucketFun(ClientContext &context, TableFunctionInput &input, DataChunk &
 	}
 	state.done = true;
 
-	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
+	auto access = ResolveAccess(context, data.secret_name, data.bucket.region, data.bucket.name);
 	auto region = LocateBucket(access, data.bucket.name);
 	auto client = MakeClient(access, region);
 
@@ -808,7 +811,7 @@ void BucketTagsFun(ClientContext &context, TableFunctionInput &input, DataChunk 
 	auto &state = input.global_state->Cast<TagsState>();
 
 	if (!state.ran) {
-		auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
+		auto access = ResolveAccess(context, data.secret_name, data.bucket.region, data.bucket.name);
 		auto region = LocateBucket(access, data.bucket.name);
 		auto client = MakeClient(access, region);
 		for (auto &tag : GetTags(*client, data.bucket.name)) {
@@ -879,7 +882,7 @@ void UpdateBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	}
 	state.done = true;
 
-	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
+	auto access = ResolveAccess(context, data.secret_name, data.bucket.region, data.bucket.name);
 	auto region = LocateBucket(access, data.bucket.name);
 	auto client = MakeClient(access, region);
 	const auto &name = data.bucket.name;
@@ -968,7 +971,7 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &input, DataChun
 	}
 	state.done = true;
 
-	auto access = ResolveAccess(context, data.secret_name, data.bucket.region);
+	auto access = ResolveAccess(context, data.secret_name, data.bucket.region, data.bucket.name);
 	auto region = LocateBucket(access, data.bucket.name);
 	auto client = MakeClient(access, region);
 	const auto &name = data.bucket.name;
