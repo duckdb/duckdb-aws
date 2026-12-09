@@ -20,6 +20,10 @@ if(NOT DUCKDB_AWS_GIT_SHA)
 endif()
 add_compile_definitions(DUCKDB_AWS_GIT_SHA="${DUCKDB_AWS_GIT_SHA}")
 
+# The aws_sdk_models source lists (library core + extension-only part) live next
+# to the library.
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/aws_sdk_models/sources.cmake)
+
 set(EXTENSION_SOURCES
     src/arn.cpp
     src/arn_storage.cpp
@@ -44,15 +48,53 @@ set(EXTENSION_SOURCES
     src/s3_resource.cpp
     src/utils/host_extension.cpp
     src/utils/utils.cpp)
+foreach(src IN LISTS AWS_SDK_MODELS_EXTENSION_SOURCES_REL)
+  list(APPEND EXTENSION_SOURCES src/aws_sdk_models/${src})
+endforeach()
+
+# AWS_BAKED_SERVICES restricts which generated service models compile in: a
+# semicolon list of service names, or "all". Default: all services (~4.5 MB
+# compressed); on wasm the six the typed functions use, because the extra
+# download matters in a browser and the rest stays reachable via
+# aws_sdk_models_path.
+if(EMSCRIPTEN)
+  set(AWS_BAKED_SERVICES_DEFAULT
+      "cloudformation;rds;redshift;redshift-serverless;s3;s3tables")
+else()
+  set(AWS_BAKED_SERVICES_DEFAULT "all")
+endif()
+set(AWS_BAKED_SERVICES
+    "${AWS_BAKED_SERVICES_DEFAULT}"
+    CACHE
+      STRING
+      "Baked AWS service models: a semicolon list of botocore service names, or \"all\""
+)
+
+# The aws_sdk_models library core, baked models and per-service model targets.
+# The include guards the targets, so a second consumer in the same build tree
+# (another extension vendoring the library) shares them; see
+# src/aws_sdk_models/aws_sdk_models.cmake.
+if(DUCKDB_EXPORT_SET)
+  set_property(GLOBAL PROPERTY AWS_SDK_MODELS_EXPORT_SET "${DUCKDB_EXPORT_SET}")
+endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/aws_sdk_models/aws_sdk_models.cmake)
+if(AWS_BAKED_SERVICES STREQUAL "all" OR AWS_BAKED_SERVICES STREQUAL "")
+  set(AWS_SELECTED_BAKED_SERVICES "all")
+else()
+  set(AWS_SELECTED_BAKED_SERVICES ${AWS_BAKED_SERVICES})
+endif()
+
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 
 # On wasm the loadable target is an archive and DuckDB produces the side module
 # in a separate emcc step that links only what this variable names;
 # target_link_libraries below does not reach it. Without the SDK archives the
-# module imports every out-of-line Aws:: symbol from the host and fails to load.
+# module imports every out-of-line Aws:: symbol from the host and fails to load;
+# the aws_sdk_models archives (core + selected models) ride the same way.
 if(EMSCRIPTEN)
   set(DUCKDB_EXTENSION_AWS_LINKED_LIBS
-      "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a")
+      "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a;${CMAKE_CURRENT_BINARY_DIR}/libduckdb_aws*.a"
+  )
 endif()
 
 set(PARAMETERS "-warnings")
@@ -74,15 +116,24 @@ find_package(
              s3tables
              s3)
 
+# The aws_sdk_models library core carries no aws-sdk-cpp: it needs only DuckDB
+# headers and zlib (the baked model blobs decompress through it).
+target_link_libraries(duckdb_aws_sdk_models ZLIB::ZLIB)
+
 # Build static lib
 target_include_directories(${EXTENSION_NAME}
                            PUBLIC $<BUILD_INTERFACE:${AWSSDK_INCLUDE_DIRS}>)
-target_link_libraries(${EXTENSION_NAME} ${AWSSDK_LINK_LIBRARIES})
+target_link_libraries(${EXTENSION_NAME} ${AWSSDK_LINK_LIBRARIES} ZLIB::ZLIB)
+duckdb_aws_sdk_models_link(${EXTENSION_NAME} SERVICES
+                           ${AWS_SELECTED_BAKED_SERVICES})
 
 # Build loadable binary
 target_include_directories(aws_loadable_extension
                            PRIVATE $<BUILD_INTERFACE:${AWSSDK_INCLUDE_DIRS}>)
-target_link_libraries(aws_loadable_extension ${AWSSDK_LINK_LIBRARIES})
+target_link_libraries(aws_loadable_extension ${AWSSDK_LINK_LIBRARIES}
+                      ZLIB::ZLIB)
+duckdb_aws_sdk_models_link(aws_loadable_extension SERVICES
+                           ${AWS_SELECTED_BAKED_SERVICES})
 
 install(
   TARGETS ${EXTENSION_NAME}

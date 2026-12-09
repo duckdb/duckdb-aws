@@ -75,6 +75,12 @@ jobs:
           export AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/credentials";
           make test
 
+      - name: Run aws_sdk_call stub suites
+        shell: bash
+        run: |
+          # Offline: a local stub server plays the AWS endpoints, see scripts/aws_sdk_call_test/README.md
+          scripts/aws_sdk_call_test/run_stub_tests.sh ./build/release/test/unittest
+
       - name: Run Env tests
         shell: bash
         env:

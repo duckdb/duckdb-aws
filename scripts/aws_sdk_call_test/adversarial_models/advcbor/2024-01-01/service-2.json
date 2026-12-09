@@ -1,0 +1,41 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "advcbor",
+  "protocol": "smithy-rpc-v2-cbor",
+  "protocols": [
+   "smithy-rpc-v2-cbor"
+  ],
+  "serviceFullName": "Adversarial CBOR test service for aws_sdk_call",
+  "serviceId": "AdvCbor",
+  "signatureVersion": "v4",
+  "targetPrefix": "AdvCbor",
+  "uid": "advcbor-2024-01-01"
+ },
+ "operations": {
+  "GetCborThing": {
+   "name": "GetCborThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/"
+   },
+   "output": {
+    "shape": "CborThingResponse"
+   }
+  }
+ },
+ "shapes": {
+  "String": {
+   "type": "string"
+  },
+  "CborThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  }
+ }
+}

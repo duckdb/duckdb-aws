@@ -648,6 +648,90 @@ Signatures:
 - `aws_system_table_families()`
 <!-- /generated -->
 
+## Calling any AWS API: `aws_sdk_call`
+
+`aws_sdk_call` calls any operation of any AWS service directly from SQL. There is no
+per-service client code: the extension embeds the service models that the AWS CLI and
+botocore are generated from, and a model-driven interpreter builds, signs, sends and
+parses each request from them. Operations are named in CLI vocabulary.
+
+```sql
+-- as a table: one row per item of the primary result key, model-typed columns
+FROM aws_sdk_call('sts get-caller-identity', options := {region: 'eu-central-1'});
+FROM aws_sdk_call('s3 list-buckets');
+FROM aws_sdk_call('ec2 describe-instances', inputs := {Filters: [{Name: 'instance-type', Values: ['t3.micro']}]});
+
+-- as a scalar: one call per row, the whole response as a VARIANT
+SELECT aws_sdk_call('sts get-caller-identity', options := {region: 'eu-central-1'});
+SELECT name, aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: name}).output.LocationConstraint
+FROM aws_sdk_call('s3 list-buckets');
+```
+
+Both entry points share one signature: `op` is positional (`'<service> <operation>'`),
+`inputs` and `options` are keyword-only and may be omitted. `inputs` is the operation's
+input as a STRUCT (or the JSON string `aws <service> <operation> --cli-input-json` would
+take); the table function additionally accepts `output_format := 'columns'` (default) or
+`'variant'`.
+
+Options (`options := {...}`):
+
+- `region`, `endpoint`, `secret` - where to send the call and which secret signs it. The
+  region falls back to the secret's region, `s3_region`, `AWS_REGION`/`AWS_DEFAULT_REGION`
+  and the profile, in that order; the secret falls back to the default AWS secret.
+- `retry` (a count, or `{mode, max_attempts, base, cap}`), `timeout`, `max_body_size`.
+- `paginate` (default true for operations with a paginator), `max_items`, `page_size`,
+  `empty_status` - the paging controls of the CLI.
+- `fips`, `dualstack`, `force_path_style`, `accelerate` - endpoint flavors.
+- `on_error` - `'status'` (default) or `'raise'`, see below.
+- `dry_run` - build and sign the request without sending it; the result carries it as
+  `call_request` (method, url, headers, body), with the real call's output columns NULL.
+- `disable_request_compression`, `request_min_compression_size_bytes`, `models_path`.
+
+Every result starts with a `call_status` column (`type`, `http_status`, `error_code`,
+`error_message`, `request_id`, paging fields). There are two error channels: a **service**
+error (the call reached AWS and AWS said no) is a row whose `call_status` tells the story,
+so a listing over many accounts or regions does not abort on the first denied call
+(`on_error := 'raise'` turns it into an exception); a **bind-time refusal** - an unknown
+service, operation or input member, a missing required member, an unimplemented model
+trait - is always an exception, raised before anything is sent.
+
+The interpreter never sends a best-effort request. A model expresses wire behaviour
+through traits, and resolving an operation collects every trait it depends on and refuses
+the operation up front - `dry_run` included - unless every one of them is implemented.
+`aws_sdk_implemented_traits()` lists the implemented set; `aws_sdk_resolve_endpoint(op,
+options)` shows the endpoint a call would use; `aws_sdk_customizations()` lists the
+botocore-parity customizations applied on top of the models.
+
+The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; see
+[NOTICE](NOTICE)), stored compressed per service and decompressed lazily on first use.
+
+- `aws_sdk_models_version()` reports the baked provenance:
+  `STRUCT(botocore_version, botocore_commit, botocore_date, service_count,
+  generated_service_count)` - `service_count` is what this build compiled in,
+  `generated_service_count` what the generator emitted (they differ only when
+  `AWS_BAKED_SERVICES` restricts the set).
+- `SET aws_sdk_models_path = '/path/to/botocore/data'` is an **override**, not the way to
+  reach other services: a directory that contains a service shadows its baked model (with
+  a logged warning), e.g. to try a newer model revision. Services absent from both the
+  baked set and the directory are unknown.
+- The baked set is selectable at build time with the CMake option `AWS_BAKED_SERVICES`
+  (semicolon list of botocore service names, or `all`, the default). Wasm builds default
+  to `cloudformation;rds;redshift;redshift-serverless;s3;s3tables` to keep the browser
+  download small; the rest stays reachable via `aws_sdk_models_path`.
+- `scripts/pack_aws_models.py` regenerates `src/aws_sdk_models/aws_models/` from a botocore
+  checkout.
+
+### Seeing which secret and region a call resolves to
+
+A `dry_run` call builds and signs the request without sending it, so it shows exactly what
+would go on the wire - the host carries the resolved region:
+
+```sql
+SELECT aws_sdk_call('sts get-caller-identity', options :=
+                            {dry_run: true, secret: 'my_secret'}).call_request.url;
+-- https://sts.eu-central-1.amazonaws.com
+```
+
 ## Tests
 
 - [Redshift test setup](test/sql/redshift/README.md)

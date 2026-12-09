@@ -1,0 +1,93 @@
+# name: test/sql/aws_sdk_call_auth_none.test
+# description: operations with authtype none run without any credentials.
+# group: [sql]
+
+# sts assume-role-with-web-identity (and the other noAuth operations) send UNSIGNED
+# requests: they must work with no secret anywhere - that is their point, the web identity
+# token IS the credential. Credential resolution used to run unconditionally and failed the
+# call with "No AWS credentials found" before the auth-none branch was ever reached.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# No secrets exist, and the lazy default credential-chain secret is off.
+statement ok
+SET GLOBAL aws_default_credentials=false;
+
+# dry_run shows the request this would send: no Authorization header, no signing.
+query II
+SELECT call_status.ok, list_contains(map_keys(call_request.headers), 'Authorization')
+FROM aws_sdk_call('sts assume-role-with-web-identity',
+                  inputs := {RoleArn: 'arn:aws:iam::123456789012:role/r',
+                             RoleSessionName: 's', WebIdentityToken: 't'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+true	false
+
+# The scalar form, same thing.
+query I
+SELECT (aws_sdk_call('sts assume-role-with-web-identity', inputs :=
+                             {RoleArn: 'arn:aws:iam::123456789012:role/r',
+                              RoleSessionName: 's', WebIdentityToken: 't'}, options :=
+                             {dry_run: true, region: 'us-east-1'}).call_status.ok)::VARCHAR;
+----
+true
+
+# A SIGNED operation without credentials still refuses with the usual guidance.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true, region: 'us-east-1'});
+----
+No AWS credentials found
+
+# A secret the caller NAMES must still resolve, even for a no-auth operation: a typo'd
+# name never passes silently.
+statement error
+FROM aws_sdk_call('sts assume-role-with-web-identity',
+                  inputs := {RoleArn: 'arn:aws:iam::123456789012:role/r',
+                             RoleSessionName: 's', WebIdentityToken: 't'},
+                  options := {dry_run: true, region: 'us-east-1', secret: 'no_such_secret'});
+----
+no_such_secret
+
+# A mixed chunk must not leak the lenient auth-none resolution into a signed row: the
+# per-chunk credential cache is keyed by auth class, so the signed row still refuses.
+# (Order matters for the regression: the auth-none row resolves FIRST and caches.)
+statement error
+SELECT aws_sdk_call(op, inputs :=
+                            CASE WHEN op = 'sts get-caller-identity' THEN NULL
+                                 ELSE {RoleArn: 'arn:aws:iam::123456789012:role/r',
+                                       RoleSessionName: 's', WebIdentityToken: 't'} END, options :=
+                            {dry_run: true, region: 'us-east-1'})
+FROM (VALUES ('sts assume-role-with-web-identity'), ('sts get-caller-identity')) t(op);
+----
+No AWS credentials found
+
+# Same chunk, signed row first: errors identically (the failure must be order-independent).
+statement error
+SELECT aws_sdk_call(op, inputs :=
+                            CASE WHEN op = 'sts get-caller-identity' THEN NULL
+                                 ELSE {RoleArn: 'arn:aws:iam::123456789012:role/r',
+                                       RoleSessionName: 's', WebIdentityToken: 't'} END, options :=
+                            {dry_run: true, region: 'us-east-1'})
+FROM (VALUES ('sts get-caller-identity'), ('sts assume-role-with-web-identity')) t(op);
+----
+No AWS credentials found
+
+# Two auth-none rows in one chunk still proceed unsigned - the lenient path is intact.
+query I
+SELECT ((aws_sdk_call('sts assume-role-with-web-identity', inputs :=
+                              {RoleArn: 'arn:aws:iam::123456789012:role/' || r,
+                               RoleSessionName: 's', WebIdentityToken: 't'}, options :=
+                              {dry_run: true, region: 'us-east-1'})).call_status.ok)::VARCHAR
+FROM range(2) t(r);
+----
+true
+true

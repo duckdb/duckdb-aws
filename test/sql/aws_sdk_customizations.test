@@ -1,0 +1,440 @@
+# name: test/sql/aws_sdk_customizations.test
+# description: The baked customization overlay's rules and every rule's behavior, offline.
+# group: [sql]
+
+#              botocore keeps client behavior OUTSIDE the service models (handlers.py
+#              BUILTIN_HANDLERS); the interpreter mirrors the wire- and output-affecting
+#              ones as the customization overlay (scripts/aws_customizations.json, baked
+#              next to the models, rule interpreters in src/aws_sdk_customizations.cpp).
+#              This test pins the overlay's rules verbatim and exercises each rule kind:
+#              dry_run requests for the input/request phases (nothing is sent),
+#              aws_sdk_parse_response fixtures for the response/error phases. Byte parity
+#              with botocore itself is proven by
+#              scripts/aws_sdk_call_conformance/run_customizations_oracle.py
+#              (make conformance-customizations); docs/aws_sdk_call_customizations.md is
+#              the audit of all botocore entries, mirrored and deliberately skipped alike.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+# The response fixtures navigate parse_response output with the JSON operators.
+require json
+
+# This test is offline by construction; never skip on an HTTP-looking error message.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET customization_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'eu-central-1'
+);
+
+#===----------------------------------------------------------------------===#
+# The overlay's rule table, pinned verbatim (model patches, retry behavior and
+# service aliases included - everything data-driven shows up here)
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT service, operation, phase, kind, handler FROM aws_sdk_customizations()
+ORDER BY service, phase, kind, handler, operation;
+----
+*	*	request	recursion_detection_header	add_recursion_detection_header
+apigateway	*	request	header	add_accept_header
+autoscaling	CreateLaunchConfiguration	input	encode_base64	base64_encode_user_data
+cloudformation	GetTemplate	response	decode_json	json_decode_template_body
+cloudsearchdomain	Search	request	get_to_post	change_get_to_post
+ec2	RunInstances	input	encode_base64	base64_encode_user_data
+ec2	GetConsoleOutput	response	decode_base64	decode_console_output
+glacier	*	input	default_input	inject_account_id
+glacier	UploadArchive	request	checksum_tree_hash	add_glacier_checksums
+glacier	UploadMultipartPart	request	checksum_tree_hash	add_glacier_checksums
+glacier	*	request	header	add_glacier_version
+iam	*	response	decode_url_json	json_decode_policies
+machinelearning	Predict	request	switch_host	switch_host_machinelearning
+route53	*	input	strip_prefix	fix_route53_ids
+runtime.sagemaker	*	resolve	service_alias	handle_service_name_alias
+s3	GetBucketLocation	endpoint	force_path_style	customize_endpoint_resolver_builtins
+s3	CopyObject	input	quote_copy_source	handle_copy_source_param
+s3	UploadPartCopy	input	quote_copy_source	handle_copy_source_param
+s3	ListObjectVersions	input	set_encoding_type_url	set_list_objects_encoding_type_url
+s3	ListObjects	input	set_encoding_type_url	set_list_objects_encoding_type_url
+s3	ListObjectsV2	input	set_encoding_type_url	set_list_objects_encoding_type_url
+s3	CopyObject	input	sse_md5	copy_source_sse_md5
+s3	UploadPartCopy	input	sse_md5	copy_source_sse_md5
+s3	CompleteMultipartUpload	input	sse_md5	sse_md5
+s3	CopyObject	input	sse_md5	sse_md5
+s3	CreateMultipartUpload	input	sse_md5	sse_md5
+s3	GetObject	input	sse_md5	sse_md5
+s3	HeadObject	input	sse_md5	sse_md5
+s3	PutObject	input	sse_md5	sse_md5
+s3	SelectObjectContent	input	sse_md5	sse_md5
+s3	UploadPart	input	sse_md5	sse_md5
+s3	UploadPartCopy	input	sse_md5	sse_md5
+s3	CopyObject	input	validate	validate_ascii_metadata
+s3	CreateMultipartUpload	input	validate	validate_ascii_metadata
+s3	PutObject	input	validate	validate_ascii_metadata
+s3	*	input	validate	validate_bucket_name
+s3	*	model	strip_uri_label	remove_bucket_from_url_paths_from_model
+s3	DeleteObjects	request	xml_escape_payload	escape_xml_payload
+s3	PutBucketLifecycleConfiguration	request	xml_escape_payload	escape_xml_payload
+s3	ListObjects	response	decode_url_listing	decode_list_object
+s3	ListObjectsV2	response	decode_url_listing	decode_list_object_v2
+s3	ListObjectVersions	response	decode_url_listing	decode_list_object_versions
+s3	*	response	handle_200_error	_handle_200_error
+s3	*	response	lenient_timestamp_header	handle_expires_header
+s3	GetBucketLocation	response	payload_root_scalar	parse_get_bucket_location
+s3	*	retry	region_redirect	S3RegionRedirectorv2
+s3control	*	model	strip_host_prefix	remove_accid_host_prefix_from_model
+s3control	*	model	strip_uri_label	remove_bucket_from_url_paths_from_model
+sso-oidc	*	error	oauth2_error_fields	_map_oauth2_errors
+
+#===----------------------------------------------------------------------===#
+# sse_md5 / copy_source_sse_md5: the SSE-C key goes out base64 with its MD5
+#===----------------------------------------------------------------------===#
+
+# The caller passes the raw key; the wire carries base64(key) and base64(md5(key)).
+query II
+SELECT call_request.headers['x-amz-server-side-encryption-customer-key'],
+       call_request.headers['x-amz-server-side-encryption-customer-key-md5']
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k',
+                             SSECustomerAlgorithm: 'AES256',
+                             SSECustomerKey: '0123456789abcdef0123456789abcdef'},
+                  options := {dry_run: true});
+----
+MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=	hRasmdxgYDKV3nvbahU1MA==
+
+# A caller who provides the MD5 is taken at their word: both values pass through verbatim.
+query II
+SELECT call_request.headers['x-amz-server-side-encryption-customer-key'],
+       call_request.headers['x-amz-server-side-encryption-customer-key-md5']
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k',
+                             SSECustomerAlgorithm: 'AES256',
+                             SSECustomerKey: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+                             SSECustomerKeyMD5: 'hRasmdxgYDKV3nvbahU1MA=='},
+                  options := {dry_run: true});
+----
+MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=	hRasmdxgYDKV3nvbahU1MA==
+
+# The copy-source variant encodes its own pair.
+query II
+SELECT call_request.headers['x-amz-copy-source-server-side-encryption-customer-key'],
+       call_request.headers['x-amz-copy-source-server-side-encryption-customer-key-md5']
+FROM aws_sdk_call('s3 copy-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k', CopySource: 'src/k',
+                             CopySourceSSECustomerAlgorithm: 'AES256',
+                             CopySourceSSECustomerKey: '0123456789abcdef0123456789abcdef'},
+                  options := {dry_run: true});
+----
+MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=	hRasmdxgYDKV3nvbahU1MA==
+
+#===----------------------------------------------------------------------===#
+# handle_copy_source_param: percent-encoded, '/' kept, ?versionId= verbatim
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.headers['x-amz-copy-source']
+FROM aws_sdk_call('s3 copy-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k',
+                             CopySource: 'srcbucket/some key+here?versionId=abc.123'},
+                  options := {dry_run: true});
+----
+srcbucket/some%20key%2Bhere?versionId=abc.123
+
+#===----------------------------------------------------------------------===#
+# validate_bucket_name / validate_ascii_metadata: refused before anything is built
+#===----------------------------------------------------------------------===#
+
+statement error
+FROM aws_sdk_call('s3 list-objects-v2', inputs := {Bucket: 'bad bucket!'},
+                  options := {dry_run: true});
+----
+Invalid bucket name
+
+statement error
+FROM aws_sdk_call('s3 put-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k', Metadata: MAP {'team': 'daté'}},
+                  options := {dry_run: true});
+----
+Non ascii characters found in S3 metadata
+
+# An access-point ARN is a valid Bucket value (addressing beyond it is out of scope here).
+statement ok
+SELECT 1
+FROM aws_sdk_call('s3 list-objects-v2',
+                  inputs := {Bucket: 'arn:aws:s3:eu-central-1:123456789012:accesspoint/my-ap'},
+                  options := {dry_run: true});
+
+#===----------------------------------------------------------------------===#
+# set_list_objects_encoding_type_url: filled when absent, untouched when chosen
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3 list-objects-v2', inputs := {Bucket: 'mybucket'},
+                  options := {dry_run: true});
+----
+https://mybucket.s3.eu-central-1.amazonaws.com?list-type=2&encoding-type=url
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3 list-objects', inputs := {Bucket: 'mybucket', EncodingType: 'url'},
+                  options := {dry_run: true});
+----
+https://mybucket.s3.eu-central-1.amazonaws.com?encoding-type=url
+
+#===----------------------------------------------------------------------===#
+# escape_xml_payload: raw CR/LF in DeleteObjects keys leave as character references
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.body
+FROM aws_sdk_call('s3 delete-objects',
+                  inputs := {Bucket: 'mybucket',
+                             Delete: {Objects: [{Key: 'line1' || chr(10) || 'line2' || chr(13)}]}},
+                  options := {dry_run: true});
+----
+<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Object><Key>line1&#xA;line2&#xD;</Key></Object></Delete>
+
+#===----------------------------------------------------------------------===#
+# customize_endpoint_resolver_builtins: GetBucketLocation always path-style
+#===----------------------------------------------------------------------===#
+
+# A DNS-compatible bucket rides virtual-host addressing everywhere else...
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'mybucket'},
+                  options := {dry_run: true});
+----
+https://mybucket.s3.eu-central-1.amazonaws.com?tagging
+
+# ... but GetBucketLocation stays path-style: virtual-host + the wrong signing region is
+# answered AuthorizationHeaderMalformed, and not knowing the region is this call's point.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: 'mybucket'},
+                  options := {dry_run: true});
+----
+https://s3.eu-central-1.amazonaws.com/mybucket?location
+
+#===----------------------------------------------------------------------===#
+# inject_account_id / fix_route53_ids / base64_encode_user_data
+#===----------------------------------------------------------------------===#
+
+# Glacier marks accountId required; absent means '-', the credentials' own account.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('glacier list-vaults', options := {dry_run: true});
+----
+https://glacier.eu-central-1.amazonaws.com/-/vaults
+
+# Route53 ids come back from other operations as '/hostedzone/Z...'; only the last path
+# piece goes on the wire.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('route53 get-hosted-zone', inputs := {Id: '/hostedzone/Z0123456789'},
+                  options := {dry_run: true});
+----
+https://route53.amazonaws.com/2013-04-01/hostedzone/Z0123456789
+
+# (ClientToken is RunInstances' idempotencyToken, auto-filled - fixed under dry_run.)
+query I
+SELECT call_request.body
+FROM aws_sdk_call('ec2 run-instances',
+                  inputs := {MaxCount: 1, MinCount: 1, UserData: '#!/bin/sh'},
+                  options := {dry_run: true});
+----
+Action=RunInstances&ClientToken=00000000-0000-4000-8000-000000000000&MaxCount=1&MinCount=1&UserData=IyEvYmluL3No&Version=2016-11-15
+
+#===----------------------------------------------------------------------===#
+# switch_host_machinelearning: the Predict host comes from PredictEndpoint
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('machinelearning predict',
+                  inputs := {MLModelId: 'm1', Record: MAP {'f': '1'},
+                             PredictEndpoint: 'https://realtime.machinelearning.us-east-1.amazonaws.com'},
+                  options := {dry_run: true});
+----
+https://realtime.machinelearning.us-east-1.amazonaws.com
+
+#===----------------------------------------------------------------------===#
+# handle_service_name_alias: runtime.sagemaker resolves like sagemaker-runtime
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('runtime.sagemaker invoke-endpoint',
+                  inputs := {EndpointName: 'ep', Body: 'eDE='},
+                  options := {dry_run: true});
+----
+https://runtime.sagemaker.eu-central-1.amazonaws.com/endpoints/ep/invocations
+
+#===----------------------------------------------------------------------===#
+# json_decode_policies: IAM's urlencoded-JSON policy documents decode and parse
+#===----------------------------------------------------------------------===#
+
+# The typed column stays VARCHAR; the decoded document is JSON text, so ::JSON gives the
+# structure (botocore hands its users the parsed dict the same way).
+query I
+SELECT (r->'output'->'Role'->'AssumeRolePolicyDocument'->>'Version') FROM (
+  SELECT aws_sdk_parse_response('iam get-role', 200, '{}',
+    '<GetRoleResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><GetRoleResult><Role><Path>/</Path><RoleName>r</RoleName><RoleId>ARO123</RoleId><Arn>arn:aws:iam::123456789012:role/r</Arn><CreateDate>2020-01-01T00:00:00Z</CreateDate><AssumeRolePolicyDocument>%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%5D%7D</AssumeRolePolicyDocument></Role></GetRoleResult><ResponseMetadata><RequestId>x</RequestId></ResponseMetadata></GetRoleResponse>',
+    false)::JSON AS r);
+----
+2012-10-17
+
+# A policy that does not parse after decoding stays the raw wire string.
+query I
+SELECT (r->'output'->>'Role') LIKE '%AssumeRolePolicyDocument":"not%json%' FROM (
+  SELECT aws_sdk_parse_response('iam get-role', 200, '{}',
+    '<GetRoleResponse><GetRoleResult><Role><Path>/</Path><RoleName>r</RoleName><RoleId>ARO123</RoleId><Arn>arn:aws:iam::123456789012:role/r</Arn><CreateDate>2020-01-01T00:00:00Z</CreateDate><AssumeRolePolicyDocument>not%20json</AssumeRolePolicyDocument></Role></GetRoleResult></GetRoleResponse>',
+    false)::JSON AS r);
+----
+true
+
+#===----------------------------------------------------------------------===#
+# json_decode_template_body: JSON templates parse, YAML templates stay strings
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT (r->'output'->'TemplateBody'->'Resources'->'B'->>'Type') FROM (
+  SELECT aws_sdk_parse_response('cloudformation get-template', 200, '{}',
+    '<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources": {"B": {"Type": "AWS::S3::Bucket"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>',
+    false)::JSON AS r);
+----
+AWS::S3::Bucket
+
+query I
+SELECT (r->'output'->>'TemplateBody') FROM (
+  SELECT aws_sdk_parse_response('cloudformation get-template', 200, '{}',
+    '<GetTemplateResponse><GetTemplateResult><TemplateBody>Resources: {B: {Type: Yaml}}</TemplateBody></GetTemplateResult></GetTemplateResponse>',
+    false)::JSON AS r);
+----
+Resources: {B: {Type: Yaml}}
+
+#===----------------------------------------------------------------------===#
+# decode_console_output: base64 console text decodes; invalid base64 stays raw
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT (r->'output'->>'Output') FROM (
+  SELECT aws_sdk_parse_response('ec2 get-console-output', 200, '{}',
+    '<GetConsoleOutputResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instanceId>i-123</instanceId><output>aGVsbG8gY29uc29sZQ==</output></GetConsoleOutputResponse>',
+    false)::JSON AS r);
+----
+hello console
+
+query I
+SELECT (r->'output'->>'Output') FROM (
+  SELECT aws_sdk_parse_response('ec2 get-console-output', 200, '{}',
+    '<GetConsoleOutputResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instanceId>i-123</instanceId><output>not!base64</output></GetConsoleOutputResponse>',
+    false)::JSON AS r);
+----
+not!base64
+
+#===----------------------------------------------------------------------===#
+# decode_list_object*: URL-encoded listing keys decode with botocore's unquote_plus
+# ('+' is a space - the url encoding S3 applies is the form encoding)
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT (r->'output'->'Contents'->0->>'Key'), (r->'output'->'CommonPrefixes'->0->>'Prefix') FROM (
+  SELECT aws_sdk_parse_response('s3 list-objects-v2', 200, '{}',
+    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><EncodingType>url</EncodingType><Prefix>pre%20fix</Prefix><Contents><Key>some%20key+space</Key><Size>1</Size></Contents><CommonPrefixes><Prefix>a%2Fb/</Prefix></CommonPrefixes></ListBucketResult>',
+    false)::JSON AS r);
+----
+some key space	a/b/
+
+query I
+SELECT (r->'output'->'Versions'->0->>'Key') FROM (
+  SELECT aws_sdk_parse_response('s3 list-object-versions', 200, '{}',
+    '<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><EncodingType>url</EncodingType><Version><Key>v%201</Key><VersionId>x</VersionId></Version></ListVersionsResult>',
+    false)::JSON AS r);
+----
+v 1
+
+#===----------------------------------------------------------------------===#
+# handle_expires_header: S3's unvalidated Expires header must never fail the call
+#===----------------------------------------------------------------------===#
+
+# The CURRENT S3 model already types Expires as a plain string (AWS's own fix for the
+# same problem botocore's handler solves), so any value passes through raw. The lenient
+# rule stays for older models (aws_sdk_models_path) where Expires is a timestamp: there
+# an unparseable value becomes NULL instead of failing the typed conversion.
+query II
+SELECT (r->'output'->>'Expires'), (r->'output'->>'ContentLength') FROM (
+  SELECT aws_sdk_parse_response('s3 head-object', 200,
+    '{"Content-Length": "4", "Expires": "not a timestamp"}', '', false)::JSON AS r);
+----
+not a timestamp	4
+
+#===----------------------------------------------------------------------===#
+# _map_oauth2_errors: sso-oidc's OAuth2 error_description becomes the message
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT (r->>'error_code'), (r->>'error_message') FROM (
+  SELECT aws_sdk_parse_response('sso-oidc create-token', 400, '{}',
+    '{"error":"invalid_grant","error_description":"token expired"}', false)::JSON AS r);
+----
+400	token expired
+
+#===----------------------------------------------------------------------===#
+# The overlay's C++ unit tests: parser, unknown-rule-kind gate tokens, and the
+# parity-sensitive helpers (python-pinned UTF-8 replacement, versionId split)
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT test, detail FROM aws_sdk_customizations_tests() WHERE NOT pass;
+----
+
+#===----------------------------------------------------------------------===#
+# handle_copy_source_param parity: the ?versionId= split is botocore's re.search
+# (LEFTMOST occurrence whose whole tail is non-empty and whitespace-free)
+#===----------------------------------------------------------------------===#
+
+# A key containing the literal text '?versionId=v1': botocore splits at the FIRST
+# marker, copying key 'b/k' at version 'v1?versionId=v2' - not key 'b/k?versionId=v1'.
+query I
+SELECT call_request.headers['x-amz-copy-source']
+FROM aws_sdk_call('s3 copy-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k',
+                             CopySource: 'b/k?versionId=v1?versionId=v2'},
+                  options := {dry_run: true});
+----
+b/k?versionId=v1?versionId=v2
+
+# An empty tail is no version suffix at all: the whole value percent-encodes.
+query I
+SELECT call_request.headers['x-amz-copy-source']
+FROM aws_sdk_call('s3 copy-object',
+                  inputs := {Bucket: 'mybucket', Key: 'k', CopySource: 'b/k?versionId='},
+                  options := {dry_run: true});
+----
+b/k%3FversionId%3D
+
+#===----------------------------------------------------------------------===#
+# decode_console_output parity: wrapped base64 (newlines/spaces) decodes like
+# python's b64decode; the fixture below used to fall back to the raw string
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT (r->'output'->>'Output') FROM (
+  SELECT aws_sdk_parse_response('ec2 get-console-output', 200, '{}',
+    '<GetConsoleOutputResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><instanceId>i-123</instanceId><output>aGVs
+bG8g Y29uc29sZQ==</output></GetConsoleOutputResponse>',
+    false)::JSON AS r);
+----
+hello console

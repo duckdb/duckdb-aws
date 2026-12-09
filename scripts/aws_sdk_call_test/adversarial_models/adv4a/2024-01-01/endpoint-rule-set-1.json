@@ -1,0 +1,31 @@
+{
+ "version": "1.0",
+ "parameters": {
+  "Region": {
+   "builtIn": "AWS::Region",
+   "required": false,
+   "type": "String"
+  }
+ },
+ "rules": [
+  {
+   "conditions": [],
+   "endpoint": {
+    "url": "https://adv4a.example.invalid",
+    "properties": {
+     "authSchemes": [
+      {
+       "name": "sigv4a",
+       "signingName": "adv4a",
+       "signingRegionSet": [
+        "*"
+       ]
+      }
+     ]
+    },
+    "headers": {}
+   },
+   "type": "endpoint"
+  }
+ ]
+}

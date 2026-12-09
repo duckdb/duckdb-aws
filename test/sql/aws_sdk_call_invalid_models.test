@@ -1,0 +1,71 @@
+# name: test/sql/aws_sdk_call_invalid_models.test
+# description: broken models_path models fail as INPUT errors, never INTERNAL — offline.
+# group: [sql]
+
+#              A models_path model is user input: a dangling shape reference, a malformed
+#              requestUri template, a uri label without a member, or a payload that names
+#              no member must produce an Invalid Input error (and leave the instance
+#              usable), never an InternalException that invalidates the database.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# A dangling shape reference (the operation's output names an undefined shape).
+statement error
+FROM aws_sdk_call('badsvc get-undefined-shape-thing',
+                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*undefined shape.*
+
+# A malformed requestUri template (an unclosed {label).
+statement error
+FROM aws_sdk_call('badsvc get-bad-uri-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*requestUri.*
+
+# A requestUri label with no matching uri member in the input shape.
+statement error
+FROM aws_sdk_call('badsvc get-bad-label-thing',
+                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*no matching uri member.*
+
+# An output payload that names no member — response deserialization, rest-json wire.
+statement error
+SELECT aws_sdk_parse_response('badsvc get-bad-payload-thing', 200, '{}', '{"x": 1}', false,
+                              'test/data/aws_models_invalid');
+----
+<REGEX>:Invalid Input Error:.*payload member.*
+
+# ... and the rest-xml wire's twin site.
+statement error
+SELECT aws_sdk_parse_response('badxmlsvc get-bad-payload-thing', 200, '{}', '<Thing/>', false,
+                              'test/data/aws_models_invalid');
+----
+<REGEX>:Invalid Input Error:.*payload member.*
+
+# The instance survived every hostile model above (an InternalException would have
+# poisoned it: every later query fails "database has been invalidated").
+query I
+SELECT 42;
+----
+42

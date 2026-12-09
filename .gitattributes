@@ -1,0 +1,3 @@
+# Signing vectors and CRC fixtures are byte-exact; never convert their line endings
+test/aws_sigv4/aws4_testsuite/** -text
+test/aws_crc/** -text

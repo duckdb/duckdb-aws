@@ -1,0 +1,201 @@
+# name: test/sql/env/aws_sdk_call_moto.test
+# description: aws_sdk_call against moto in server mode - a real HTTP server with real
+# group: [env]
+
+#              request parsing for ~165 services: one spot-check per implemented wire
+#              protocol, end to end with fake credentials, plus the error row shape for a
+#              deliberate miss. Start it with:  python3 -m moto.server -p 19005
+#              then run with:
+#                AWS_SDK_CALL_MOTO_ENDPOINT=http://127.0.0.1:19005 \
+#                AWS_SDK_CALL_MODELS_PATH=/path/to/botocore/botocore/data \
+#                build/release/test/unittest "test/sql/env/aws_sdk_call_moto.test"
+#              (smithy-rpc-v2-cbor has no moto-implemented service; its end-to-end leg is
+#              the protocol vectors plus the live canary.)
+
+require-env AWS_SDK_CALL_MOTO_ENDPOINT
+
+require-env AWS_SDK_CALL_MODELS_PATH
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+# moto answers over plain HTTP; an HTTP-looking error is a real bug here, never a skip.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET moto_secret (TYPE aws, KEY_ID 'testing', SECRET 'testing', REGION 'us-east-1');
+
+statement ok
+SET GLOBAL aws_sdk_models_path='${AWS_SDK_CALL_MODELS_PATH}';
+
+#===----------------------------------------------------------------------===#
+# query: sts get-caller-identity
+#===----------------------------------------------------------------------===#
+
+query III
+SELECT call_status.ok, Account IS NOT NULL, Arn LIKE 'arn:aws:%'
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	true	true
+
+#===----------------------------------------------------------------------===#
+# json: dynamodb create-table / list-tables, and the modelled error row
+#===----------------------------------------------------------------------===#
+
+# Tolerates re-runs against a long-lived moto: already-exists is as good as created.
+query I
+SELECT call_status.ok OR call_status.code = 'ResourceInUseException'
+FROM aws_sdk_call('dynamodb create-table',
+                  inputs := {TableName: 'moto-table',
+                             KeySchema: [{AttributeName: 'id', KeyType: 'HASH'}],
+                             AttributeDefinitions: [{AttributeName: 'id', AttributeType: 'S'}],
+                             BillingMode: 'PAY_PER_REQUEST'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+# list-tables has a modelled paginator, so it unnests to one row per table name.
+query I
+SELECT bool_or(TableNames = 'moto-table')
+FROM aws_sdk_call('dynamodb list-tables', options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+# A missing resource is a ROW with the modelled error code, never an exception.
+query III
+SELECT call_status.ok, call_status.http_status, call_status.code
+FROM aws_sdk_call('dynamodb describe-table', inputs := {TableName: 'no-such-table'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+false	400	ResourceNotFoundException
+
+#===----------------------------------------------------------------------===#
+# rest-xml: s3 create-bucket / list-buckets, and the NoSuchBucket error row
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_status.ok OR call_status.code = 'BucketAlreadyOwnedByYou'
+FROM aws_sdk_call('s3 create-bucket', inputs := {Bucket: 'moto-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+query I
+SELECT Name FROM aws_sdk_call('s3 list-buckets', options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'})
+WHERE Name = 'moto-bucket';
+----
+moto-bucket
+
+query II
+SELECT call_status.ok, call_status.code
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'no-such-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+false	NoSuchBucket
+
+#===----------------------------------------------------------------------===#
+# ec2 protocol: describe-regions (the Name.N form body and the XML response)
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT call_status.ok, len(Regions) > 10
+FROM aws_sdk_call('ec2 describe-regions', options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	true
+
+#===----------------------------------------------------------------------===#
+# rest-json: apigateway create-rest-api / get-rest-apis
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('apigateway create-rest-api', inputs := {name: 'moto-api'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+# get-rest-apis has a modelled paginator, so it unnests to one row per API.
+query I
+SELECT bool_or(name = 'moto-api')
+FROM aws_sdk_call('apigateway get-rest-apis', options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+#===----------------------------------------------------------------------===#
+# Bounded streaming blobs: a real PutObject/GetObject round trip - body, tags,
+# metadata, content type, checksum - read back through GetObject (+ Range and
+# ChecksumMode), GetObjectTagging and HeadObject.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT call_status.ok, ETag IS NOT NULL
+FROM aws_sdk_call('s3 put-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', Body: 'hello bounded blobs'::BLOB,
+                             ContentType: 'text/plain', Tagging: 'team=data&env=test',
+                             Metadata: MAP {'team': 'data'}, ChecksumAlgorithm: 'CRC32'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	true
+
+# The body comes back as a BLOB column next to the modeled header members; with
+# ChecksumMode ENABLED the response checksum (moto echoes the CRC32 the PUT carried)
+# validates against the buffered body.
+query IIIII
+SELECT call_status.ok, Body, ContentType, Metadata['team'], ContentLength
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	hello bounded blobs	text/plain	data	19
+
+# A Range read of the same object.
+query III
+SELECT call_status.http_status, Body, ContentRange
+FROM aws_sdk_call('s3 get-object',
+                  inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt', Range: 'bytes=0-4'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+206	hello	bytes 0-4/19
+
+# The tags written through the x-amz-tagging header read back via GetObjectTagging.
+query II
+SELECT t.Key, t.Value
+FROM (SELECT unnest(TagSet) AS t
+      FROM aws_sdk_call('s3 get-object-tagging', inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt'},
+                        options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'}) AS tags)
+ORDER BY t.Key;
+----
+env	test
+team	data
+
+# HeadObject reads the metadata and length without the body.
+query IIII
+SELECT call_status.ok, ContentLength, ContentType, Metadata['team']
+FROM aws_sdk_call('s3 head-object', inputs := {Bucket: 'moto-bucket', Key: 'round/trip.txt'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	19	text/plain	data
+
+# An empty marker object: absent Body = an empty body, and it reads back empty. Two
+# statements: a scalar subquery in the SELECT list may run BEFORE the FROM's put, which
+# only passed against a moto server that still held the object from an earlier run.
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true
+
+query II
+SELECT call_status.ok, octet_length(Body)
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'moto-bucket', Key: 'round/marker'},
+                  options := {endpoint: '{AWS_SDK_CALL_MOTO_ENDPOINT}'});
+----
+true	0

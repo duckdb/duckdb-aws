@@ -1,0 +1,560 @@
+# name: test/sql/env/aws_sdk_call_stub.test
+# description: aws_sdk_call against the local stub server (scripts/aws_sdk_call_test/) —
+# group: [env]
+
+#              the response path: auto-pagination, result unnesting, error rows, VARIANT
+#              output. Deterministic; no AWS account. Start the stub and set the endpoint:
+#              see scripts/aws_sdk_call_test/README.md.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# Pagination is on by default: maxBuckets=1 over 3 buckets follows the tokens to the end
+# and unnests to one row per item, call_status repeated per row.
+query III
+SELECT call_status.ok, call_status.http_status, name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	200	b0
+true	200	b1
+true	200	b2
+
+# paginate := false returns the raw first page: one row, the list member and the token.
+query III
+SELECT call_status.ok, continuationToken, len(tableBuckets)
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+true	1	1
+
+# The caller can drive paging themselves by passing the token back in.
+query II
+SELECT len(tableBuckets), tableBuckets[1].name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1, continuationToken: '1'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+1	b1
+
+# output_format := 'variant': call_status | output, one VARIANT per unnested item.
+query II
+SELECT call_status.ok, output.name::VARCHAR
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2},
+                  output_format := 'variant', options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	b0
+true	b1
+true	b2
+
+# A service error is a ROW: ok=false, modelled code, request id, all output columns NULL.
+query IIIII
+SELECT call_status.ok, call_status.http_status, call_status.code, call_status.request_id, name IS NULL
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	404	NotFoundException	req-123	true
+
+# WHERE NOT call_status.ok works as the error filter.
+query I
+SELECT count(*)
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+WHERE NOT call_status.ok;
+----
+1
+
+# on_error := 'raise' turns the same service error back into an exception.
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', on_error: 'raise'});
+----
+NotFoundException
+
+# ... and the exception says which channel raised it and what the default would have done.
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/missing'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', on_error: 'raise'});
+----
+raised because on_error is 'raise' - the default on_error 'status' reports service errors as call_status rows instead
+
+# Pagination is LAZY and rows already emitted are never recalled: page one of /wgfail2's
+# workgroup listing succeeds (its rows stream out, each with page one's ok call_status),
+# page two always errors - ONE TRAILING ERROR ROW follows the emitted rows, naming the
+# failed page in call_status.message and carrying the token that refetches the failed page
+# in call_status.continuation_token (page_offset 0: none of that page's items were emitted).
+query IIIIII
+SELECT call_status.ok, call_status.code, workgroupName,
+       call_status.message LIKE '%failed fetching page 2 with continuation token ''fail''%',
+       call_status.continuation_token, call_status.page_offset
+FROM aws_sdk_call('redshift-serverless list-workgroups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/wgfail2'});
+----
+true	NULL	wg0	NULL	NULL	NULL
+false	ValidationException	NULL	true	fail	0
+
+# ... on_error := 'raise' throws mid-stream instead of appending the trailing error row.
+statement error
+FROM aws_sdk_call('redshift-serverless list-workgroups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/wgfail2', on_error: 'raise'});
+----
+ValidationException
+
+# ... while paginate := false returns page one and its token for the caller to drive.
+query II
+SELECT call_status.ok, output.nextToken::VARCHAR
+FROM aws_sdk_call('redshift-serverless list-workgroups', output_format := 'variant',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/wgfail2', paginate: false});
+----
+true	fail
+
+# LIMIT stops fetching (lazy source: one page per pull). This asserts the row contract
+# only - sqllogictest cannot read the stub's request counter here.
+query I
+SELECT name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+LIMIT 1;
+----
+b0
+
+# page_size := 1 injects the paginator's limit key (maxBuckets) into every page request -
+# same rows as passing the input by hand, one bucket per page followed to the end.
+query II
+SELECT call_status.ok, name
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', page_size: 1});
+----
+true	b0
+true	b1
+true	b2
+
+# page_size on an operation whose paginator has no limit key is a loud error.
+statement error
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', page_size: 5});
+----
+page_size
+
+# max_items truncates MID-PAGE with CLI --max-items semantics: 2 of the single 3-bucket
+# page, then one trailing status row (ok, NULL outputs) whose continuation_token ('' = the
+# first page) and page_offset (2 items consumed) rebuild awscli's composite resume token.
+query IIIII
+SELECT call_status.ok, name, call_status.continuation_token, call_status.page_offset,
+       call_status.message LIKE 'max_items 2 reached%'
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_items: 2});
+----
+true	b0	NULL	NULL	NULL
+true	b1	NULL	NULL	NULL
+true	NULL	(empty)	2	true
+
+# max_items across page boundaries: one-bucket pages, the second page's item is the last
+# allowed - the resume point refetches THAT page (token '1') and skips its 1 emitted item.
+query IIII
+SELECT call_status.ok, name, call_status.continuation_token, call_status.page_offset
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_items: 2, page_size: 1});
+----
+true	b0	NULL	NULL
+true	b1	NULL	NULL
+true	NULL	1	1
+
+# max_items that the listing never reaches: all rows, NO trailing row.
+query II
+SELECT count(*), bool_and(call_status.ok)
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_items: 50});
+----
+3	true
+
+# max_items without a paginated operation is a bind-time refusal.
+statement error
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_items: 2});
+----
+max_items requires a paginated operation
+
+# An HTTP error body is subject to the same max_body_size bound as a success body: the
+# stub's big-error bucket answers 400 with a 2 MB body, which must never be parsed into
+# (or carried inside) call_status.message.
+query IIII
+SELECT call_status.ok, call_status.code, len(call_status.message) < 200,
+       call_status.message LIKE '%over options.max_body_size%'
+FROM aws_sdk_call('s3tables get-table-bucket', inputs := {tableBucketARN: 'big-error'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_body_size: 1000});
+----
+false	400	true	true
+
+# A parsed error message is capped too: chatty-error's 20000-byte message field arrives
+# truncated with a marker, not whole. The cap is 16 KiB: enough for real services'
+# chattiest diagnostics, still never megabytes.
+query IIIII
+SELECT call_status.ok, call_status.code, strlen(call_status.message) > 16384,
+       strlen(call_status.message) < 16500,
+       call_status.message LIKE '%message truncated, 20000 bytes total%'
+FROM aws_sdk_call('s3tables get-table-bucket', inputs := {tableBucketARN: 'chatty-error'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	BadRequestException	true	true	true
+
+# The 16384-byte cut lands mid-character in chatty-error-utf8's all-€ message (3-byte
+# sequences; 16384 % 3 != 0): the cut backs up to the previous boundary (16383 bytes,
+# 5461 complete characters) and the result stays valid UTF-8.
+query IIII
+SELECT call_status.ok, left(call_status.message, 5461) = repeat('€', 5461),
+       strlen(call_status.message) = 16383 + strlen(' ... (message truncated, 18000 bytes total)'),
+       call_status.message LIKE '%message truncated, 18000 bytes total%'
+FROM aws_sdk_call('s3tables get-table-bucket', inputs := {tableBucketARN: 'chatty-error-utf8'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	true	true	true
+
+# An empty unnested listing returns zero rows, so call_status is unobservable;
+# empty_status := true emits one row with ok=true and NULL outputs instead.
+query I
+SELECT count(*)
+FROM aws_sdk_call('s3tables list-tables',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b0', namespace: 'empty-ns'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+0
+
+query III
+SELECT call_status.ok, call_status.http_status, name IS NULL
+FROM aws_sdk_call('s3tables list-tables',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b0', namespace: 'empty-ns'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', empty_status: true});
+----
+true	200	true
+
+# The scalar form: one page as a tree, status embedded under 'call_status', no auto-pagination.
+query III
+SELECT v.call_status.ok::BOOLEAN, v.tableBuckets[1].name::VARCHAR, v.continuationToken::VARCHAR
+FROM (SELECT aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 2}, options :=
+                                  {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}) AS v);
+----
+true	b0	2
+
+# A clean success carries the response's request id (and no error fields).
+query IIII
+SELECT call_status.ok, call_status.request_id, call_status.code IS NULL, call_status.message IS NULL
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+true	req-123	true	true
+
+# The POST transport path ('json' protocol), with pagination: maxResults=1 over 2 workgroups.
+query III
+SELECT call_status.ok, call_status.http_status, workgroupName
+FROM aws_sdk_call('redshift-serverless list-workgroups', inputs := {maxResults: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	200	wg0
+true	200	wg1
+
+# A MULTI-result-key paginator with more_results (kinesis ListStreams: StreamNames +
+# StreamSummaries + HasMoreStreams): rows unnest from the PRIMARY key, the secondary key
+# rides along as a per-page column, and pagination stops when HasMoreStreams is false -
+# the stub's page 2 carries a trap token that answers an error if followed.
+query IIII
+SELECT call_status.ok, StreamNames, len(StreamSummaries), StreamSummaries[1].StreamName
+FROM aws_sdk_call('kinesis list-streams',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	s1	1	s1
+true	s2	1	s2
+
+# A TWO-result-key paginator without more_results (cloudwatch ListMetrics: Metrics +
+# OwningAccounts): one row per metric, the page's OwningAccounts repeated on its rows.
+query IIII
+SELECT call_status.ok, MetricName, Namespace, OwningAccounts
+FROM aws_sdk_call('cloudwatch list-metrics',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	CPUUtilization	AWS/EC2	[111111111111]
+true	NetworkIn	AWS/EC2	[111111111111]
+true	NetworkOut	AWS/EC2	[222222222222]
+
+# Variant mode rows come from the primary result key; whole pages (both keys + the token)
+# stay reachable with paginate := false.
+query II
+SELECT output.MetricName::VARCHAR, output.Namespace::VARCHAR
+FROM aws_sdk_call('cloudwatch list-metrics', output_format := 'variant',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+CPUUtilization	AWS/EC2
+NetworkIn	AWS/EC2
+NetworkOut	AWS/EC2
+
+query III
+SELECT len(Metrics), OwningAccounts, NextToken
+FROM aws_sdk_call('cloudwatch list-metrics',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+2	[111111111111]	m-page2
+
+# Pagination by CONVENTION (athena ListWorkGroups has no paginators-1 entry): the
+# NextToken/MaxResults convention is followed to the end and unnested; paginate := false
+# opts out and keeps the raw first page.
+query III
+SELECT call_status.ok, Name, State
+FROM aws_sdk_call('athena list-work-groups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	primary	ENABLED
+true	analytics	ENABLED
+
+query II
+SELECT len(WorkGroups), NextToken
+FROM aws_sdk_call('athena list-work-groups',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+1	wg-page2
+
+# The PUT transport path: CreateTableBucket echoes the name back in the new bucket's ARN.
+query II
+SELECT call_status.ok, arn
+FROM aws_sdk_call('s3tables create-table-bucket', inputs := {name: 'fresh'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	arn:aws:s3tables:us-east-1:123456789012:bucket/fresh
+
+# The DELETE transport path: a 204 with no body is a clean success.
+query II
+SELECT call_status.ok, call_status.http_status
+FROM aws_sdk_call('s3tables delete-table-bucket',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/fresh'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	204
+
+# A success on the SECOND attempt (the stub 429s GetCredentials once, then serves it): the row
+# reports the winning attempt — ok with the success's request id, the ThrottlingException and
+# its request id from the failed attempt must not linger.
+query IIIIII
+SELECT call_status.ok, call_status.http_status, call_status.attempts,
+       call_status.code IS NULL, call_status.message IS NULL, call_status.request_id
+FROM aws_sdk_call('redshift-serverless get-credentials', inputs := {workgroupName: 'wg-throttle'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	200	2	true	true	req-ok
+
+# The same through the scalar's embedded call_status tree.
+query IIII
+SELECT v.call_status.ok::BOOLEAN, v.call_status.attempts::INTEGER,
+       v.call_status.code IS NULL, v.dbUser::VARCHAR
+FROM (SELECT aws_sdk_call('redshift-serverless get-credentials', inputs := {workgroupName: 'wg-throttle-variant'}, options :=
+                                  {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}) AS v);
+----
+true	2	true	IAM:stub
+
+# The C++ API's execute/pagination/retry cases, against the stub.
+query III
+SELECT test, pass, detail FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}') WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 13 FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}');
+----
+true
+
+#===----------------------------------------------------------------------===#
+# A response event stream (vnd.amazon.eventstream): one VARIANT row per decoded
+# frame, shaped {event_type, message_type, headers, payload} - the payload under
+# its own key, never merged into the frame metadata. CRCs are validated.
+# The exception frame arrived under HTTP 200, so the CALL must not report ok:
+# every row carries the failed call_status naming the exception.
+#===----------------------------------------------------------------------===#
+
+query IIIIIII
+SELECT call_status.ok, call_status.code, call_status.message,
+       output.event_type::VARCHAR, output.message_type::VARCHAR,
+       output.payload.name::VARCHAR, output.payload.message::VARCHAR
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ThingTrouble	stream trouble	initial-response	event	NULL	NULL
+false	ThingTrouble	stream trouble	thing	event	thing-a	NULL
+false	ThingTrouble	stream trouble	thing	event	thing-b	NULL
+false	ThingTrouble	stream trouble	ThingTrouble	exception	NULL	stream trouble
+
+# WHERE NOT call_status.ok catches the failed stream like any other failed call.
+query I
+SELECT count(*) > 0
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+WHERE NOT call_status.ok;
+----
+true
+
+# on_error := 'raise' must also fire on the stream's failure channel: an exception frame
+# under HTTP 200 raises like any other failed call, instead of delivering the rows.
+statement error
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models', on_error: 'raise',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+ThingTrouble
+
+# ... with the same rendering as every other raise (channel note included).
+statement error
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models', on_error: 'raise',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+raised because on_error is 'raise' - the default on_error 'status' reports service errors as call_status rows instead
+
+# Event payloads keep their KIND: a JSON frame decodes to a structure, a BINARY frame is a
+# BLOB, and a TEXT frame stays text - even when the text happens to be valid base64. The
+# row is a real VARIANT built as a Value, so binary never hides as a bare base64 string.
+query IIII
+SELECT call_status.ok, output.event_type::VARCHAR,
+       variant_typeof(output.payload)::VARCHAR, output.payload::VARCHAR
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/stream-ok'});
+----
+true	initial-response	OBJECT()	{}
+true	thing	BLOB	\x00\x01\xFEBIN\xFF
+true	thing	VARCHAR	aGVsbG8=
+
+# The JSON frames of the exception stream still decode to structures (shape pin).
+query II
+SELECT variant_typeof(output.payload)::VARCHAR, output.payload.name::VARCHAR
+FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+WHERE output.event_type::VARCHAR = 'thing';
+----
+OBJECT(name)	thing-a
+OBJECT(name)	thing-b
+
+# Streams never paginate: an event-stream operation whose input/output also matches the
+# convention paginator (NextToken + MaxResults in, NextToken + exactly one list member out)
+# must render one row per frame, never try to unnest pages it does not have. This used to
+# read a page JSON that event streams never fill and die with an INTERNAL error that
+# invalidated the whole database instance.
+query IIII
+SELECT call_status.ok, call_status.code,
+       output.event_type::VARCHAR, output.message_type::VARCHAR
+FROM aws_sdk_call('testsvc stream-listed-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ThingTrouble	initial-response	event
+false	ThingTrouble	thing	event
+false	ThingTrouble	thing	event
+false	ThingTrouble	ThingTrouble	exception
+
+# ... and explicitly asking for pagination on a stream is still a per-frame render, not a crash.
+query I
+SELECT count(*)
+FROM aws_sdk_call('testsvc stream-listed-things', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models', paginate: true,
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+4
+
+# The instance survives (an InternalException would have poisoned it).
+query I
+SELECT 42;
+----
+42
+
+#===----------------------------------------------------------------------===#
+# Bounded streaming blob responses: the body (binary included) is buffered whole
+# and lands in a BLOB column named after the payload member, next to the modeled
+# header members; above options.max_body_size the call is an error row naming
+# the cap, with the output columns NULL.
+#===----------------------------------------------------------------------===#
+
+query IIII
+SELECT data, contentType, etag, meta['team']
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'},
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+blob \x00\x01 bytes	application/x-blob	"bt-1"	data
+
+# The same body through variant mode is the BLOB itself: a VARIANT carries bytes, so the
+# payload never detours through base64 text. (Only the JSON surfaces - the scalar
+# the scalar aws_sdk_call and aws_sdk_parse_response - render a blob payload as base64.)
+query III
+SELECT call_status.ok, variant_typeof(output.data), output.data::BLOB
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'}, output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	BLOB	blob \x00\x01 bytes
+
+# Above the cap: an error row that names max_body_size; nothing is thrown by default.
+# (A GET stops receiving at the bound, so the row reports the cap, not the total size.)
+query IIIII
+SELECT call_status.ok, call_status.code,
+       call_status.message LIKE '%over options.max_body_size (100)%',
+       data IS NULL, etag IS NULL
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ResponseTooLarge	true	true	true
+
+# The bound stops the RECEIVE, not just the row: the stub's giant blob (16 MB) records
+# whether the client hung up mid-transfer or buffered everything; a bounded GET must
+# abort ("aborted"), never download 16 MB to then discard it.
+query II
+SELECT call_status.ok, call_status.code
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ResponseTooLarge
+
+query I
+SELECT data::VARCHAR
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant-state'},
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+aborted
+
+# A big-enough cap buffers the same response fine.
+query II
+SELECT call_status.ok, octet_length(data)
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: '4KiB',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	4096
+
+# on_error := 'raise' turns the cap breach into an exception.
+statement error
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
+                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                              on_error: 'raise', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+ResponseTooLarge

@@ -1,0 +1,113 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "advdec",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Decoder-property test service (rest-json)",
+  "serviceId": "AdvDec",
+  "signatureVersion": "v4",
+  "uid": "advdec-2024-01-01"
+ },
+ "operations": {
+  "GetDecodeThing": {
+   "name": "GetDecodeThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/"
+   },
+   "output": {
+    "shape": "DecodeThingResponse"
+   }
+  }
+ },
+ "shapes": {
+  "String": {
+   "type": "string"
+  },
+  "Integer": {
+   "type": "integer"
+  },
+  "Blob": {
+   "type": "blob"
+  },
+  "Timestamp": {
+   "type": "timestamp"
+  },
+  "RfcTimestamp": {
+   "type": "timestamp",
+   "timestampFormat": "rfc822"
+  },
+  "DecodeThingResponse": {
+   "type": "structure",
+   "members": {
+    "Id": {
+     "shape": "String",
+     "locationName": "id"
+    },
+    "name": {
+     "shape": "String"
+    },
+    "items": {
+     "shape": "ItemList"
+    },
+    "labels": {
+     "shape": "LabelMap"
+    },
+    "sparseItems": {
+     "shape": "SparseList"
+    },
+    "data": {
+     "shape": "Blob"
+    },
+    "when": {
+     "shape": "Timestamp"
+    },
+    "whenRfc": {
+     "shape": "RfcTimestamp"
+    },
+    "doc": {
+     "shape": "Document"
+    }
+   }
+  },
+  "Document": {
+   "type": "structure",
+   "document": true,
+   "members": {}
+  },
+  "ItemList": {
+   "type": "list",
+   "member": {
+    "shape": "Item"
+   }
+  },
+  "Item": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "LabelMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   }
+  },
+  "SparseList": {
+   "type": "list",
+   "member": {
+    "shape": "String"
+   },
+   "sparse": true
+  }
+ }
+}

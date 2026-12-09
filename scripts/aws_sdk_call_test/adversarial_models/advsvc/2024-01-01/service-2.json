@@ -1,0 +1,272 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "advsvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Adversarial-transport test service for aws_sdk_call",
+  "serviceId": "AdvSvc",
+  "signatureVersion": "v4",
+  "uid": "advsvc-2024-01-01"
+ },
+ "operations": {
+  "GetThing": {
+   "name": "GetThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things/{name}"
+   },
+   "input": {
+    "shape": "GetThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "PostThing": {
+   "name": "PostThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/post-things"
+   },
+   "input": {
+    "shape": "PostThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "ListThings": {
+   "name": "ListThings",
+   "http": {
+    "method": "GET",
+    "requestUri": "/list-things"
+   },
+   "input": {
+    "shape": "ListThingsRequest"
+   },
+   "output": {
+    "shape": "ListThingsResponse"
+   }
+  },
+  "StreamThings": {
+   "name": "StreamThings",
+   "http": {
+    "method": "POST",
+    "requestUri": "/stream-things"
+   },
+   "output": {
+    "shape": "StreamThingsResponse"
+   }
+  },
+  "NoAuthThing": {
+   "name": "NoAuthThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/noauth-things"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   },
+   "authtype": "none"
+  },
+  "PostChecksummed": {
+   "name": "PostChecksummed",
+   "http": {
+    "method": "POST",
+    "requestUri": "/checksummed"
+   },
+   "input": {
+    "shape": "PostThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   },
+   "httpChecksum": {
+    "requestChecksumRequired": true
+   }
+  },
+  "PostAlgo": {
+   "name": "PostAlgo",
+   "http": {
+    "method": "POST",
+    "requestUri": "/algo"
+   },
+   "input": {
+    "shape": "PostAlgoRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   },
+   "httpChecksum": {
+    "requestAlgorithmMember": "Algo"
+   }
+  },
+  "GetSummed": {
+   "name": "GetSummed",
+   "http": {
+    "method": "GET",
+    "requestUri": "/summed"
+   },
+   "input": {
+    "shape": "GetSummedRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   },
+   "httpChecksum": {
+    "requestValidationModeMember": "Mode",
+    "responseAlgorithms": [
+     "CRC32"
+    ]
+   }
+  }
+ },
+ "shapes": {
+  "String": {
+   "type": "string"
+  },
+  "Integer": {
+   "type": "integer"
+  },
+  "GetThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    }
+   }
+  },
+  "PostThingRequest": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "ThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    },
+    "pad": {
+     "shape": "String"
+    }
+   }
+  },
+  "ListThingsRequest": {
+   "type": "structure",
+   "members": {
+    "nextToken": {
+     "shape": "String",
+     "location": "querystring",
+     "locationName": "nextToken"
+    },
+    "maxResults": {
+     "shape": "Integer",
+     "location": "querystring",
+     "locationName": "maxResults"
+    }
+   }
+  },
+  "ListThingsResponse": {
+   "type": "structure",
+   "members": {
+    "things": {
+     "shape": "ThingList"
+    },
+    "nextToken": {
+     "shape": "String"
+    }
+   }
+  },
+  "ThingList": {
+   "type": "list",
+   "member": {
+    "shape": "Thing"
+   }
+  },
+  "Thing": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "StreamThingsResponse": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
+    }
+   }
+  },
+  "ThingEventStream": {
+   "type": "structure",
+   "eventstream": true,
+   "members": {
+    "thing": {
+     "shape": "ThingEvent"
+    }
+   }
+  },
+  "ThingEvent": {
+   "type": "structure",
+   "event": true,
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "PostAlgoRequest": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    },
+    "Algo": {
+     "shape": "AlgoEnum",
+     "location": "header",
+     "locationName": "x-amz-sdk-checksum-algorithm"
+    }
+   }
+  },
+  "AlgoEnum": {
+   "type": "string",
+   "enum": [
+    "CRC32",
+    "CRC32C",
+    "SHA1",
+    "SHA256"
+   ]
+  },
+  "GetSummedRequest": {
+   "type": "structure",
+   "members": {
+    "Mode": {
+     "shape": "ModeEnum",
+     "location": "header",
+     "locationName": "x-amz-checksum-mode"
+    }
+   }
+  },
+  "ModeEnum": {
+   "type": "string",
+   "enum": [
+    "ENABLED"
+   ]
+  }
+ }
+}

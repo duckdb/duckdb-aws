@@ -223,6 +223,24 @@ CreateTableFunctionInfo Documented(TableFunction function, const string &descrip
 	return Documented(std::move(set), description, example, category);
 }
 
+CreateScalarFunctionInfo Documented(ScalarFunctionSet set, const string &description, const string &example,
+                                    const string &category) {
+	CreateScalarFunctionInfo info(std::move(set));
+	FunctionDescription doc;
+	doc.description = description;
+	doc.examples.push_back(example);
+	doc.categories.push_back(category);
+	info.descriptions.push_back(std::move(doc));
+	return info;
+}
+
+CreateScalarFunctionInfo Documented(ScalarFunction function, const string &description, const string &example,
+                                    const string &category) {
+	ScalarFunctionSet set(function.name);
+	set.AddFunction(std::move(function));
+	return Documented(std::move(set), description, example, category);
+}
+
 string EscapeConnectionValue(const string &value) {
 	string result = "'";
 	for (auto c : value) {
@@ -268,6 +286,28 @@ string PostgresAttachErrorMessage(std::exception &ex, const string &password) {
 		return message.substr(server_message);
 	}
 	return message;
+}
+
+AwsCredentialsSource ResolveAwsCredentialsSource(ClientContext &context, const string &secret_name, const char *who,
+                                                 string &secret_region) {
+	auto entry = FindAwsSecret(context, secret_name);
+	auto &secret = entry->secret->Cast<KeyValueSecret>();
+	secret_region = GetSecretString(secret, "region");
+	return AwsCredentialsFromProvider(CredentialsProviderFromSecret(secret, who));
+}
+
+AwsCredentialsSource AwsCredentialsFromProvider(std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider) {
+	if (!provider) {
+		return AwsCredentialsSource();
+	}
+	return [provider]() {
+		auto resolved = provider->GetAWSCredentials();
+		aws_sigv4::Credentials out;
+		out.access_key_id = std::string(resolved.GetAWSAccessKeyId().c_str());
+		out.secret_access_key = std::string(resolved.GetAWSSecretKey().c_str());
+		out.session_token = std::string(resolved.GetSessionToken().c_str());
+		return out;
+	};
 }
 
 } // namespace duckdb
