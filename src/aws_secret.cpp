@@ -566,15 +566,17 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	// REFRESH defaults to auto: a credential_chain secret can always re-run its chain, and most
 	// chains (instance/container/process/sts/...) hand out temporary credentials that expire
 	// within hours. An explicit REFRESH 'none' (or 'false') opts out.
-	string refresh = StringUtil::Lower(TryGetStringParam(input, "refresh"));
+	string refresh_param = TryGetStringParam(input, "refresh");
+	string refresh = StringUtil::Lower(refresh_param);
 	bool refresh_enabled;
 	if (refresh.empty() || refresh == "auto" || refresh == "true" || refresh == "on" || refresh == "1") {
 		refresh_enabled = true;
 	} else if (refresh == "none" || refresh == "false" || refresh == "off" || refresh == "0") {
 		refresh_enabled = false;
 	} else {
-		throw InvalidInputException(
-		    "Unknown REFRESH value '%s' for a credential_chain secret: expected 'auto' or 'none'", refresh);
+		throw InvalidInputException("Unknown REFRESH value '%s' for a credential_chain secret: expected 'auto' "
+		                            "('true'/'on'/'1') or 'none' ('false'/'off'/'0')",
+		                            refresh_param);
 	}
 
 	if (refresh_enabled) {
@@ -598,9 +600,15 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		// AWSCredentials defaults m_expiration to time_point::max ("never expires"), so a provider
 		// that never sets an expiry reports a sentinel in year 294247, not a real one. The instance
 		// chain always lands there: the SDK's IMDS loader drops the Expiration field even though
-		// instance role credentials expire (~6h). DateTime() (the epoch) is equally not a real expiry.
-		const Aws::Utils::DateTime never_expires((std::chrono::time_point<std::chrono::system_clock>::max)());
+		// instance role credentials expire (~6h). DateTime() (the epoch) is equally not a real expiry,
+		// and the CRT bridge converts "no expiry" (UINT64_MAX seconds) into yet another far-future
+		// value. Rather than enumerate the sentinels, a real expiry is one in the sane future: past
+		// now (an already-expired one is no basis for proactive refresh) and within ten years (no
+		// credential source issues longer-lived temporary credentials).
 		auto expiration = credentials.GetExpiration();
+		auto expiration_ms = expiration.Millis();
+		const int64_t ten_years_ms = 10LL * 365 * 24 * 60 * 60 * 1000;
+		bool real_expiration = expiration_ms > now_epoch_ms && expiration_ms - now_epoch_ms < ten_years_ms;
 		if (chain == "sts") {
 			// For the STS chain we cannot read the real expiration from `credentials.GetExpiration()`:
 			// the SDK's STSAssumeRoleCredentialsProvider builds the returned AWSCredentials with the
@@ -609,8 +617,8 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 			// never exposed. Since we always request STS credentials with a duration of
 			// DEFAULT_CREDS_LOAD_FREQ_SECONDS, compute the expiration from now() + that duration.
 			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
-		} else if (expiration != Aws::Utils::DateTime() && expiration != never_expires) {
-			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration.Millis());
+		} else if (real_expiration) {
+			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration_ms);
 		} else {
 			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
 		}
