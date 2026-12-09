@@ -7,7 +7,7 @@
 #include "s3_functions.hpp"
 #include "s3_resource.hpp"
 #include "rds/rds_utils.hpp"
-#include "quack_on_ec2_resource.hpp"
+#include "cloudformation_stack_resource.hpp"
 #include "redshift/redshift_utils.hpp"
 #include "s3_metadata_functions.hpp"
 #include "s3tables_functions.hpp"
@@ -19,14 +19,24 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include <aws/core/Aws.h>
+#include <mutex>
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/client/ClientConfiguration.h>
 
 namespace duckdb {
 
+//! LOAD can run for several databases of one process at the same time (duckdb/duckdb#28518). The SDK's initialization
+//! is process state and is not thread safe, so it happens exactly once per process; the extension never shuts it down.
+static void InitAwsSdkOnce() {
+	static std::once_flag initialized;
+	std::call_once(initialized, [] {
+		Aws::SDKOptions options;
+		Aws::InitAPI(options);
+	});
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
-	Aws::SDKOptions options;
-	Aws::InitAPI(options);
+	InitAwsSdkOnce();
 
 	// Opt-in on native, where the default keeps the AWS SDK's own HTTP client; defaults to true
 	// under wasm, where the bridge is the only path and the setting is otherwise ignored.
@@ -51,24 +61,25 @@ static void LoadInternal(ExtensionLoader &loader) {
 	CreateAwsSecretFunctions::Register(loader);
 	AwsDefaultSecretStorage::Register(loader);
 
-	// Makes `ATTACH '<cluster-id>' (TYPE redshift, ...)` resolve to the redshift storage extension.
+	// `TYPE redshift_postgres`: this extension's Redshift-over-Postgres attach, by cluster id or ARN.
 	Redshift::RegisterStorageExtension(loader);
 
-	// RDS is both a direct storage type and an internal ARN delegation target.
+	// `TYPE rds`: by instance id or ARN; also where RDS ARNs are dispatched to.
 	Rds::RegisterStorageExtension(loader);
 
-	// Makes `ATTACH 'arn:aws:...'` dispatch to the backend serving the ARN's service.
+	// `ATTACH 'arn:aws:...'` dispatches to the type serving the ARN's service; `TYPE redshift` is the redshift
+	// extension from aws.amazon.com, loaded on first use.
 	ArnStorage::RegisterStorageExtension(loader);
 
 	CloudFormationFunctions::Register(loader);
 	S3Functions::Register(loader);
-	// The aws:s3:bucket external-resource type, built on those functions.
+	// The aws.s3.bucket external-resource type, built on those functions.
 	S3Resource::Register(loader);
-	QuackOnEc2Resource::Register(loader);
+	CloudFormationStackResource::Register(loader);
 
 	// Listing + lifecycle over the S3 Tables control plane.
 	S3TablesFunctions::Register(loader);
-	// The aws:s3tables:table-bucket external-resource type, built on those functions.
+	// The aws.s3tables.bucket external-resource type, built on those functions.
 	S3TablesResource::Register(loader);
 
 	// The AWS system tables: Iceberg tables AWS services write into the account's aws-* table buckets,

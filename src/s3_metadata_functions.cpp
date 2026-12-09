@@ -90,7 +90,7 @@ unique_ptr<BucketBindData> BindBucket(ClientContext &context, TableFunctionBindI
 }
 
 Aws::S3::S3Client MakeClient(ClientContext &context, const BucketBindData &data) {
-	auto entry = FindAwsSecret(context, data.secret_name);
+	auto entry = FindAwsSecret(context, data.secret_name, "s3://" + data.bucket);
 	auto provider = CredentialsProviderFromSecret(entry->secret->Cast<KeyValueSecret>(), "S3");
 	Aws::S3::S3ClientConfiguration cfg(BuildClientConfigWithCa());
 	cfg.region = data.region.c_str();

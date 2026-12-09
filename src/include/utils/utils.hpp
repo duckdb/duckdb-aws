@@ -34,9 +34,13 @@ const vector<string> &AwsSecretTypes();
 bool IsAwsSecretType(const string &type);
 
 //! Find the secret holding the AWS identity to authenticate with. A named secret must be one of
-//! AwsSecretTypes(); when unnamed, there must be exactly one secret of the most-preferred type
-//! that is present. Throws rather than returning null.
-unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name);
+//! AwsSecretTypes(); when unnamed, secrets are scored by scope against `target_path` — the object
+//! the call acts on (e.g. "s3://<bucket>" for a bucket-level operation), or the type's root path
+//! when empty, as account-level calls have no narrower target. The longest matching scope of the
+//! most-preferred type wins; the lazy default secrets are the fallback. Throws rather than
+//! returning null.
+unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name,
+                                      const string &target_path = string());
 
 //! Read a string field out of a key-value secret, "" when the field is not set.
 string GetSecretString(const KeyValueSecret &secret, const string &key);

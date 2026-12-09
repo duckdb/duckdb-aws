@@ -1,0 +1,29 @@
+# name: test/sql/system_tables_resource_region.test
+# description: the create params of aws.system-table reach the callback, whatever their case
+# group: [sql]
+
+require no_extension_autoloading "EXPECTED: the callbacks are not in the autoload table, the test relies on explicit INSTALL and LOAD"
+
+require aws
+
+# Shadowing the function the create callback runs pins down exactly what it forwards, with no AWS
+# or environment involved: a TYPE, REGION or BUCKET the callback dropped would be refused as a
+# missing required param, or missing from the handle.
+statement ok
+CREATE MACRO s3_create_bucket_metadata_configuration(bucket, region := NULL, secret := NULL) AS TABLE
+SELECT 'arn:aws:s3tables:' || region || ':123456789012:bucket/aws-s3' AS table_bucket_arn;
+
+query T
+SELECT handle FROM __aws__system_table__create(MAP {'TYPE': 'aws.s3.bucket', 'REGION': 'eu-west-1', 'BUCKET': 'upper'});
+----
+{family=s3-metadata, type=aws.s3.bucket, region=eu-west-1, bucket=upper}
+
+query T
+SELECT handle FROM __aws__system_table__create(MAP {'Type': 'aws.s3.bucket', 'Region': 'eu-west-1', 'Bucket': 'mixed'});
+----
+{family=s3-metadata, type=aws.s3.bucket, region=eu-west-1, bucket=mixed}
+
+query T
+SELECT handle FROM __aws__system_table__create(MAP {'type': 'aws.s3.bucket', 'region': 'eu-west-1', 'bucket': 'lower'});
+----
+{family=s3-metadata, type=aws.s3.bucket, region=eu-west-1, bucket=lower}

@@ -1,6 +1,7 @@
 #include "s3_resource.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection.hpp"
@@ -11,10 +12,9 @@
 
 namespace duckdb {
 
-//! The external-resource type name, also stamped as a tag on every bucket this recipe creates. The
-//! resource manager's notion of "managed" lives in memory and dies with the process; the tag
-//! survives, and destroy consults it before cascading.
-static constexpr const char *S3_BUCKET_TYPE = "aws:s3:bucket";
+//! The external-resource type name, also stamped as a tag on every bucket this recipe creates, so
+//! s3_bucket_tags shows which buckets DuckDB made after the process that made them is gone.
+static constexpr const char *S3_BUCKET_TYPE = "aws.s3.bucket";
 static constexpr const char *RESOURCE_TYPE_TAG = "duckdb-external-resource-type";
 
 namespace {
@@ -34,14 +34,15 @@ unique_ptr<GlobalTableFunctionState> AdapterInit(ClientContext &, TableFunctionI
 	return make_uniq<AdapterState>();
 }
 
-//! Read one key out of a params/handle MAP; "" when absent or NULL.
+//! Read one key out of a params/handle MAP; "" when absent or NULL. Keys compare case-insensitively:
+//! create params arrive with the casing the user wrote (REGION 'x' and region 'x' are the same option).
 string MapLookup(const Value &map_value, const string &key) {
 	if (map_value.IsNull()) {
 		return string();
 	}
 	for (auto &entry : MapValue::GetChildren(map_value)) {
 		auto &kv = StructValue::GetChildren(entry);
-		if (!kv[0].IsNull() && StringValue::Get(kv[0]) == key) {
+		if (!kv[0].IsNull() && StringUtil::CIEquals(StringValue::Get(kv[0]), key)) {
 			return kv[1].IsNull() ? string() : StringValue::Get(kv[1]);
 		}
 	}
@@ -112,8 +113,6 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 	}
 	auto region = MapLookup(bind.input, "region");
 
-	// The resource-type tag is what makes the bucket self-describing: destroy reads it back to
-	// decide whether this bucket is ours to empty (see DestroyFun).
 	vector<Value> tag_keys {Value(string(RESOURCE_TYPE_TAG))};
 	vector<Value> tag_values {Value(string(S3_BUCKET_TYPE))};
 	auto tags = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(tag_keys), std::move(tag_values));
@@ -174,11 +173,8 @@ void StatusFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 //===--------------------------------------------------------------------===//
 // destroy(handle MAP) -> TABLE(status VARCHAR)
 //
-// DeleteBucket only succeeds on an empty bucket, so a bucket with data needs the cascade in
-// s3_delete_bucket. Whether to cascade is read off the bucket itself, not remembered by anyone: a
-// bucket carrying this recipe's resource-type tag was provisioned by DuckDB and is ours to empty;
-// a bucket that was merely REGISTERed is someone else's data, and is deleted only if it is already
-// empty.
+// DeleteBucket only succeeds on an empty bucket. Resource teardown never empties a bucket;
+// deleting its contents requires an explicit s3_delete_bucket call with cascade := true.
 //===--------------------------------------------------------------------===//
 
 unique_ptr<FunctionData> DestroyBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
@@ -198,14 +194,7 @@ void DestroyFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 	auto &bind = data_p.bind_data->Cast<AdapterBindData>();
 	auto handle = CheckedHandle(bind.input, "s3 destroy");
 
-	auto tag_sql = "SELECT count(*) FROM s3_bucket_tags(" + handle.ToSQLString() +
-	               ") WHERE key = " + Value(string(RESOURCE_TYPE_TAG)).ToSQLString() +
-	               " AND value = " + Value(string(S3_BUCKET_TYPE)).ToSQLString();
-	auto tag_res = RunSQL(context, tag_sql, "s3 destroy");
-	auto duckdb_managed = tag_res->Collection().GetRows().GetValue(0, 0).GetValue<int64_t>() > 0;
-
-	auto sql = "SELECT status FROM s3_delete_bucket(" + handle.ToSQLString() +
-	           ", cascade := " + string(duckdb_managed ? "true" : "false") + ")";
+	auto sql = "SELECT status FROM s3_delete_bucket(" + handle.ToSQLString() + ", cascade := false)";
 	auto res = RunSQL(context, sql, "s3 destroy");
 	output.data[0].Append(res->Collection().GetRows().GetValue(0, 0));
 	output.CheckCardinality(1);
@@ -236,6 +225,8 @@ unique_ptr<FunctionData> ListBind(ClientContext &, TableFunctionBindInput &input
 	result->input = input.inputs[0];
 	names.emplace_back("handle");
 	return_types.emplace_back(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	names.emplace_back("name");
+	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("reference");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("state");
@@ -252,7 +243,7 @@ void ListFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outp
 	if (!state.ran) {
 		auto region = MapLookup(bind.input, "region");
 		string source = region.empty() ? "s3_buckets()" : "s3_buckets(region := " + Value(region).ToSQLString() + ")";
-		auto sql = "SELECT MAP {'name': name, 'region': region} AS handle, 's3://' || name || '/' AS reference, "
+		auto sql = "SELECT MAP {'name': name, 'region': region} AS handle, name, 's3://' || name || '/' AS reference, "
 		           "       'ready' AS state, "
 		           "       MAP {'region': region, 'created_at': created_at::VARCHAR} AS metadata "
 		           "FROM " +
@@ -267,10 +258,9 @@ void ListFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &outp
 	auto rows = state.result->Collection().GetRows();
 	for (idx_t i = 0; i < to_emit; i++) {
 		idx_t row = state.cursor + i;
-		output.data[0].Append(rows.GetValue(0, row));
-		output.data[1].Append(rows.GetValue(1, row));
-		output.data[2].Append(rows.GetValue(2, row));
-		output.data[3].Append(rows.GetValue(3, row));
+		for (idx_t col = 0; col < 5; col++) {
+			output.data[col].Append(rows.GetValue(col, row));
+		}
 	}
 	output.CheckCardinality(to_emit);
 	state.cursor += to_emit;

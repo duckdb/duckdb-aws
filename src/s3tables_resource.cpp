@@ -15,15 +15,14 @@
 namespace duckdb {
 
 //! The external-resource type name, also stamped as a tag on every bucket this recipe creates, so
-//! a bucket carries its own provenance: the resource manager's notion of "managed" lives in memory
-//! and dies with the process, but the tag survives, and destroy consults it before cascading.
-static constexpr const char *S3TABLES_TYPE = "aws:s3tables:table-bucket";
+//! s3tables_table_bucket_tags shows which buckets DuckDB made after the process that made them is gone.
+static constexpr const char *S3TABLES_TYPE = "aws.s3tables.bucket";
 static constexpr const char *RESOURCE_TYPE_TAG = "duckdb-external-resource-type";
 
 namespace {
 
 //! Thin native adapters over the public s3tables_* functions, run as SQL on an internal connection
-//! — the same shape as src/quack_on_ec2_resource.cpp, so a recipe stays readable as the sequence of
+//! — the same shape as src/cloudformation_stack_resource.cpp, so a recipe stays readable as the sequence of
 //! calls it is. Nothing here is a SQL macro: the type is registered from C++, so `LOAD aws` is all
 //! a user needs.
 
@@ -39,14 +38,15 @@ unique_ptr<GlobalTableFunctionState> AdapterInit(ClientContext &, TableFunctionI
 	return make_uniq<AdapterState>();
 }
 
-//! Read one key out of a params/handle MAP; "" when absent or NULL.
+//! Read one key out of a params/handle MAP; "" when absent or NULL. Keys compare case-insensitively:
+//! create params arrive with the casing the user wrote (REGION 'x' and region 'x' are the same option).
 string MapLookup(const Value &map_value, const string &key) {
 	if (map_value.IsNull()) {
 		return string();
 	}
 	for (auto &entry : MapValue::GetChildren(map_value)) {
 		auto &kv = StructValue::GetChildren(entry);
-		if (!kv[0].IsNull() && StringValue::Get(kv[0]) == key) {
+		if (!kv[0].IsNull() && StringUtil::CIEquals(StringValue::Get(kv[0]), key)) {
 			return kv[1].IsNull() ? string() : StringValue::Get(kv[1]);
 		}
 	}
@@ -114,9 +114,16 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		name = "duckdb-" + ShortRandHex();
 	}
 	auto region = MapLookup(bind.input, "region");
+	// The namespace the attached catalog uses as its default schema (created on attach if missing), so that
+	// `CREATE TABLE db.t ...` works on a fresh bucket; NAMESPACE '' attaches with no default schema.
+	string default_namespace = "default";
+	for (auto &entry : MapValue::GetChildren(bind.input)) {
+		auto &kv = StructValue::GetChildren(entry);
+		if (!kv[0].IsNull() && StringUtil::Lower(StringValue::Get(kv[0])) == "namespace") {
+			default_namespace = kv[1].IsNull() ? string() : StringValue::Get(kv[1]);
+		}
+	}
 
-	// The resource-type tag is what makes the bucket self-describing: destroy reads it back to
-	// decide whether this bucket is ours to empty (see DestroyFun).
 	vector<Value> tag_keys {Value(string(RESOURCE_TYPE_TAG))};
 	vector<Value> tag_values {Value(string(S3TABLES_TYPE))};
 	auto tags = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(tag_keys), std::move(tag_values));
@@ -139,6 +146,11 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 		    "EXTERNAL RESOURCE",
 		    name);
 	}
+	if (!default_namespace.empty()) {
+		vector<Value> keys {Value("arn"), Value("namespace")};
+		vector<Value> values {Value(MapLookup(handle, "arn")), Value(default_namespace)};
+		handle = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
+	}
 	output.data[0].Append(handle);
 	output.CheckCardinality(1);
 	state.done = true;
@@ -154,7 +166,11 @@ void CreateFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 //
 // `uri` is the ARN and `attached_db_type` is 'arn': this extension registers the "arn" storage
 // extension, so one front door decides how an S3 Tables ARN attaches (iceberg with
-// endpoint_type=s3_tables) instead of that knowledge being duplicated here.
+// endpoint_type=s3_tables) instead of that knowledge being duplicated here. The other keys are
+// ATTACH options for the iceberg extension: a fresh table bucket has no namespace, so without them
+// `CREATE TABLE db.t ...` on the attached catalog fails for lack of a schema. The handle's `namespace`
+// (set at create, NAMESPACE param) becomes the default schema, created on attach if missing, and
+// identifiers are lowercased so DuckDB's case-insensitive names match what S3 Tables stores.
 //===--------------------------------------------------------------------===//
 
 unique_ptr<FunctionData> StatusBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
@@ -175,10 +191,15 @@ void StatusFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 	}
 	auto &bind = data_p.bind_data->Cast<AdapterBindData>();
 	auto arn = HandleArn(bind.input, "s3tables status");
+	auto default_namespace = MapLookup(bind.input, "namespace");
 
-	auto sql = "SELECT 'ready' AS state, MAP {'uri': arn, 'attached_db_type': 'arn'} AS result "
-	           "FROM s3tables_get_table_bucket(" +
-	           Value(arn).ToSQLString() + ")";
+	string attach_options = "'identifier_case': 'lowercase'";
+	if (!default_namespace.empty()) {
+		attach_options +=
+		    ", 'default_schema': " + Value(default_namespace).ToSQLString() + ", 'default_schema_policy': 'create'";
+	}
+	auto sql = "SELECT 'ready' AS state, MAP {'uri': arn, 'attached_db_type': 'arn', " + attach_options +
+	           "} AS result FROM s3tables_get_table_bucket(" + Value(arn).ToSQLString() + ")";
 	auto res = RunSQL(context, sql, "s3tables status");
 	auto rows = res->Collection().GetRows();
 	output.data[0].Append(rows.GetValue(0, 0));
@@ -190,11 +211,9 @@ void StatusFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &ou
 //===--------------------------------------------------------------------===//
 // destroy(handle MAP) -> TABLE(status VARCHAR)
 //
-// DeleteTableBucket only succeeds on an empty bucket, so a bucket with data needs the cascade in
-// s3tables_delete_table_bucket (seal, empty, delete). Whether to cascade is NOT a flag someone has
-// to remember: it is read off the bucket itself. A bucket carrying this recipe's resource-type tag
-// was provisioned by DuckDB and is ours to empty; a bucket that was merely REGISTERed is someone
-// else's data, and is deleted only if it is already empty.
+// DeleteTableBucket only succeeds on an empty bucket. Resource teardown never deletes tables or
+// namespaces and never seals the bucket; cascading requires an explicit
+// s3tables_delete_table_bucket call with cascade := true.
 //===--------------------------------------------------------------------===//
 
 unique_ptr<FunctionData> DestroyBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
@@ -214,14 +233,8 @@ void DestroyFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 	auto &bind = data_p.bind_data->Cast<AdapterBindData>();
 	auto arn = HandleArn(bind.input, "s3tables destroy");
 
-	auto tag_sql = "SELECT count(*) FROM s3tables_table_bucket_tags(" + Value(arn).ToSQLString() +
-	               ") WHERE key = " + Value(string(RESOURCE_TYPE_TAG)).ToSQLString() +
-	               " AND value = " + Value(string(S3TABLES_TYPE)).ToSQLString();
-	auto tag_res = RunSQL(context, tag_sql, "s3tables destroy");
-	auto duckdb_managed = tag_res->Collection().GetRows().GetValue(0, 0).GetValue<int64_t>() > 0;
-
-	auto sql = "SELECT status FROM s3tables_delete_table_bucket(" + HandleForArn(arn).ToSQLString() +
-	           ", cascade := " + string(duckdb_managed ? "true" : "false") + ")";
+	auto sql =
+	    "SELECT status FROM s3tables_delete_table_bucket(" + HandleForArn(arn).ToSQLString() + ", cascade := false)";
 	auto res = RunSQL(context, sql, "s3tables destroy");
 	output.data[0].Append(res->Collection().GetRows().GetValue(0, 0));
 	output.CheckCardinality(1);
@@ -232,7 +245,7 @@ void DestroyFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 // list(params MAP) -> TABLE(handle MAP, name VARCHAR, reference VARCHAR, state VARCHAR, metadata MAP)
 //
 // Every table bucket in the account, not just the ones DuckDB made — that asymmetry with
-// quack-on-ec2 (which filters its stacks by provenance tag) is the point: for S3 Tables the
+// aws.cloudformation.stack (which filters its stacks by provenance tag) is the point: for S3 Tables the
 // pre-existing buckets are the interesting ones, and this is what makes them show up in
 // SHOW ALL EXTERNAL RESOURCES as unmanaged rows ready to be REGISTERed.
 //
@@ -355,26 +368,26 @@ void ResolveFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &o
 void S3TablesResource::Register(ExtensionLoader &loader) {
 	auto map_vv = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 
-	TableFunction create_fn("__aws__s3tables__table_bucket__create", {map_vv}, CreateFun, CreateBind, AdapterInit);
+	TableFunction create_fn("__aws__s3tables__bucket__create", {map_vv}, CreateFun, CreateBind, AdapterInit);
 	loader.RegisterFunction(create_fn);
-	TableFunction status_fn("__aws__s3tables__table_bucket__status", {map_vv}, StatusFun, StatusBind, AdapterInit);
+	TableFunction status_fn("__aws__s3tables__bucket__status", {map_vv}, StatusFun, StatusBind, AdapterInit);
 	loader.RegisterFunction(status_fn);
-	TableFunction destroy_fn("__aws__s3tables__table_bucket__destroy", {map_vv}, DestroyFun, DestroyBind, AdapterInit);
+	TableFunction destroy_fn("__aws__s3tables__bucket__destroy", {map_vv}, DestroyFun, DestroyBind, AdapterInit);
 	loader.RegisterFunction(destroy_fn);
-	TableFunction list_fn("__aws__s3tables__table_bucket__list", {map_vv}, ListFun, ListBind, ListInit);
+	TableFunction list_fn("__aws__s3tables__bucket__list", {map_vv}, ListFun, ListBind, ListInit);
 	loader.RegisterFunction(list_fn);
-	TableFunction resolve_fn("__aws__s3tables__table_bucket__resolve", {LogicalType::VARCHAR}, ResolveFun, ResolveBind,
+	TableFunction resolve_fn("__aws__s3tables__bucket__resolve", {LogicalType::VARCHAR}, ResolveFun, ResolveBind,
 	                         ListInit);
 	loader.RegisterFunction(resolve_fn);
 
 	ExternalResourceType type;
 	type.name = S3TABLES_TYPE;
 	type.kind = "catalog";
-	type.create_function = "__aws__s3tables__table_bucket__create";
-	type.status_function = "__aws__s3tables__table_bucket__status";
-	type.destroy_function = "__aws__s3tables__table_bucket__destroy";
-	type.resolve_function = "__aws__s3tables__table_bucket__resolve";
-	type.list_function = "__aws__s3tables__table_bucket__list";
+	type.create_function = "__aws__s3tables__bucket__create";
+	type.status_function = "__aws__s3tables__bucket__status";
+	type.destroy_function = "__aws__s3tables__bucket__destroy";
+	type.resolve_function = "__aws__s3tables__bucket__resolve";
+	type.list_function = "__aws__s3tables__bucket__list";
 	type.origin = "extension";
 	ExternalResourceTypeRegistry::Get(loader.GetDatabaseInstance()).Add(std::move(type));
 }

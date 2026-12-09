@@ -21,6 +21,7 @@ endif()
 add_compile_definitions(DUCKDB_AWS_GIT_SHA="${DUCKDB_AWS_GIT_SHA}")
 
 set(EXTENSION_SOURCES
+    src/arn.cpp
     src/arn_storage.cpp
     src/aws_default_secret_storage.cpp
     src/aws_extension.cpp
@@ -30,7 +31,7 @@ set(EXTENSION_SOURCES
     src/create_aws_legacy_function_stubs.cpp
     src/rds/rds_utils.cpp
     src/rds/rds_storage.cpp
-    src/quack_on_ec2_resource.cpp
+    src/cloudformation_stack_resource.cpp
     src/s3tables_functions.cpp
     src/s3_metadata_functions.cpp
     src/s3tables_resource.cpp
@@ -41,6 +42,7 @@ set(EXTENSION_SOURCES
     src/redshift/redshift_storage.cpp
     src/s3_functions.cpp
     src/s3_resource.cpp
+    src/utils/host_extension.cpp
     src/utils/utils.cpp)
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 
@@ -50,7 +52,7 @@ add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 # module imports every out-of-line Aws:: symbol from the host and fails to load.
 if(EMSCRIPTEN)
   set(DUCKDB_EXTENSION_AWS_LINKED_LIBS
-      "../../vcpkg_installed/wasm32-emscripten/lib/lib*.a")
+      "../../vcpkg_installed/${VCPKG_TARGET_TRIPLET}/lib/lib*.a")
 endif()
 
 set(PARAMETERS "-warnings")

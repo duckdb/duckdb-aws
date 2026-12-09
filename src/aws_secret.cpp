@@ -27,6 +27,7 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
+#include <mutex>
 
 #include <sys/stat.h>
 
@@ -142,29 +143,70 @@ static unique_ptr<KeyValueSecret> ConstructBaseS3Secret(vector<string> &prefix_p
 	return return_value;
 }
 
+static bool TryLoadProfileFromFile(const Aws::String &file_path, const bool use_profile_prefix,
+                                   const std::string &profile_name, Aws::Config::Profile &out_profile) {
+	Aws::Config::AWSConfigFileProfileConfigLoader loader(file_path, use_profile_prefix);
+	if (!loader.Load()) {
+		return false;
+	}
+	const auto &profiles = loader.GetProfiles();
+	auto entry = profiles.find(profile_name);
+	if (entry == profiles.end()) {
+		return false;
+	}
+	out_profile = entry->second;
+	return true;
+}
+
 Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool require_profile) {
-	Aws::Config::Profile selected_profile;
-	// get file path where aws config is stored.
-	// comes from AWS_CONFIG_FILE
+	// A profile can live in the config file (AWS_CONFIG_FILE, default ~/.aws/config), the shared
+	// credentials file (AWS_SHARED_CREDENTIALS_FILE, default ~/.aws/credentials), or both — the
+	// credentials-file-only layout is what the CLI/boto3 write by default. The SDK's own providers
+	// consult both, so validation must too; on conflict the config file wins, except for the access
+	// keys themselves, where a non-empty credentials-file entry is authoritative (it is the file the
+	// SDK's ProfileConfigFileAWSCredentialsProvider actually reads keys from).
 	auto config_file_path = Aws::Auth::GetConfigProfileFilename();
-	// get the profile from within that file
-	Aws::Map<Aws::String, Aws::Config::Profile> profiles;
-	Aws::Config::AWSConfigFileProfileConfigLoader loader(config_file_path, true);
-	if (loader.Load()) {
-		profiles = loader.GetProfiles();
-		for (const auto &entry : profiles) {
-			const Aws::String &profileName = entry.first;
-			if (profileName == profile_name) {
-				selected_profile = entry.second;
-				return selected_profile;
-			}
+	auto credentials_file_path = Aws::Auth::ProfileConfigFileAWSCredentialsProvider::GetCredentialsProfileFilename();
+
+	Aws::Config::Profile config_profile;
+	Aws::Config::Profile credentials_profile;
+	bool in_config = TryLoadProfileFromFile(config_file_path, true, profile_name, config_profile);
+	bool in_credentials = TryLoadProfileFromFile(credentials_file_path, false, profile_name, credentials_profile);
+
+	if (in_config && in_credentials) {
+		auto merged = config_profile;
+		if (!credentials_profile.GetCredentials().IsEmpty()) {
+			merged.SetCredentials(credentials_profile.GetCredentials());
 		}
+		if (merged.GetRegion().empty()) {
+			merged.SetRegion(credentials_profile.GetRegion());
+		}
+		if (merged.GetRoleArn().empty()) {
+			merged.SetRoleArn(credentials_profile.GetRoleArn());
+		}
+		if (merged.GetExternalId().empty()) {
+			merged.SetExternalId(credentials_profile.GetExternalId());
+		}
+		if (merged.GetSourceProfile().empty()) {
+			merged.SetSourceProfile(credentials_profile.GetSourceProfile());
+		}
+		if (merged.GetCredentialProcess().empty()) {
+			merged.SetCredentialProcess(credentials_profile.GetCredentialProcess());
+		}
+		return merged;
+	}
+	if (in_config) {
+		return config_profile;
+	}
+	if (in_credentials) {
+		return credentials_profile;
 	}
 	if (require_profile) {
-		throw InvalidConfigurationException("Secret Validation Failure: no profile '%s' found in config file %s",
-		                                    profile_name, config_file_path);
+		throw InvalidConfigurationException(
+		    "Secret Validation Failure: no profile '%s' found in config file %s or credentials file %s", profile_name,
+		    config_file_path, credentials_file_path);
 	}
-	return selected_profile; // empty profile
+	return Aws::Config::Profile(); // empty profile
 }
 
 //! Whether the container runtime (ECS, EKS Pod Identity) advertises a container credentials endpoint
@@ -538,16 +580,23 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		result->secret_map["region"] = region;
 	}
 
-	// Only auto is supported
-	string refresh = TryGetStringParam(input, "refresh");
-
-	// We have sneaked in this special handling where if you set the STS chain, you automatically enable refresh
-	// TODO: remove this once refresh is set to auto by default for all credential_chain provider created secrets.
-	if ((chain == "sts" || chain == "web_identity") && refresh.empty()) {
-		refresh = "auto";
+	// REFRESH defaults to auto: a credential_chain secret can always re-run its chain, and most
+	// chains (instance/container/process/sts/...) hand out temporary credentials that expire
+	// within hours. An explicit REFRESH 'none' (or 'false') opts out.
+	string refresh_param = TryGetStringParam(input, "refresh");
+	string refresh = StringUtil::Lower(refresh_param);
+	bool refresh_enabled;
+	if (refresh.empty() || refresh == "auto" || refresh == "true" || refresh == "on" || refresh == "1") {
+		refresh_enabled = true;
+	} else if (refresh == "none" || refresh == "false" || refresh == "off" || refresh == "0") {
+		refresh_enabled = false;
+	} else {
+		throw InvalidInputException("Unknown REFRESH value '%s' for a credential_chain secret: expected 'auto' "
+		                            "('true'/'on'/'1') or 'none' ('false'/'off'/'0')",
+		                            refresh_param);
 	}
 
-	if (refresh == "auto") {
+	if (refresh_enabled) {
 		child_list_t<Value> struct_fields;
 		for (const auto &named_param : input.options) {
 			auto lower_name = StringUtil::Lower(named_param.first);
@@ -563,6 +612,20 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 
 		// Store credential expiration as epoch milliseconds so consumers (e.g., duckdb-iceberg)
 		// can refresh proactively at ~80% TTL instead of guessing with a fixed timer.
+		int64_t now_epoch_ms = Timestamp::GetEpochMs(Timestamp::GetCurrentTimestamp());
+		int64_t fallback_epoch_ms = now_epoch_ms + (Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS * 1000LL);
+		// AWSCredentials defaults m_expiration to time_point::max ("never expires"), so a provider
+		// that never sets an expiry reports a sentinel in year 294247, not a real one. The instance
+		// chain always lands there: the SDK's IMDS loader drops the Expiration field even though
+		// instance role credentials expire (~6h). DateTime() (the epoch) is equally not a real expiry,
+		// and the CRT bridge converts "no expiry" (UINT64_MAX seconds) into yet another far-future
+		// value. Rather than enumerate the sentinels, a real expiry is one in the sane future: past
+		// now (an already-expired one is no basis for proactive refresh) and within ten years (no
+		// credential source issues longer-lived temporary credentials).
+		auto expiration = credentials.GetExpiration();
+		auto expiration_ms = expiration.Millis();
+		const int64_t ten_years_ms = 10LL * 365 * 24 * 60 * 60 * 1000;
+		bool real_expiration = expiration_ms > now_epoch_ms && expiration_ms - now_epoch_ms < ten_years_ms;
 		if (chain == "sts") {
 			// For the STS chain we cannot read the real expiration from `credentials.GetExpiration()`:
 			// the SDK's STSAssumeRoleCredentialsProvider builds the returned AWSCredentials with the
@@ -570,14 +633,11 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 			// i.e. year 294247). The true expiry is kept private in the provider's m_expiry and is
 			// never exposed. Since we always request STS credentials with a duration of
 			// DEFAULT_CREDS_LOAD_FREQ_SECONDS, compute the expiration from now() + that duration.
-			int64_t now_epoch_ms = Timestamp::GetEpochMs(Timestamp::GetCurrentTimestamp());
-			int64_t expiration_epoch_ms = now_epoch_ms + (Aws::Auth::DEFAULT_CREDS_LOAD_FREQ_SECONDS * 1000LL);
-			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration_epoch_ms);
+			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
+		} else if (real_expiration) {
+			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration_ms);
 		} else {
-			auto expiration = credentials.GetExpiration();
-			if (expiration != Aws::Utils::DateTime()) {
-				result->secret_map["expiration_epoch_ms"] = Value::BIGINT(expiration.Millis());
-			}
+			result->secret_map["expiration_epoch_ms"] = Value::BIGINT(fallback_epoch_ms);
 		}
 	}
 
@@ -654,13 +714,20 @@ BuildAwsCredentialsProvider(DatabaseInstance &db, const std::string &chain, bool
 }
 
 void CreateAwsSecretFunctions::InitializeCurlCertificates(DatabaseInstance &db) {
-	for (string &caFile : certFileLocations) {
-		struct stat buf;
-		if (stat(caFile.c_str(), &buf) == 0) {
-			SELECTED_CURL_CERT_PATH = caFile;
-			DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
-			return;
+	// The CA path is process state, read whenever a client is configured. LOAD can run for several databases at the
+	// same time (duckdb/duckdb#28518), so it is detected exactly once and never written again.
+	static std::once_flag detected;
+	std::call_once(detected, [] {
+		for (string &caFile : certFileLocations) {
+			struct stat buf;
+			if (stat(caFile.c_str(), &buf) == 0) {
+				SELECTED_CURL_CERT_PATH = caFile;
+				return;
+			}
 		}
+	});
+	if (!SELECTED_CURL_CERT_PATH.empty()) {
+		DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
 	}
 }
 

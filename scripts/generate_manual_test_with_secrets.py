@@ -42,8 +42,8 @@ def connection_sql(config, stack):
         "    SELECT CASE WHEN status IN ('CREATE_COMPLETE', 'UPDATE_COMPLETE') THEN outputs\n"
         "           ELSE error('Quack stack is not ready') END\n"
         f"    FROM cloudformation_describe_stack({handle})\n);\n"
-        "SET VARIABLE quack_bootstrap_uri = getvariable('quack_bootstrap_outputs')['QuackURI'];\n"
-        "SET VARIABLE quack_bootstrap_token = json_extract_string(getvariable('quack_bootstrap_outputs')['Token'], '$.\"1\"');\n"
+        "SET VARIABLE quack_bootstrap_uri = getvariable('quack_bootstrap_outputs')['DuckDBUri'];\n"
+        "SET VARIABLE quack_bootstrap_token = getvariable('quack_bootstrap_outputs')['DuckDBToken'];\n"
         "SELECT CASE WHEN coalesce(getvariable('quack_bootstrap_uri'), '') <> ''\n"
         "                 AND coalesce(getvariable('quack_bootstrap_token'), '') <> ''\n"
         "            THEN true ELSE error('Quack stack is missing connection outputs') END AS connection_ready;"
@@ -139,9 +139,9 @@ def render_manual_test(config, cluster, stack, credentials):
         secret_sql("quack_auth", credentials, config.region),
         "",
         "-- Optional: creates another billable EC2 instance; configure its Redshift ingress separately.\n"
-        "-- CREATE EXTERNAL RESOURCE 'aws:cloudformation:quack-on-ec2' AS remote "
+        "-- CREATE EXTERNAL RESOURCE 'aws.cloudformation.stack' AS remote "
         f"(REGION {sql_quote(config.region)}, TEMPLATE {sql_quote(config.template)});",
-        "REGISTER EXTERNAL RESOURCE 'aws:cloudformation:quack-on-ec2' AS existing_quack\n"
+        "REGISTER EXTERNAL RESOURCE 'aws.cloudformation.stack' AS existing_quack\n"
         f"FROM MAP {{'stack_id': {sql_quote(stack['id'])}, 'region': {sql_quote(config.region)}}};",
         "ATTACH TO EXTERNAL RESOURCE existing_quack AS quack;",
         "",

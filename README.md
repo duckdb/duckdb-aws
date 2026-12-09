@@ -130,7 +130,7 @@ only after loading `aws`, with SQL logging disabled.
 This creates another billable EC2 instance, unlike the generated test's `REGISTER` command. Run it in a separate DuckDB session with an AWS secret and the `aws` and `quack` extensions loaded:
 
 ```sql
-CREATE EXTERNAL RESOURCE 'aws:cloudformation:quack-on-ec2' AS remote (REGION 'eu-central-1', TEMPLATE 'https://quack-on-ec2-259911478022.s3.amazonaws.com/quack.yaml');
+CREATE EXTERNAL RESOURCE 'aws.cloudformation.stack' AS remote (REGION 'eu-central-1', TEMPLATE 'https://quack-on-ec2-259911478022.s3.amazonaws.com/quack-stack.yaml');
 ATTACH TO EXTERNAL RESOURCE remote AS quack;
 ```
 
@@ -156,19 +156,41 @@ Configuration is through environment variables:
 | `DUCKDB_BUILD_DIR` | `build/release` under this repository |
 | `QUACK_MACHINE_TYPE` | `t4g.small` |
 | `QUACK_MAX_DURATION_HOURS` | `0` disables shutdown; otherwise 1-144 hours. Redshift and the stack still need cleanup |
-| `QUACK_TEMPLATE_URL` | [Public Quack template](https://quack-on-ec2-259911478022.s3.amazonaws.com/quack.yaml); an override must accept `machinetype`/`maxduration` and expose `InstanceId`/`QuackURI`/`Token`, with the instance's group named `QuackSG` in the template |
+| `QUACK_TEMPLATE_URL` | [Public Quack template](https://quack-on-ec2-259911478022.s3.amazonaws.com/quack-stack.yaml); an override must accept `MachineType`/`MaxDurationHours`, expose `InstanceId` for this script and the `DuckDBUri`/`DuckDBAttachedDbType`/`DuckDBToken` outputs the `aws.cloudformation.stack` type attaches through, with the instance's group named `QuackSG` in the template |
 | `MANUAL_TEST_WITH_SECRETS_FILE` | `manual_test_with_secrets.sql` under this repository; private generated manual-test SQL with temporary credentials |
 | `QUACK_REDSHIFT_STATE_DIR` | `.quack-redshift` under this repository; state is separated by account, region, and prefix |
 | `QUACK_REDSHIFT_WAIT_SECONDS` | `1800` for Redshift creation and each stack wait; individual DuckDB calls time out after 120 seconds |
 
 The script can also be called directly as `python3 scripts/quack_redshift.py <action> [--force]`, where the action is `setup`, `check`, `cleanup`, or `manual-test`.
 
+## CloudFormation stacks
+
+Any CloudFormation stack is an external resource of type `aws.cloudformation.stack`:
+
+```sql
+CREATE EXTERNAL RESOURCE 'aws.cloudformation.stack' AS box
+    (REGION 'eu-central-1', TEMPLATE 'https://example.com/template.yaml', MachineType 't4g.small');
+SHOW ALL EXTERNAL RESOURCES WITH TYPE 'aws.cloudformation.stack';
+DESTROY EXTERNAL RESOURCE box;
+```
+
+`TEMPLATE` (a URL or the template body) and `REGION` are required; every other create param is a parameter of the
+template. `MAX_DURATION`, in whole hours, sets a `MaxDurationHours` template parameter when the template declares one
+and tags the stack with the deadline; listing deletes stacks past it. The stack is tagged
+`duckdb-external-resource-type`, which is how discovery and `REGISTER EXTERNAL RESOURCE ... FROM '<stack name or
+id>'` tell this type's stacks from others.
+
+A stack is attachable when its template exposes the connection as Outputs named with a `DuckDB` prefix: `DuckDBUri`
+is the ATTACH path, `DuckDBAttachedDbType` its `TYPE`, and any other `DuckDB<Option>` an ATTACH option, snake-cased
+(`DuckDBToken` is `token`, `DuckDBReadOnly` is `read_only`). Other outputs are the stack's own business. A stack without
+such outputs is created, listed and destroyed like any other, but `ATTACH TO EXTERNAL RESOURCE` has no path to attach.
+
 ## S3 buckets and S3 Tables
 
-- [S3 buckets](test/sql/s3/README.md): the `s3_*` table functions, the `aws:s3:bucket`
+- [S3 buckets](test/sql/s3/README.md): the `s3_*` table functions, the `aws.s3.bucket`
   external-resource type, their tests and the private fixture bucket.
 - [S3 Tables](test/sql/s3tables/README.md): the `s3tables_*` table functions, the
-  `aws:s3tables:table-bucket` external-resource type, their tests and the table bucket fixture.
+  `aws.s3tables.bucket` external-resource type, their tests and the table bucket fixture.
 
 The function references below, here and under [AWS system tables](#aws-system-tables), are
 generated from the description, example and category each function registers through
@@ -439,6 +461,37 @@ Options:
 - `dry_run := BOOLEAN`
 <!-- /generated -->
 
+## Attaching AWS resources by ARN
+
+`ATTACH 'arn:aws:<service>:<region>:<account>:<resource>'` goes to the storage type that serves the ARN's service, with
+the ARN as its path; the type reads region, account and resource off it, so none of those can be set as ATTACH
+options. The Redshift ARNs below are the exception: see the note after the table. An explicit `TYPE` names the storage
+type directly instead.
+
+| ARN | default type | also |
+|---|---|---|
+| `arn:aws:s3tables:<region>:<account>:bucket/<name>` | `iceberg` (core, autoloaded) | |
+| `arn:aws:rds:<region>:<account>:db:<instance-id>` | `rds`, this extension's RDS-over-Postgres attach | |
+| `arn:aws:redshift:<region>:<account>:namespace:<id>` | `redshift`, the redshift extension from aws.amazon.com | `TYPE redshift_postgres` |
+| `arn:aws:redshift-serverless:<region>:<account>:workgroup/<id>` or `namespace/<id>` | `redshift` | `TYPE redshift_postgres` |
+| `arn:aws:athena:<region>:<account>:<resource>` | `athena`, the athena extension from aws.amazon.com | |
+
+`TYPE redshift` and `TYPE athena` are served by the extensions that `aws.amazon.com` publishes: each has to be installed
+from there first (`CREATE EXTENSION REPOSITORY aws.amazon.com; INSTALL redshift FROM aws.amazon.com;`, likewise for
+`athena`), and is loaded on first use; an ATTACH without it fails saying so. An athena ARN is handed to the athena
+extension as given, together with the other ATTACH options; the short `ATTACH 'arn:aws:athena'`, with region, account
+and resource left out, is one too. `TYPE redshift_postgres` is this extension's own attach,
+which resolves the cluster, workgroup or namespace through the Redshift APIs and hands a connection string to the
+postgres extension. Both Redshift types take a bare identifier as well:
+`ATTACH '<cluster-id>' AS db (TYPE redshift_postgres, REGION '<region>')`.
+
+The redshift extension makes no AWS call of its own, so it cannot turn the namespace or workgroup ID in these Redshift
+ARNs into the endpoint it names. For an ARN without `TYPE`, this extension first looks the target up, in the ARN's
+region with the secret `SECRET` names (or, without `SECRET`, the AWS secret it would pick itself), and hands the
+`redshift` type the path `redshift://<endpoint>:<port>`, adding `SECRET` naming that secret when none was given, and
+`DATABASE` naming the target's default database when neither `DATABASE` nor `DBNAME` was given, so that a database
+given there wins. The other ATTACH options are passed on as given; the redshift extension decides which it takes.
+
 ## AWS system tables
 
 AWS services publish inventories and logs as Apache Iceberg tables in AWS-managed S3 table buckets, one bucket per
@@ -463,7 +516,7 @@ scans one table by bucket name (in `region`, or the region the usual resolution 
 the table's current metadata location and reads it with `iceberg_scan`, so the `iceberg` extension is loaded on
 demand and the data files are read with the ordinary S3 secret.
 
-The same tables are the external resource type `aws:system-table`, named by path:
+The same tables are the external resource type `aws.system-table`, named by path:
 
 ```sql
 SHOW ALL EXTERNAL RESOURCES;                           -- aws-catalog/glue/tables, aws-s3/b_my-bucket/inventory, ... alongside the table buckets
@@ -480,14 +533,14 @@ is the inventory of; `DESTROY` turns it off again, which for S3 Metadata deletes
 tables (never the bucket's objects):
 
 ```sql
-CREATE EXTERNAL RESOURCE 'aws:system-table' AS meta (TYPE 'aws:s3:bucket', BUCKET 'my-bucket', REGION 'us-east-1');
+CREATE EXTERNAL RESOURCE 'aws.system-table' AS meta (TYPE 'aws.s3.bucket', BUCKET 'my-bucket', REGION 'us-east-1');
 ATTACH TO EXTERNAL RESOURCE meta AS m;             -- the aws-s3 bucket, default schema b_my-bucket
 SELECT count(*) FROM m.inventory;
 DESTROY EXTERNAL RESOURCE meta;
 ```
 
-Only the S3 Metadata family (`TYPE 'aws:s3:bucket'`) can be enabled with the AWS SDK version this extension links;
-`TYPE 'aws:glue'` and `'aws:athena'` are refused until the vcpkg port moves to aws-sdk-cpp 1.11.924 or later, which
+Only the S3 Metadata family (`TYPE 'aws.s3.bucket'`) can be enabled with the AWS SDK version this extension links;
+`TYPE 'aws.glue'` and `'aws.athena'` are refused until the vcpkg port moves to aws-sdk-cpp 1.11.924 or later, which
 has `PutDataCatalogExportConfiguration` and `CreateSystemTableConfiguration`. The configuration calls are also
 available directly as the `s3_*_metadata_configuration` functions below.
 
