@@ -107,6 +107,13 @@ jobs:
           sleep 1
           ./build/release/test/unittest test/sql/env/aws_secret_container_env.test
 
+      - name: Run offline refresh env test
+        shell: bash
+        run: |
+          eval "$(scripts/refresh_test/start_stub.sh)"
+          ./build/release/test/unittest test/sql/env/aws_secret_refresh_offline.test
+          kill "$AWS_REFRESH_STUB_PID"
+
       - name: Run mitmproxy
         shell: bash
         run: |

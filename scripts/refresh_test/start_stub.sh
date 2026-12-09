@@ -46,6 +46,7 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 if [ -z "$PORT" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
     echo "echo 'stub S3 server failed to start; see $STATE_DIR/server.err' >&2; false"
     exit 1
 fi
