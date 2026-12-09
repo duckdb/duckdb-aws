@@ -95,7 +95,21 @@ static unique_ptr<SecretEntry> DefaultAwsSecretWithCredentials(ClientContext &co
 	return entry;
 }
 
-unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name) {
+//! The paths a secret's scope is scored against: the target itself and, when it is an S3 URL, the
+//! same path in the other S3 scheme spellings — bucket-level SDK operations are scheme-agnostic,
+//! so a secret scoped to 's3n://bucket' or 's3a://bucket' covers that bucket just as well.
+static vector<string> ScopeCandidates(const string &target_path) {
+	vector<string> candidates {target_path};
+	const string s3_scheme = "s3://";
+	if (StringUtil::StartsWith(target_path, s3_scheme)) {
+		auto rest = target_path.substr(s3_scheme.size());
+		candidates.push_back("s3n://" + rest);
+		candidates.push_back("s3a://" + rest);
+	}
+	return candidates;
+}
+
+unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name, const string &target_path) {
 	auto &secret_manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 
@@ -119,14 +133,16 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 		return secret_entry;
 	}
 
-	// Resolve by scope, the way the rest of DuckDB picks a secret: score each secret against the type's
-	// root path, so an unscoped secret matches (longest scope wins) while one scoped to specific buckets
-	// or paths does not claim these account-level calls. Only a genuine tie — several secrets with
-	// equally specific matching scopes — is ambiguous and refused. The default secrets only apply when
-	// no explicit one matches, so they stay out of this pass.
+	// Resolve by scope, the way the rest of DuckDB picks a secret: score each secret against the call's
+	// target path — the bucket (or object) a bucket-level operation acts on, or the type's root path for
+	// account-level calls, which have no narrower target. An unscoped secret matches everything (longest
+	// scope wins), one scoped to specific buckets or paths claims only the calls on them. Only a genuine
+	// tie — several secrets with equally specific matching scopes — is ambiguous and refused. The default
+	// secrets only apply when no explicit one matches, so they stay out of this pass.
 	auto all_secrets = secret_manager.AllSecrets(transaction);
 	for (const auto &wanted_type : AwsSecretTypes()) {
 		const string root_path = wanted_type == "s3" ? "s3://" : "";
+		auto candidates = ScopeCandidates(target_path.empty() ? root_path : target_path);
 		vector<const SecretEntry *> best_matches;
 		int64_t best_score = NumericLimits<int64_t>::Minimum();
 		for (const auto &entry : all_secrets) {
@@ -136,7 +152,10 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 			if (entry.secret->GetType().GetIdentifierName() != wanted_type) {
 				continue;
 			}
-			auto score = entry.secret->MatchScore(root_path);
+			auto score = NumericLimits<int64_t>::Minimum();
+			for (const auto &candidate : candidates) {
+				score = MaxValue(score, entry.secret->MatchScore(candidate));
+			}
 			if (score == NumericLimits<int64_t>::Minimum()) {
 				continue;
 			}
