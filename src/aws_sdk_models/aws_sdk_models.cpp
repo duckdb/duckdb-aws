@@ -207,7 +207,7 @@ void CollectOperationGateTokens(AwsOperation &op, JsonView def) {
 	op.gate_tokens.assign(tokens.begin(), tokens.end());
 }
 
-AwsShape ParseShape(const string &name, JsonView def) {
+AwsShape ParseShape(const string &name, JsonView def, const string &service, const string &source) {
 	AwsShape shape;
 	shape.name = name;
 	shape.type = ParseShapeType(FromAws(def.GetString("type")), name);
@@ -305,14 +305,25 @@ AwsShape ParseShape(const string &name, JsonView def) {
 			// is pinned behavior for columns mode): only the rest-xml body writer follows it.
 			// "memberOrder" is what pack_aws_models.py bakes; "xmlOrder" is botocore's own key
 			// for shapes whose XML order differs from the member listing.
-			auto order = def.GetArray(def.KeyExists("xmlOrder") ? "xmlOrder" : "memberOrder");
+			auto order_key = def.KeyExists("xmlOrder") ? "xmlOrder" : "memberOrder";
+			auto order = def.GetArray(order_key);
 			for (size_t i = 0; i < order.GetLength(); i++) {
-				auto name = FromAws(order[i].AsString());
+				auto entry = FromAws(order[i].AsString());
+				bool found = false;
 				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
-					if (shape.members[member_idx].name == name) {
+					if (shape.members[member_idx].name == entry) {
 						shape.xml_order.push_back(member_idx);
+						found = true;
 						break;
 					}
+				}
+				if (!found) {
+					// Validated like a dangling shape reference: the order drives the rest-xml
+					// body writer, and an entry naming no member means the model is broken -
+					// skipping it would silently reorder (or drop) what the wire requires.
+					throw InvalidInputException("AWS service model '%s' (from %s): shape '%s' lists '%s' in its %s, "
+					                            "but the shape has no member of that name",
+					                            service, source, name, entry, order_key);
 				}
 			}
 		}
@@ -418,7 +429,7 @@ void ParsePaginators(AwsServiceModel &model, const string &text) {
 }
 
 shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const string &service_json,
-                                              const string &paginators_json) {
+                                              const string &paginators_json, const string &source) {
 	auto model = make_shared_ptr<AwsServiceModel>();
 	model->service_name = service;
 
@@ -458,7 +469,7 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 
 	for (const auto &entry : view.GetObject("shapes").GetAllObjects()) {
 		auto name = FromAws(entry.first);
-		model->shapes[name] = ParseShape(name, entry.second);
+		model->shapes[name] = ParseShape(name, entry.second, service, source);
 	}
 	// A member-level "flattened" is collected as the generic gate token "member:flattened"
 	// before the target shapes are known. Refine it now that every shape is parsed: on a
@@ -1184,13 +1195,15 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 			auto version = LatestApiVersionDir(fs, service_dir);
 			if (!version.empty()) {
 				auto version_dir = fs.JoinPath(service_dir, version);
-				auto service_json = ReadWholeFile(fs, fs.JoinPath(version_dir, "service-2.json"));
+				auto service_json_path = fs.JoinPath(version_dir, "service-2.json");
+				auto service_json = ReadWholeFile(fs, service_json_path);
 				string paginators_json;
 				auto paginators_path = fs.JoinPath(version_dir, "paginators-1.json");
 				if (fs.FileExists(paginators_path)) {
 					paginators_json = ReadWholeFile(fs, paginators_path);
 				}
-				auto parsed = ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json);
+				auto parsed =
+				    ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json, service_json_path);
 				auto ruleset_path = fs.JoinPath(version_dir, "endpoint-rule-set-1.json");
 				if (fs.FileExists(ruleset_path)) {
 					parsed->endpoint_ruleset_json = ReadWholeFile(fs, ruleset_path);
@@ -1210,7 +1223,7 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 			if (baked->paginators.chunks) {
 				paginators_json = Inflate(baked->paginators);
 			}
-			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json);
+			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json, "the baked models");
 			if (baked->ruleset.chunks) {
 				parsed->endpoint_ruleset_json = Inflate(baked->ruleset);
 			}

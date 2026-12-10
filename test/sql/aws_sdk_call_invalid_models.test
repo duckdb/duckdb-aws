@@ -43,6 +43,15 @@ FROM aws_sdk_call('badsvc get-undefined-shape-thing', output_format := 'variant'
 ----
 <REGEX>:Invalid Input Error:.*undefined shape.*
 
+# An xmlOrder/memberOrder entry that names no member of its shape. The order drives the
+# rest-xml body writer, so a dangling entry is refused at model load - like a dangling
+# shape reference - naming the shape, the entry and where the model came from.
+statement error
+FROM aws_sdk_call('badordersvc put-ordered-thing',
+                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*badordersvc.*service-2\.json.*shape 'OrderedThing' lists 'Ghost' in its xmlOrder.*no member.*
+
 # A malformed requestUri template (an unclosed {label).
 statement error
 FROM aws_sdk_call('badsvc get-bad-uri-thing', inputs := {name: 'x'},

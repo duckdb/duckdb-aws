@@ -1,0 +1,57 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "badordersvc",
+  "protocol": "rest-xml",
+  "protocols": [
+   "rest-xml"
+  ],
+  "serviceFullName": "Hostile model fixture for aws_sdk_call (xmlOrder names a non-member)",
+  "serviceId": "BadOrderSvc",
+  "signatureVersion": "v4",
+  "uid": "badordersvc-2024-01-01"
+ },
+ "operations": {
+  "PutOrderedThing": {
+   "name": "PutOrderedThing",
+   "http": {
+    "method": "PUT",
+    "requestUri": "/ordered-thing"
+   },
+   "input": {
+    "shape": "PutOrderedThingRequest"
+   }
+  }
+ },
+ "shapes": {
+  "PutOrderedThingRequest": {
+   "type": "structure",
+   "members": {
+    "Thing": {
+     "shape": "OrderedThing"
+    }
+   },
+   "payload": "Thing"
+  },
+  "OrderedThing": {
+   "type": "structure",
+   "members": {
+    "Name": {
+     "shape": "String"
+    },
+    "Value": {
+     "shape": "String"
+    }
+   },
+   "xmlOrder": [
+    "Value",
+    "Ghost",
+    "Name"
+   ]
+  },
+  "String": {
+   "type": "string"
+  }
+ }
+}
