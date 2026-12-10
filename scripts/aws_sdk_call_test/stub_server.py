@@ -124,7 +124,13 @@ NOT_FOUND = ({"message": "The specified resource does not exist."},
 # class where a percent-encoded bucket ARN travels as a uri label - answers 403
 # InvalidSignatureException here just like AWS, so the typed s3tables_* functions cannot
 # regress silently while this stub's tests stay green.
-SIGV4_CREDENTIALS = {"AKIDEXAMPLE": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+# The SCOPEDB pair is a second, distinct identity: the two-scoped-identities tests bind it
+# to its own secret SCOPE and assert (via the scoped-* signer-echo route) that two buckets
+# in one chunk sign with different keys - each signature verified against its own secret.
+SIGV4_CREDENTIALS = {
+    "AKIDEXAMPLE": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    "AKIDSCOPEDB": "scopedBUtnFEMI/K7MDENG+bPxRfiCYSECONDKEY",
+}
 
 SIGV4_AUTH_RE = re.compile(
     r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request, "
@@ -221,10 +227,20 @@ class Handler(BaseHTTPRequestHandler):
         seg = self._segments()
         return bool(seg) and seg[0] in ("buckets", "namespaces", "tables", "tag")
 
+    def _scoped_echo_route(self):
+        """True for the scoped-* signer-echo buckets (S3 GetBucketTagging), which also
+        REQUIRE a verified signature - the echoed key id is only evidence of which secret
+        signed when the signature verifies against that key's own secret. S3 single-encodes
+        the canonical path, but these bucket names need no encoding at all, so the same
+        canonicalization below holds."""
+        seg = self._segments()
+        return len(seg) == 1 and seg[0].startswith("scoped-") and "tagging" in parse_qs(
+            urlparse(self.path).query, keep_blank_values=True)
+
     def _verify_sigv4(self):
-        """Recompute the SigV4 signature of an s3tables-scoped request against the fixture
-        credentials and return an error string on any verification failure (None = OK, or
-        a route with nothing to verify).
+        """Recompute the SigV4 signature of an s3tables-scoped (or scoped-* signer-echo)
+        request against the fixture credentials and return an error string on any
+        verification failure (None = OK, or a route with nothing to verify).
 
         The canonical request is rebuilt the way a double-encoding service (plain SigV4,
         which is what s3tables is) canonicalizes what arrived on the wire: the canonical
@@ -232,13 +248,14 @@ class Handler(BaseHTTPRequestHandler):
         percent-encoded ARN label stays one segment), the canonical query re-encodes each
         decoded pair strictly and sorts, and only the headers the client signed are used.
         """
-        required = self._s3tables_route()
+        expected_service = "s3" if self._scoped_echo_route() else "s3tables"
+        required = self._s3tables_route() or expected_service == "s3"
         match = SIGV4_AUTH_RE.match(self.headers.get("authorization") or "")
         if not match:
             return "missing or malformed Authorization header" if required else None
         key_id, date, region, service, signed_headers, signature = match.groups()
-        if service != "s3tables":
-            return f"request signed for service '{service}', not s3tables" if required else None
+        if service != expected_service:
+            return f"request signed for service '{service}', not {expected_service}" if required else None
         if key_id not in SIGV4_CREDENTIALS:
             # A signature claiming the s3tables scope with a key the stub does not know can
             # never verify - that is a failure wherever it appears.
@@ -431,6 +448,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send_xml(200, "", {"x-amz-bucket-region": BUCKET_REGIONS.get(bucket, "eu-central-1")})
             return
         if "tagging" in q and self.command == "GET":
+            if bucket.startswith("scoped-"):
+                # Signer echo for the two-scoped-identities tests: the bucket's tags name
+                # the access key id that signed THIS request (verified above against that
+                # key's own secret), so a test can pin which secret signed each bucket's
+                # call when several identities resolve inside one chunk.
+                match = SIGV4_AUTH_RE.match(self.headers.get("authorization") or "")
+                signer = match.group(1) if match else ""
+                self._send_xml(200, f"""<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <TagSet><Tag><Key>signed-by</Key><Value>{signer}</Value></Tag></TagSet>
+</Tagging>""")
+                return
             if bucket == "untagged-bucket":
                 self._s3_error(404, "NoSuchTagSet", "The TagSet does not exist")
                 return

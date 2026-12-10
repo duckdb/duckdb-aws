@@ -604,3 +604,41 @@ FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
                               on_error: 'raise', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 ResponseTooLarge
+
+#===----------------------------------------------------------------------===#
+# Two scoped identities, LIVE: each bucket's request signs with the secret
+# whose scope covers it. The stub verifies every scoped-* signature against
+# the claimed key's OWN secret and echoes the signer as the bucket's tag, so
+# a chunk that reused the first bucket's identity (or signed with one key's
+# id and the other's secret) cannot pass. The dry-run twin of this case is in
+# test/sql/aws_sdk_call.test (identity resolution).
+#===----------------------------------------------------------------------===#
+
+statement ok
+CREATE SECRET scoped_live_a (
+    TYPE s3,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1',
+    SCOPE 's3://scoped-bucket-a'
+);
+
+statement ok
+CREATE SECRET scoped_live_b (
+    TYPE s3,
+    KEY_ID 'AKIDSCOPEDB',
+    SECRET 'scopedBUtnFEMI/K7MDENG+bPxRfiCYSECONDKEY',
+    REGION 'us-east-1',
+    SCOPE 's3://scoped-bucket-b'
+);
+
+# The scalar form, both buckets inside ONE chunk.
+query II
+SELECT b, v.TagSet[1].Value::VARCHAR
+FROM (SELECT b, aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: b},
+                             options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}',
+                                         region: 'us-east-1'}) AS v
+      FROM (VALUES ('scoped-bucket-a'), ('scoped-bucket-b')) t(b));
+----
+scoped-bucket-a	AKIDEXAMPLE
+scoped-bucket-b	AKIDSCOPEDB
