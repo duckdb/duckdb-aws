@@ -1207,6 +1207,11 @@ optional_ptr<const AwsPaginator> AwsServiceModel::FindPaginator(const string &op
 	return &it->second;
 }
 
+bool AwsServiceModel::HasUninterpretablePaginator(const string &operation_name) const {
+	auto it = paginators.find(operation_name);
+	return it != paginators.end() && !it->second.supported;
+}
+
 AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation) {
 	AwsPaginator result;
 	// Only for operations WITHOUT a paginators-1 entry: a modelled entry - interpretable

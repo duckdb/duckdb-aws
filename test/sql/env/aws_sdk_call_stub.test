@@ -181,6 +181,27 @@ true	b0	NULL	NULL
 true	b1	NULL	NULL
 true	NULL	1	1
 
+# A caller-SEEDED continuation token is the first fetched page's resume point: truncating
+# on that page hands back the seed (never ''), so resuming refetches the right page.
+query IIII
+SELECT call_status.ok, name, call_status.continuation_token, call_status.page_offset
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1, continuationToken: '1'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_items: 1});
+----
+true	b1	NULL	NULL
+true	NULL	1	1
+
+# Resuming from that point - refetch the page the token names, skip page_offset item(s) -
+# continues the listing exactly: the combined rows are b1 then b2, no replay, no gap.
+query I
+SELECT name FROM (
+  SELECT name, row_number() OVER () AS rn
+  FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1, continuationToken: '1'},
+                    options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}))
+WHERE rn > 1;
+----
+b2
+
 # max_items that the listing never reaches: all rows, NO trailing row.
 query II
 SELECT count(*), bool_and(call_status.ok)

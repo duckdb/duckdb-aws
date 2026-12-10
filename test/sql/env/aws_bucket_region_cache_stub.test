@@ -67,7 +67,7 @@ true	1
 query I
 SELECT call_status.ok
 FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'redirect-bucket'},
-                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1', paginate: false});
 ----
 true
 

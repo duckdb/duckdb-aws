@@ -152,19 +152,28 @@ FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-away'},
 ----
 false	307	307
 
-# ListObjectVersions: FLATTENED Version/DeleteMarker lists; its dual-token paginator is not
-# modelled, so one call is one page, markers and IsTruncated exposed for the caller's loop.
+# ListObjectVersions: botocore models a DUAL-marker paginator (KeyMarker +
+# VersionIdMarker) this interpreter cannot drive - auto-pagination refuses it up front
+# instead of silently returning one page as the whole listing.
+statement error
+FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+paginator is not supported yet
+
+# paginate := false stays available: one explicit page, FLATTENED Version/DeleteMarker
+# lists, markers and IsTruncated exposed for the caller's own loop.
 query IIII
 SELECT IsTruncated, NextKeyMarker, Versions[1].Key, DeleteMarkers[1].Key
 FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket'},
-                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
 ----
 true	k-page2	a.parquet	gone.parquet
 
 query III
 SELECT IsTruncated, Versions[1].Key, Versions[1].Size
 FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket', KeyMarker: 'k-page2'},
-                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
 ----
 false	b.parquet	22
 

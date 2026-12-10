@@ -22,8 +22,6 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-#include <atomic>
-#include <thread>
 
 namespace duckdb {
 
@@ -138,6 +136,16 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	if (result->options.paginate && AwsEventStreamOutputMember(model, operation).empty()) {
 		result->paginator = model.FindPaginator(operation.name);
 		if (!result->paginator) {
+			if (!result->options.dry_run && model.HasUninterpretablePaginator(operation.name)) {
+				// botocore DOES model a paginator here, this interpreter just cannot drive
+				// it (JMESPath tokens, multi-marker continuation like S3
+				// ListObjectVersions): refuse rather than silently return one page as if
+				// it were the whole listing.
+				throw NotImplementedException(
+				    "aws_sdk_call: '%s''s modeled paginator is not supported yet; pass options.paginate := false "
+				    "to fetch one explicit page and drive its markers yourself",
+				    operation.name);
+			}
 			auto convention = AwsConventionPaginator(model, operation);
 			if (convention.supported) {
 				result->convention_paginator = make_uniq<AwsPaginator>(std::move(convention));
@@ -735,76 +743,8 @@ void AwsSdkCallExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 // aws_sdk_call scalar (one VARIANT per row)
 //===--------------------------------------------------------------------===//
 
-//! The in-flight budget of one chunk's calls; options.concurrency (1..256, read from the
-//! chunk's first row that sets it) overrides.
-constexpr idx_t DEFAULT_VARIANT_CONCURRENCY = 8;
-constexpr idx_t MAX_VARIANT_CONCURRENCY = 256;
-
-//! Validate and record one options.concurrency value.
-void ReadVariantConcurrency(const Value &value, idx_t &concurrency, bool &has_concurrency) {
-	auto n = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
-	if (n < 1 || n > NumericCast<int64_t>(MAX_VARIANT_CONCURRENCY)) {
-		throw InvalidInputException("aws_sdk_call: options.concurrency must be between 1 and %llu",
-		                            MAX_VARIANT_CONCURRENCY);
-	}
-	concurrency = NumericCast<idx_t>(n);
-	has_concurrency = true;
-}
-
-//! Pull options.concurrency out of the raw options Value (it shapes the chunk's pool, not
-//! one call, so ParseAwsSdkCallOptions must never see it). Returns the options without it.
-//! Handles both option shapes ParseAwsSdkCallOptions accepts: STRUCT and MAP.
-Value StripVariantConcurrency(const Value &options, idx_t &concurrency, bool &has_concurrency) {
-	has_concurrency = false;
-	if (options.IsNull()) {
-		return options;
-	}
-	if (options.type().id() == LogicalTypeId::STRUCT) {
-		child_list_t<Value> rest;
-		auto &children = StructValue::GetChildren(options);
-		for (idx_t i = 0; i < children.size(); i++) {
-			auto name = StructType::GetChildName(options.type(), i);
-			if (StringUtil::Lower(name.GetIdentifierName()) == "concurrency") {
-				if (!children[i].IsNull()) {
-					ReadVariantConcurrency(children[i], concurrency, has_concurrency);
-				}
-				continue;
-			}
-			rest.emplace_back(name.GetIdentifierName(), children[i]);
-		}
-		if (!has_concurrency) {
-			return options;
-		}
-		return rest.empty() ? Value() : Value::STRUCT(std::move(rest));
-	}
-	if (options.type().id() == LogicalTypeId::MAP) {
-		vector<Value> keys;
-		vector<Value> values;
-		for (auto &entry : MapValue::GetChildren(options)) {
-			auto &kv = StructValue::GetChildren(entry);
-			if (!kv[0].IsNull() && StringUtil::Lower(kv[0].ToString()) == "concurrency") {
-				if (!kv[1].IsNull()) {
-					ReadVariantConcurrency(kv[1], concurrency, has_concurrency);
-				}
-				continue;
-			}
-			keys.push_back(kv[0]);
-			values.push_back(kv[1]);
-		}
-		if (!has_concurrency) {
-			return options;
-		}
-		if (keys.empty()) {
-			return Value();
-		}
-		return Value::MAP(MapType::KeyType(options.type()), MapType::ValueType(options.type()), std::move(keys),
-		                  std::move(values));
-	}
-	return options;
-}
-
-//! One row's call, fully resolved on the query thread: the worker that runs it touches no
-//! ClientContext state - it signs with the snapshot and sends over `db`'s transport.
+//! One row's call, fully resolved up front: running it touches no ClientContext state -
+//! it signs with the snapshot and sends over `db`'s transport.
 struct VariantCallJob {
 	//! NULL op: no call, NULL result.
 	bool skip = false;
@@ -847,8 +787,8 @@ void RunVariantCallJob(DatabaseInstance &db, VariantCallJob &job) {
 		}
 		job.json = FromAws(tree.View().WriteCompact());
 	} catch (std::exception &ex) {
-		// Captured, not thrown: on a plain worker thread an escaped exception is
-		// std::terminate. The query thread re-raises the chunk's first error.
+		// Captured, not thrown: the caller re-raises it as the chunk's error and stops
+		// admitting the rows after it.
 		job.error = make_uniq<ErrorData>(ex);
 	} catch (...) {
 		job.error = make_uniq<ErrorData>("aws_sdk_call: unknown error");
@@ -862,11 +802,9 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 	auto count = args.size();
 	Vector json_vec(LogicalType::JSON(), count);
 
-	// Resolution runs on the query thread (secret lookup, settings, model load); each
-	// distinct (secret, region) resolves ONCE per chunk and its credentials are
-	// snapshotted, so workers never re-enter the provider chain.
-	idx_t concurrency = DEFAULT_VARIANT_CONCURRENCY;
-	bool concurrency_set = false;
+	// Resolution runs first, for the whole chunk (secret lookup, settings, model load);
+	// each distinct (secret, region, target) resolves ONCE per chunk and its credentials
+	// are snapshotted. The calls themselves then run SERIALLY, in row order.
 	std::map<string, std::pair<AwsCredentialsSource, string>> resolved_cache;
 	vector<VariantCallJob> jobs(count);
 	for (idx_t i = 0; i < count; i++) {
@@ -878,17 +816,8 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		}
 		job.inputs = args.data[1].GetValue(i);
 		auto options_value = args.ColumnCount() > 2 ? args.data[2].GetValue(i) : Value();
-		idx_t row_concurrency = 0;
-		bool has_concurrency = false;
-		options_value = StripVariantConcurrency(options_value, row_concurrency, has_concurrency);
-		if (has_concurrency && !concurrency_set) {
-			// The pool is per chunk: the first row that sets it wins.
-			concurrency = row_concurrency;
-			concurrency_set = true;
-		}
 		job.options = ParseAwsSdkCallOptions(options_value);
-		// Workers run jobs off the query thread; the hook makes their backoff waits and
-		// re-sends stop when the query is cancelled.
+		// The hook makes backoff waits and re-sends stop when the query is cancelled.
 		AwsInstallInterruptCheck(job.options, context);
 		// The scalar form makes ONE call: no auto-pagination (callers drive tokens themselves).
 		job.options.paginate = false;
@@ -920,43 +849,15 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		job.region = cached->second.second;
 	}
 
-	// Up to `concurrency` calls in flight over pooled connections; a single-row chunk (the
-	// common scalar use) runs inline, thread-free.
-	auto workers = MinValue<idx_t>(concurrency, count);
-	if (workers <= 1) {
-		for (auto &job : jobs) {
-			if (!job.skip) {
-				RunVariantCallJob(db, job);
-			}
-		}
-	} else {
-		std::atomic<idx_t> cursor {0};
-		vector<std::thread> threads;
-		threads.reserve(workers);
-		for (idx_t w = 0; w < workers; w++) {
-			threads.emplace_back([&db, &jobs, &cursor, count]() {
-				// RunVariantCallJob catches everything; nothing can escape this thread.
-				while (true) {
-					auto i = cursor.fetch_add(1);
-					if (i >= count) {
-						return;
-					}
-					if (!jobs[i].skip) {
-						RunVariantCallJob(db, jobs[i]);
-					}
-				}
-			});
-		}
-		for (auto &thread : threads) {
-			thread.join();
-		}
-	}
-
-	// A throwing row surfaces only after the chunk's in-flight calls finished (its
-	// neighbors may therefore already have executed); the lowest row's error wins.
+	// The calls run serially, in row order, and STOP at the first failing row: with
+	// mutating operations, no call may start after one has already failed - the rows
+	// before the failure completed, the rows after it were never sent.
 	for (auto &job : jobs) {
-		if (job.error) {
-			job.error->Throw();
+		if (!job.skip) {
+			RunVariantCallJob(db, job);
+			if (job.error) {
+				job.error->Throw();
+			}
 		}
 	}
 	for (idx_t i = 0; i < count; i++) {

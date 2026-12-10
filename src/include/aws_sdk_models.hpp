@@ -260,6 +260,10 @@ public:
 	const AwsOperation &RequireOperation(const string &op_name) const;
 	const AwsShape &RequireShape(const string &shape_name) const;
 	optional_ptr<const AwsPaginator> FindPaginator(const string &operation_name) const;
+	//! True when paginators-1 DOES model a paginator for the operation but this interpreter
+	//! cannot drive it (JMESPath expressions, multi-marker tokens like S3
+	//! ListObjectVersions): auto-pagination must refuse rather than silently one-page.
+	bool HasUninterpretablePaginator(const string &operation_name) const;
 	//! The signing name: metadata signingName, falling back to the endpoint prefix.
 	string SigningName() const;
 };

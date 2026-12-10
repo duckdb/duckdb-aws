@@ -366,9 +366,29 @@ struct AwsSdkCallPager::Impl {
 		if (options.paginate && event_stream_member.empty()) {
 			paginator = model.FindPaginator(operation.name);
 			if (!paginator) {
+				if (!options.dry_run && model.HasUninterpretablePaginator(operation.name)) {
+					// botocore DOES model a paginator here, this interpreter just cannot
+					// drive it (JMESPath tokens, multi-marker continuation like S3
+					// ListObjectVersions): refuse rather than silently return one page as
+					// if it were the whole listing.
+					throw NotImplementedException(
+					    "aws_sdk_call '%s': the operation's modeled paginator is not supported yet; pass "
+					    "options.paginate := false to fetch one explicit page and drive its markers yourself",
+					    op_label);
+				}
 				convention_paginator = AwsConventionPaginator(model, operation);
 				if (convention_paginator.supported) {
 					paginator = &convention_paginator;
+				}
+			}
+			if (paginator && !paginator->input_token.empty()) {
+				// The caller may SEED the marker in the inputs: the first page's resume
+				// point is then that token, not "" - a max_items truncation on the first
+				// fetched page must hand back the seed, or resuming replays from the start.
+				auto token_key = ToAws(paginator->input_token);
+				auto view = inputs_json.View();
+				if (view.IsObject() && view.KeyExists(token_key) && view.GetObject(token_key).IsString()) {
+					next_token = FromAws(view.GetObject(token_key).AsString());
 				}
 			}
 		}
@@ -414,6 +434,11 @@ struct AwsSdkCallPager::Impl {
 			} else {
 				inputs_json.WithInteger(ToAws(limit_paginator->limit_key), NumericCast<int32_t>(options.page_size));
 			}
+			// The injected limit member is part of the EFFECTIVE inputs: it must pass the
+			// same trait gate the caller's own members passed (PrepareAwsSdkInputs ran the
+			// gate before the injection).
+			AwsBodyPhase trait_gate_phase("request.trait_gate");
+			CheckAwsSdkTraitGateForInputs(model, operation, inputs_json.View());
 		}
 
 		// The overlay's region_redirect behavior (botocore's S3RegionRedirectorv2): which
@@ -466,6 +491,19 @@ struct AwsSdkCallPager::Impl {
 		AwsInstanceBinding aws_binding(db);
 
 		current_token = next_token;
+		if (pages_fetched > 0) {
+			// The continuation token was injected into the inputs after the last page: the
+			// EFFECTIVE inputs must pass the trait gate, and any input-dependent endpoint
+			// decision (context parameters bound from the inputs) must be refreshed before
+			// this page is requested.
+			{
+				AwsBodyPhase trait_gate_phase("request.trait_gate");
+				CheckAwsSdkTraitGateForInputs(model, operation, inputs_json.View());
+			}
+			resolved =
+			    ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region, endpoint_override);
+			endpoint = resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, effective_region);
+		}
 		// ONE budget and clock for the logical page: the retries inside ExecuteAwsSdkCall and
 		// the region-corrected re-send below share it, so a 301 followed by a 200 reports
 		// every send in call_status.attempts, elapsed spans both legs, the retry allowance

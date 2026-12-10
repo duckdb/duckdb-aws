@@ -663,7 +663,7 @@ FROM aws_sdk_call('ec2 describe-instances', inputs := {Filters: [{Name: 'instanc
 
 -- as a scalar: one call per row, the whole response as a VARIANT
 SELECT aws_sdk_call('sts get-caller-identity', options := {region: 'eu-central-1'});
-SELECT name, aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: name}).output.LocationConstraint
+SELECT name, aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: name}).LocationConstraint
 FROM aws_sdk_call('s3 list-buckets');
 ```
 
