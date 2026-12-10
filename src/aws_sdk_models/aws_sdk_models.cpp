@@ -8,6 +8,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/storage/object_cache.hpp"
 
 #include "aws_json.hpp"
 #include <algorithm>
@@ -348,196 +349,6 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	return shape;
 }
 
-//===--------------------------------------------------------------------===//
-// Member-order scanner
-//
-// The SDK's JSON wrapper (Aws::Map) iterates object keys alphabetically, losing the
-// model-file member order - which is semantic for XML request bodies (xs:sequence). The
-// baked models carry an explicit "memberOrder" (pack_aws_models.py); for a raw botocore
-// directory this single-pass scan of the JSON text recovers each shape's member order.
-//===--------------------------------------------------------------------===//
-
-class MemberOrderScanner {
-public:
-	explicit MemberOrderScanner(const string &text) : text(text) {
-	}
-
-	//! shape name -> member names in file order
-	unordered_map<string, vector<string>> Scan() {
-		unordered_map<string, vector<string>> result;
-		SkipWs();
-		if (Peek() != '{') {
-			return result;
-		}
-		// The top-level object: only the "shapes" member is walked with intent.
-		Expect('{');
-		bool first = true;
-		while (!AtEnd() && Peek() != '}') {
-			if (!first) {
-				Expect(',');
-			}
-			first = false;
-			auto key = ParseString();
-			Expect(':');
-			if (key == "shapes") {
-				ScanShapes(result);
-			} else {
-				SkipValue();
-			}
-			SkipWs();
-		}
-		return result;
-	}
-
-private:
-	void ScanShapes(unordered_map<string, vector<string>> &result) {
-		SkipWs();
-		Expect('{');
-		bool first = true;
-		while (!AtEnd() && Peek() != '}') {
-			if (!first) {
-				Expect(',');
-			}
-			first = false;
-			auto shape_name = ParseString();
-			Expect(':');
-			ScanShape(shape_name, result);
-			SkipWs();
-		}
-		if (!AtEnd()) {
-			Expect('}');
-		}
-	}
-
-	void ScanShape(const string &shape_name, unordered_map<string, vector<string>> &result) {
-		SkipWs();
-		if (Peek() != '{') {
-			SkipValue();
-			return;
-		}
-		Expect('{');
-		bool first = true;
-		while (!AtEnd() && Peek() != '}') {
-			if (!first) {
-				Expect(',');
-			}
-			first = false;
-			auto key = ParseString();
-			Expect(':');
-			SkipWs();
-			if (key == "members" && Peek() == '{') {
-				Expect('{');
-				vector<string> order;
-				bool first_member = true;
-				while (!AtEnd() && Peek() != '}') {
-					if (!first_member) {
-						Expect(',');
-					}
-					first_member = false;
-					order.push_back(ParseString());
-					Expect(':');
-					SkipValue();
-					SkipWs();
-				}
-				if (!AtEnd()) {
-					Expect('}');
-				}
-				result[shape_name] = std::move(order);
-			} else {
-				SkipValue();
-			}
-			SkipWs();
-		}
-		if (!AtEnd()) {
-			Expect('}');
-		}
-	}
-
-	bool AtEnd() {
-		SkipWs();
-		return pos >= text.size();
-	}
-	char Peek() {
-		SkipWs();
-		return pos < text.size() ? text[pos] : '\0';
-	}
-	void Expect(char c) {
-		SkipWs();
-		if (pos >= text.size() || text[pos] != c) {
-			throw InvalidInputException("malformed service model JSON at offset %llu (expected '%c')", pos, c);
-		}
-		pos++;
-	}
-	void SkipWs() {
-		while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
-			pos++;
-		}
-	}
-	string ParseString() {
-		Expect('"');
-		string result;
-		while (pos < text.size() && text[pos] != '"') {
-			if (text[pos] == '\\' && pos + 1 < text.size()) {
-				// Member/shape names are plain identifiers; keep escapes verbatim-decoded
-				// only for the simple cases the scanner needs (quote and backslash).
-				pos++;
-				result += text[pos];
-			} else {
-				result += text[pos];
-			}
-			pos++;
-		}
-		Expect('"');
-		return result;
-	}
-	void SkipValue() {
-		SkipWs();
-		if (pos >= text.size()) {
-			return;
-		}
-		char c = text[pos];
-		if (c == '"') {
-			ParseString();
-			return;
-		}
-		if (c == '{' || c == '[') {
-			char open = c;
-			char close = (c == '{') ? '}' : ']';
-			idx_t depth = 0;
-			bool in_string = false;
-			for (; pos < text.size(); pos++) {
-				char ch = text[pos];
-				if (in_string) {
-					if (ch == '\\') {
-						pos++;
-					} else if (ch == '"') {
-						in_string = false;
-					}
-					continue;
-				}
-				if (ch == '"') {
-					in_string = true;
-				} else if (ch == open) {
-					depth++;
-				} else if (ch == close) {
-					depth--;
-					if (depth == 0) {
-						pos++;
-						return;
-					}
-				}
-			}
-			return;
-		}
-		// number / true / false / null
-		while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']') {
-			pos++;
-		}
-	}
-
-	const string &text;
-	idx_t pos = 0;
-};
 
 //! A pagination config value this cut interprets: a plain member name, no JMESPath.
 bool PlainName(JsonView value, string &out) {
@@ -738,25 +549,27 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 			}
 		}
 	}
-	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: recovered
-	// from the raw JSON text, because XML request bodies are ordered (xs:sequence).
-	{
-		auto scanned = MemberOrderScanner(service_json).Scan();
-		for (auto &entry : model->shapes) {
-			auto &shape = entry.second;
-			if (!shape.xml_order.empty() || shape.members.empty()) {
-				continue;
-			}
-			auto it = scanned.find(shape.name);
-			if (it == scanned.end()) {
-				continue;
-			}
-			for (auto &member_name : it->second) {
-				for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
-					if (shape.members[member_idx].name == member_name) {
-						shape.xml_order.push_back(member_idx);
-						break;
-					}
+	// Model-file member order for shapes without an explicit memberOrder/xmlOrder: XML
+	// request bodies are ordered (xs:sequence), and the parsed document itself knows the
+	// order - GetAllObjectsOrdered walks each shape's members in document order, with
+	// member names fully unescaped by the JSON parser (an escaped name is rare but legal).
+	for (const auto &shape_entry :
+	     view.KeyExists("shapes") ? view.GetObject("shapes").GetAllObjectsOrdered()
+	                              : std::vector<std::pair<std::string, aws_json::JsonView>>()) {
+		auto shapes_it = model->shapes.find(FromAws(shape_entry.first));
+		if (shapes_it == model->shapes.end()) {
+			continue;
+		}
+		auto &shape = shapes_it->second;
+		if (!shape.xml_order.empty() || shape.members.empty() || !shape_entry.second.KeyExists("members")) {
+			continue;
+		}
+		for (const auto &member_entry : shape_entry.second.GetObject("members").GetAllObjectsOrdered()) {
+			auto member_name = FromAws(member_entry.first);
+			for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+				if (shape.members[member_idx].name == member_name) {
+					shape.xml_order.push_back(member_idx);
+					break;
 				}
 			}
 		}
@@ -883,8 +696,28 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 // Cache
 //===--------------------------------------------------------------------===//
 
+//! Baked models only: immutable for the process lifetime, so one process-wide cache is
+//! correct. External (models_path) models live in a PER-DATABASE cache instead - see
+//! AwsExternalModelCache - because the path's content is whatever THAT database's
+//! filesystem serves; a process-global hit could hand one database another's model.
 mutex model_cache_lock;
 unordered_map<string, shared_ptr<const AwsServiceModel>> model_cache;
+
+//! The per-database cache of external (models_path) models, in the database's ObjectCache.
+struct AwsExternalModelCache : public ObjectCacheEntry {
+	mutex lock;
+	unordered_map<string, shared_ptr<const AwsServiceModel>> models;
+
+	static string ObjectType() {
+		return "aws_sdk_external_models";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // never evicted: a model, once handed out, stays valid
+	}
+};
 
 optional_ptr<const BakedAwsModel> FindBakedModel(const string &service) {
 	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
@@ -1321,14 +1154,23 @@ string AwsServiceModel::SigningName() const {
 
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
                                                       const string &models_path) {
-	// The baked prefix starts with a byte no filesystem path can: a directory literally
-	// named "baked" must not share cache entries with the built-in models.
-	auto cache_key = models_path.empty() ? string("\x01") + "baked:" + StringUtil::Lower(service)
-	                                     : models_path + ":" + StringUtil::Lower(service);
-	{
+	auto baked_cache_key = string("\x01") + "baked:" + StringUtil::Lower(service);
+	shared_ptr<AwsExternalModelCache> external_cache;
+	if (models_path.empty()) {
 		lock_guard<mutex> guard(model_cache_lock);
-		auto it = model_cache.find(cache_key);
+		auto it = model_cache.find(baked_cache_key);
 		if (it != model_cache.end()) {
+			return it->second;
+		}
+	} else {
+		// External models are scoped to the DATABASE that supplied them: the path is read
+		// through this database's filesystem, and its content is this database's business.
+		external_cache = ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>(
+		    "aws_sdk_external_models");
+		auto external_key = models_path + ":" + StringUtil::Lower(service);
+		lock_guard<mutex> guard(external_cache->lock);
+		auto it = external_cache->models.find(external_key);
+		if (it != external_cache->models.end()) {
 			return it->second;
 		}
 	}
@@ -1395,9 +1237,18 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 
 	// First insert wins: two threads that both missed parse the same model, and the loser
 	// adopts the winner's instance - a model, once handed out, is never replaced, so
-	// anything derived from it (or keyed by it) stays valid for the process lifetime.
-	lock_guard<mutex> guard(model_cache_lock);
-	auto inserted = model_cache.emplace(cache_key, model);
+	// anything derived from it (or keyed by it) stays valid for the cache's lifetime.
+	// A models_path lookup that FELL BACK to the baked model is cached under the BAKED key
+	// only: a service file added to the directory later is then seen on the next load, and
+	// the fallback never masquerades as an external model.
+	if (model->source_path.empty()) {
+		lock_guard<mutex> guard(model_cache_lock);
+		auto inserted = model_cache.emplace(baked_cache_key, model);
+		return inserted.first->second;
+	}
+	auto external_key = models_path + ":" + StringUtil::Lower(service);
+	lock_guard<mutex> guard(external_cache->lock);
+	auto inserted = external_cache->models.emplace(external_key, model);
 	return inserted.first->second;
 }
 

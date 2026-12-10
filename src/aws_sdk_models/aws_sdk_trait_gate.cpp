@@ -231,7 +231,10 @@ void WalkShapeTree(const AwsServiceModel &model, const string &shape_name, const
 	}
 	auto it = model.shapes.find(shape_name);
 	if (it == model.shapes.end()) {
-		return; // RequireShape reports dangling references with a better message later
+		// A dangling reference must fail HERE, at resolve: the typed path would hit
+		// RequireShape while building the schema, but a VARIANT call reads no output
+		// shapes and would otherwise discover the broken model only after the send.
+		throw InvalidInputException("the model references the undefined shape '%s'", shape_name);
 	}
 	auto &shape = it->second;
 	for (auto &token : shape.gate_tokens) {
@@ -338,9 +341,7 @@ void CollectUnconditionalTokens(const AwsServiceModel &model, const AwsOperation
 [[noreturn]] void ThrowUnimplementedTraits(const AwsServiceModel &model, const AwsOperation &operation,
                                            const vector<string> &unimplemented) {
 	// The S3 data plane is deliberately out of scope: object bodies are streaming blobs
-	// (GetObject, PutObject, ...), and DuckDB already streams them through httpfs. Say so
-	// - the trait name stays in the message, and so does the exact "does not implement
-	// yet" phrase the conformance harness classifies GATED by.
+	// (GetObject, PutObject, ...), and DuckDB already streams them through httpfs. Say so.
 	string httpfs_hint;
 	if (model.service_name == "s3") {
 		for (auto &token : unimplemented) {
@@ -352,9 +353,15 @@ void CollectUnconditionalTokens(const AwsServiceModel &model, const AwsOperation
 			}
 		}
 	}
-	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet%s",
+	// The trailing "[gated: ...]" block is a CONTRACT: the stable, machine-readable
+	// capability reason (one token per unimplemented trait) the conformance runners parse,
+	// so the prose may be reworded without breaking them. The exception TYPE (Not
+	// implemented) is the stable marker for every other capability refusal.
+	throw NotImplementedException("operation %s uses model trait%s '%s' which aws_sdk_call does not implement yet%s "
+	                              "[gated: %s]",
 	                              operation.name, unimplemented.size() == 1 ? "" : "s",
-	                              StringUtil::Join(unimplemented, "', '"), httpfs_hint);
+	                              StringUtil::Join(unimplemented, "', '"), httpfs_hint,
+	                              StringUtil::Join(unimplemented, " "));
 }
 
 void CheckTokens(const AwsServiceModel &model, const AwsOperation &operation, const set<string> &tokens) {

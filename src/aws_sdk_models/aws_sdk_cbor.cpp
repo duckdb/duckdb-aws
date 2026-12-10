@@ -287,6 +287,13 @@ struct CborReader {
 		}
 		return false;
 	}
+	//! The next item's major type, without consuming it.
+	uint8_t PeekMajor() {
+		if (pos >= size) {
+			throw InvalidInputException("malformed CBOR: truncated");
+		}
+		return static_cast<uint8_t>(data[pos] >> 5);
+	}
 };
 
 JsonValue DecodeItem(CborReader &reader);
@@ -399,13 +406,14 @@ JsonValue DecodeItem(CborReader &reader) {
 	case 5: { // map
 		result = AwsJsonEmptyObject();
 		auto read_entry = [&]() {
-			auto key = DecodeItem(reader);
-			auto key_view = key.View();
-			// rpc-v2-cbor map keys are member names: always text strings. Anything else is
-			// not a response this protocol produces.
-			if (!key_view.IsString()) {
+			// rpc-v2-cbor map keys are member names: always text strings on the WIRE.
+			// Check the original wire type before decoding - a byte string would otherwise
+			// decode to base64 TEXT and slip through a decoded-tree check.
+			if (reader.PeekMajor() != 3) {
 				throw InvalidInputException("malformed CBOR: map key is not a text string");
 			}
+			auto key = DecodeItem(reader);
+			auto key_view = key.View();
 			auto value = DecodeItem(reader);
 			// Nulls stay in the decoded tree: a sparse map's nulls are part of the payload.
 			// The shape-aware canonicalization pass drops them for dense containers.

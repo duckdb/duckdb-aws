@@ -35,6 +35,14 @@ FROM aws_sdk_call('badsvc get-undefined-shape-thing',
 ----
 <REGEX>:Invalid Input Error:.*undefined shape.*
 
+# The VARIANT form reads no output shapes while binding, so the trait gate itself must
+# refuse the dangling reference - otherwise the broken model is discovered after the send.
+statement error
+FROM aws_sdk_call('badsvc get-undefined-shape-thing', output_format := 'variant',
+                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*undefined shape.*
+
 # A malformed requestUri template (an unclosed {label).
 statement error
 FROM aws_sdk_call('badsvc get-bad-uri-thing', inputs := {name: 'x'},

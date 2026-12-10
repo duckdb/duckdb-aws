@@ -198,7 +198,11 @@ def main():
     if args.details:
         with open(args.details, "w") as f:
             json.dump(results, f, indent=1)
-    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0.
+    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0 -
+    # and zero runnable cases proves nothing, so it fails too.
+    if not runnable:
+        print("FAIL: zero endpoint-vector cases were runnable - check --models/--data", file=sys.stderr)
+        return 1
     return 1 if counts.get("FAIL") else 0
 
 

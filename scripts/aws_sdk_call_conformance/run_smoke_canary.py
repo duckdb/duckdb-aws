@@ -107,7 +107,8 @@ def main():
         rows = parse_rows(outputs.get(key, []))
         status = ((rows[0].get("v") or {}).get("call_status") or {}) if rows else {}
         text = " ".join(outputs.get(key, []))[:200]
-        gated = "does not implement yet" in text or "not supported" in text
+        # The stable capability-reason contract (see duckdb_runner.py).
+        gated = "[gated:" in text or "Not implemented Error" in text
         if gated:
             print(f"GATED {key}")
             continue

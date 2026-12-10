@@ -184,8 +184,10 @@ CURATED_INPUTS = {
     ("s3", "ListMultipartUploads"): {"Bucket": SWEEP_BUCKET},
 }
 
-GATED_NEEDLE = "does not implement yet"
-UNSUPPORTED_NEEDLES = ("does not support yet", "is not supported yet", "is not supported by aws_sdk_call")
+# Stable capability-reason contract (see duckdb_runner.py): "[gated: ...]" for trait-gate
+# refusals, the "Not implemented Error" type prefix for every other capability refusal.
+GATED_MARKER = "[gated:"
+NOT_IMPLEMENTED_MARKER = "Not implemented Error"
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 MARKER = "###MOTO-SWEEP###"
 
@@ -313,9 +315,9 @@ class DuckDBSession:
             return {"rows": rows}
         text = "\n".join(error_lines).strip()
         kind = "error"
-        if GATED_NEEDLE in text:
+        if GATED_MARKER in text:
             kind = "gated"
-        elif any(needle in text for needle in UNSUPPORTED_NEEDLES):
+        elif NOT_IMPLEMENTED_MARKER in text:
             kind = "unsupported"
         return {"error": text or "(no output)", "kind": kind}
 

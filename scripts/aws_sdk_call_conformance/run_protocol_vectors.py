@@ -35,8 +35,10 @@ from duckdb_runner import BATCH_COMPLETE, run_checked_cli  # noqa: E402
 
 MARKER = "###VECTOR-CASE### "
 
-GATED_NEEDLE = "does not implement yet"
-UNSUPPORTED_NEEDLES = ("does not support yet", "is not supported yet", "is not supported by aws_sdk_call")
+# Stable capability-reason contract (see duckdb_runner.py): "[gated: ...]" for trait-gate
+# refusals, the "Not implemented Error" type prefix for every other capability refusal.
+GATED_MARKER = "[gated:"
+NOT_IMPLEMENTED_MARKER = "Not implemented Error"
 
 
 def _sql_quote(text):
@@ -270,9 +272,7 @@ def compare_input_case(case, result, protocol):
 
 
 def classify_error(text):
-    if GATED_NEEDLE in text:
-        return "GATED"
-    if any(needle in text for needle in UNSUPPORTED_NEEDLES):
+    if GATED_MARKER in text or NOT_IMPLEMENTED_MARKER in text:
         return "GATED"
     return "FAIL"
 
@@ -467,7 +467,12 @@ def main():
     if args.details:
         with open(args.details, "w") as f:
             json.dump(results, f, indent=1)
-    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0.
+    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0 -
+    # and a suite that DISCOVERED zero cases proves nothing, so it fails too (a vectors
+    # checkout path or layout change must not erode this suite to a vacuous pass).
+    if not results:
+        print("FAIL: zero protocol-vector cases discovered - check --vectors", file=sys.stderr)
+        return 1
     return 1 if counts.get("FAIL") else 0
 
 

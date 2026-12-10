@@ -513,10 +513,13 @@ idx_t AppendPageRows(const AwsSdkCallBindData &data, AwsSdkCallState &state, con
 		return item_rows;
 	}
 
-	if (data.variant_mode && !result.event_rows.empty()) {
+	if (data.variant_mode && !AwsEventStreamOutputMember(model, operation).empty()) {
 		// An event-stream response: one VARIANT row per decoded frame, same call_status.
 		// The rows arrive as VARIANT Values (a binary frame's payload rides as a BLOB,
-		// which the page-JSON path could not carry).
+		// which the page-JSON path could not carry). The stream discriminator holds for
+		// ZERO frames too: a clean empty stream is zero rows - never one OK/NULL page row,
+		// which would be indistinguishable from a single-null-frame stream. empty_status
+		// stays the deliberate way to observe the status of an empty result.
 		for (auto &event_row : result.event_rows) {
 			vector<Value> row;
 			row.push_back(status_value);
@@ -539,7 +542,6 @@ idx_t AppendPageRows(const AwsSdkCallBindData &data, AwsSdkCallState &state, con
 		members.emplace_back(member, Value::BLOB_RAW(result.payloads[0].Bytes()));
 		row.push_back(Value::STRUCT(std::move(members)).DefaultCastAs(LogicalType::VARIANT()));
 	} else if (data.variant_mode) {
-		// An event stream with zero events has no page JSON at all.
 		if (!result.pages_json.empty()) {
 			row.emplace_back(result.pages_json[0]);
 		} else {
@@ -1180,7 +1182,10 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    std::move(parse_set),
 	    "Parses a raw AWS HTTP response offline, exactly as aws_sdk_call would: "
 	    "aws_sdk_parse_response(op, status, headers_json, body, body_is_base64 [, models_path]) returns the parsed "
-	    "output or error tree as a JSON document. No network; built for response-parity harnesses and debugging.",
+	    "output or error tree as a JSON document. No network; built for response-parity harnesses and debugging. "
+	    "This entry has no request context, so request-dependent response customizations model the AUTOMATIC case: "
+	    "an S3 listing is URL-decoded as if aws_sdk_call had injected EncodingType=url itself (a live call where "
+	    "the CALLER set EncodingType explicitly keeps the keys encoded).",
 	    "SELECT aws_sdk_parse_response('s3tables list-table-buckets', 200, '{}', '{\"tableBuckets\": []}', false)",
 	    "aws_sdk"));
 

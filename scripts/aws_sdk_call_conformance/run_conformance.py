@@ -237,17 +237,24 @@ def main():
     if args.report:
         with open(args.report, "w") as f:
             f.write(render_report(per_protocol, per_service, protocol_of, gated_traits, details))
-    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0.
+    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0 -
+    # and a sweep that discovered zero operations proves nothing, so it fails too.
+    if not totals:
+        print("FAIL: zero operations discovered - check the service selection", file=sys.stderr)
+        return 1
     return 1 if totals.get("FAIL") else 0
 
 
 def _extract_traits(message):
-    # "... uses model trait 'X' which ..." / "... traits 'X', 'Y' which ..."
-    start = message.find("'")
-    end = message.rfind("' which")
-    if start < 0 or end <= start:
+    # The stable "[gated: tok1 tok2 ...]" block the trait gate appends (see
+    # duckdb_runner.py); the surrounding prose is not part of the contract.
+    start = message.rfind("[gated:")
+    if start < 0:
         return []
-    return [t.strip() for t in message[start + 1 : end].split("', '")]
+    end = message.find("]", start)
+    if end < 0:
+        return []
+    return [t for t in message[start + len("[gated:") : end].split() if t]
 
 
 def _transport_reason(message):

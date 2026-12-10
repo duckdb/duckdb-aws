@@ -179,7 +179,11 @@ struct XmlParser {
 		// pos is on '<'
 		pos++;
 		auto node = make_uniq<AwsXmlNode>();
-		node->name = StripPrefix(ReadName());
+		// The QUALIFIED name is what the closing tag must repeat (XML well-formedness is
+		// prefix-sensitive: <a:x></b:x> is malformed even when both prefixes bind the same
+		// namespace); the node keeps the local name, like botocore's parser matches on.
+		auto qualified_name = ReadName();
+		node->name = StripPrefix(qualified_name);
 
 		// Attributes
 		while (true) {
@@ -212,9 +216,9 @@ struct XmlParser {
 			}
 			if (LookingAt("</")) {
 				pos += 2;
-				auto closing = StripPrefix(ReadName());
-				if (closing != node->name) {
-					Fail("mismatched closing tag </" + closing + "> for <" + node->name + ">");
+				auto closing = ReadName();
+				if (closing != qualified_name) {
+					Fail("mismatched closing tag </" + closing + "> for <" + qualified_name + ">");
 				}
 				SkipWhitespace();
 				if (Peek() != '>') {

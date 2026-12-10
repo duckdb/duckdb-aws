@@ -15,8 +15,12 @@ from common import ACCESS_KEY, REGION, SECRET_KEY
 
 MARKER = "###CONFORMANCE-OP### "
 
-GATED_NEEDLE = "does not implement yet"
-UNSUPPORTED_NEEDLES = ("does not support yet", "is not supported yet", "is not supported by aws_sdk_call")
+# The stable capability-reason contract: the trait gate appends "[gated: tok1 tok2 ...]"
+# to its refusal, and every other capability refusal is a NotImplementedException, which
+# the CLI prints with the "Not implemented Error" type prefix. Message prose is NOT part
+# of the contract and may be reworded.
+GATED_MARKER = "[gated:"
+NOT_IMPLEMENTED_MARKER = "Not implemented Error"
 
 
 def _sql_quote(text):
@@ -136,9 +140,9 @@ def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
         if entry is None:
             text = "\n".join(buffer).strip()
             kind = "error"
-            if GATED_NEEDLE in text:
+            if GATED_MARKER in text:
                 kind = "gated"
-            elif any(needle in text for needle in UNSUPPORTED_NEEDLES):
+            elif NOT_IMPLEMENTED_MARKER in text:
                 kind = "unsupported"
             entry = {"error": text or "(no output)", "kind": kind}
         results[current_key] = entry

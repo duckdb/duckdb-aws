@@ -390,7 +390,10 @@ def strip_comments(node):
     return node
 
 
-def emit_customizations(customizations_path, data_dir, out_dir, checkout_commit):
+def load_and_validate_customizations(customizations_path, data_dir, checkout_commit):
+    """Parse and validate the overlay WITHOUT writing anything: callers run this before
+    any generated unit is replaced, so an invalid overlay never leaves a half-refreshed
+    corpus behind."""
     with open(customizations_path) as f:
         overlay = json.load(f)
 
@@ -408,6 +411,12 @@ def emit_customizations(customizations_path, data_dir, out_dir, checkout_commit)
             f"checkout being baked ({checkout_commit}); update scripts/aws_customizations.json "
             "against the new handlers.py first (docs/aws_sdk_call_customizations.md has the recipe)"
         )
+    return overlay
+
+
+def emit_customizations(overlay, out_dir):
+    overlay_provenance = overlay.get("provenance", {})
+    overlay_commit = overlay_provenance.get("botocore_commit", "")
 
     raw = json.dumps(strip_comments(overlay), separators=(",", ":")).encode()
     packed = zlib.compress(raw, 9)
@@ -543,9 +552,8 @@ def main():
     if args.customizations_only:
         checkout_commit = (args.provenance.split("@", 2)[1]
                            if args.provenance else botocore_provenance(data_dir)[1])
-        overlay_packed, overlay_raw = emit_customizations(
-            args.customizations, data_dir, out_dir, checkout_commit
-        )
+        overlay = load_and_validate_customizations(args.customizations, data_dir, checkout_commit)
+        overlay_packed, overlay_raw = emit_customizations(overlay, out_dir)
         print(
             f"validated and baked the customization overlay into {out_dir}: "
             f"{overlay_packed} bytes compressed / {overlay_raw} bytes minified"
@@ -598,7 +606,14 @@ def main():
                 "(pass --write-manifest to grow the baked set)"
             )
         existing_commit = read_generated_commit(out_dir)
-        if existing_commit and existing_commit != provenance[1]:
+        if not existing_commit:
+            # No recorded provenance to compare against: a subset refresh cannot prove it
+            # is not mixing corpora, so it is refused outright.
+            raise SystemExit(
+                "--services without a readable recorded botocore commit in the existing bake "
+                "cannot verify corpus consistency; refresh everything (drop --services)"
+            )
+        if existing_commit != provenance[1]:
             # A partial run rewrites aws_baked_support.cpp (global provenance, partitions)
             # and the named units from THIS checkout while every other unit keeps the old
             # one - a mixed corpus whose count invariant still passes. Refuse it.
@@ -608,6 +623,10 @@ def main():
                 "checkout, or refresh everything (drop --services)"
             )
         service_count = len(manifest)
+    # Validate the overlay BEFORE any unit is replaced: a refresh that would die on an
+    # invalid overlay must die with the existing corpus intact, never half-rewritten.
+    overlay = load_and_validate_customizations(args.customizations, data_dir, provenance[1])
+
     total_packed = 0
     total_raw = 0
     for service, version in discovered:
@@ -616,7 +635,7 @@ def main():
         total_packed += packed
         total_raw += raw
     partitions_packed, partitions_raw = emit_support(data_dir, out_dir, provenance, service_count)
-    overlay_packed, overlay_raw = emit_customizations(args.customizations, data_dir, out_dir, provenance[1])
+    overlay_packed, overlay_raw = emit_customizations(overlay, out_dir)
 
     if full_run or args.write_manifest:
         emit_manifest([s for s, _ in discovered], out_dir)
