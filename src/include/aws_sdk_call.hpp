@@ -53,6 +53,11 @@ struct AwsCallOptions {
 	//! used - unless the DUCKDB_AWS_SDK_RETRY_JITTER test seam (a fixed value, read once per
 	//! process) overrides it. Injectable so the schedule is testable.
 	std::function<double()> retry_random;
+	//! Checked before every send and periodically during backoff waits; it THROWS to stop
+	//! the operation (the SQL entry points install ClientContext::BlockingInterruptCheck,
+	//! so a cancelled query never backs off further or starts another send). Unset, sends
+	//! and waits are not interruptible.
+	std::function<void()> interrupt_check;
 	//! Per-request transport timeout; 0 keeps the transport default
 	idx_t timeout_seconds = 0;
 	//! Response bodies are buffered whole (streaming blob outputs included); a body larger
@@ -129,6 +134,11 @@ struct AwsSdkOp {
 	//! Points into *model
 	const AwsOperation *operation = nullptr;
 };
+
+//! Installs ClientContext::BlockingInterruptCheck as options.interrupt_check (no-op when the
+//! caller set one), so sends and backoff waits stop when the query is cancelled or its
+//! max_execution_time deadline passes. Every SQL entry point calls this.
+void AwsInstallInterruptCheck(AwsCallOptions &options, ClientContext &context);
 
 //! The S3 path a call acts on ("s3://<bucket>[/<key>]"), from the operation's modeled Bucket
 //! (and Key) input members - what scope-aware unnamed-secret lookup scores secrets against.

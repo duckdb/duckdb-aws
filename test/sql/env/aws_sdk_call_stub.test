@@ -207,6 +207,27 @@ FROM aws_sdk_call('s3tables get-table-bucket', inputs := {tableBucketARN: 'big-e
 ----
 false	400	true	true
 
+# The receive-side truth behind that bound, observed at the server with a 16 MB error
+# body: DuckDB's HTTP layer buffers ERROR bodies whole before the extension's bounded
+# receive sees them (only success-status GETs stream through it), so the bytes are
+# received completely and the bound rejects the body after the fact - the row is the same
+# either way. A streaming hook for error and non-GET bodies in DuckDB's HTTP layer flips
+# the observation below to 'aborted'.
+query III
+SELECT call_status.ok, call_status.http_status, call_status.message LIKE '%over options.max_body_size%'
+FROM aws_sdk_call('s3tables get-table-bucket', inputs := {tableBucketARN: 'giant-error'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', max_body_size: 1000});
+----
+false	400	true
+
+query I
+SELECT data::VARCHAR
+FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant-error-state'},
+                  options := {models_path: 'test/data/aws_models',
+                              endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+completed
+
 # A parsed error message is capped too: chatty-error's 20000-byte message field arrives
 # truncated with a marker, not whole. The cap is 16 KiB: enough for real services'
 # chattiest diagnostics, still never megabytes.

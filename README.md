@@ -679,6 +679,12 @@ Options (`options := {...}`):
   region falls back to the secret's region, `s3_region`, `AWS_REGION`/`AWS_DEFAULT_REGION`
   and the profile, in that order; the secret falls back to the default AWS secret.
 - `retry` (a count, or `{mode, max_attempts, base, cap}`), `timeout`, `max_body_size`.
+  The body bound stops a success-status GET receive early, at the bound; every other
+  response travels DuckDB's buffering HTTP paths (POST/PUT/DELETE bodies, and error
+  bodies of any method), where the bound limits what is ACCEPTED and parsed - an
+  oversized body still becomes a `ResponseTooLarge` error row, but its bytes were
+  received before the check. Enforcing the bound while those bytes arrive needs a
+  streaming hook in DuckDB's HTTP layer for these paths.
 - `paginate` (default true for operations with a paginator), `max_items`, `page_size`,
   `empty_status` - the paging controls of the CLI.
 - `fips`, `dualstack`, `force_path_style`, `accelerate` - endpoint flavors.

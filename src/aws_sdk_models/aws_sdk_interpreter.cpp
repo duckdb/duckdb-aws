@@ -2543,16 +2543,68 @@ int64_t AwsRetryBackoffMs(const AwsCallOptions &options, idx_t attempt) {
 	return static_cast<int64_t>(MinValue<double>(grown, static_cast<double>(cap)));
 }
 
+//! The page-budget construction: core's HTTPRetryBudget reads its schedule from HTTPParams.
+//! Retry ADMISSION follows options (count or time budget); the waits between retries stay
+//! zero here because the interpreter runs them itself, in slices, so a cancelled query can
+//! stop mid-backoff (options.interrupt_check throws).
+static HTTPParams AwsBudgetParams(DatabaseInstance &db, const AwsCallOptions &options) {
+	HTTPParams params(HTTPUtil::Get(db));
+	params.retries = options.retry_budget_ms > 0 ? NumericLimits<uint32_t>::Maximum()
+	                                             : NumericCast<uint64_t>(options.MaxAttempts() - 1);
+	params.retry_wait_ms = 0;
+	params.retry_quota_throttled = false;
+	params.retry_throttled_wait_ms = 0;
+	return params;
+}
+
+AwsCallAttemptBudget::AwsCallAttemptBudget(DatabaseInstance &db, const AwsCallOptions &options)
+    : params(AwsBudgetParams(db, options)), budget(params, HTTPRetryOutcomeOwner::COORDINATOR),
+      start(std::chrono::steady_clock::now()) {
+}
+
+int64_t AwsCallAttemptBudget::ElapsedMs() const {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+int64_t AwsCallAttemptBudget::ElapsedMicros() const {
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+//! The interpreter's own (interruptible) backoff wait: sliced, with options.interrupt_check
+//! run between slices so a cancelled query stops backing off at once.
+static void AwsInterruptibleBackoff(int64_t total_ms, const std::function<void()> &interrupt_check) {
+	static constexpr int64_t SLICE_MS = 100;
+	auto remaining = total_ms;
+	while (remaining > 0) {
+		if (interrupt_check) {
+			interrupt_check();
+		}
+		auto slice = MinValue<int64_t>(SLICE_MS, remaining);
+		std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+		remaining -= slice;
+	}
+}
+
+//! Whether a retryable response is a THROTTLE for the budget's bookkeeping (and for the
+//! Retry-After floor): HTTP 429/503, or one of the throttling error codes IsRetryable
+//! already admits.
+static bool AwsResponseIsThrottle(const AwsRawHttpResponse &response, const string &error_code) {
+	if (response.request_made && (response.status == 429 || response.status == 503)) {
+		return true;
+	}
+	return StringUtil::Contains(error_code, "Throttl") || error_code == "SlowDown" ||
+	       error_code == "TooManyRequestsException" || error_code == "RequestLimitExceeded";
+}
+
 AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &model, const AwsOperation &operation,
                                    JsonView inputs, const AwsCallOptions &options, const string &region,
                                    const string &endpoint_url, const AwsCredentialsSource &credentials,
-                                   const AwsResolvedEndpoint *resolved, bool s3_listing_encoding_auto,
-                                   const AwsPayload *payload, bool raw_payload_out) {
+                                   AwsCallAttemptBudget &attempt_budget, const AwsResolvedEndpoint *resolved,
+                                   bool s3_listing_encoding_auto, const AwsPayload *payload, bool raw_payload_out) {
 	AwsSdkCallResult result;
 	auto &status = result.status;
-	auto start = std::chrono::steady_clock::now();
 	auto elapsed_ms = [&]() {
-		return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+		return attempt_budget.ElapsedMs();
 	};
 
 	AwsRawHttpResponse response;
@@ -2598,9 +2650,19 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 			into.error_message += StringUtil::Format(" ... (message truncated, %llu bytes total)", total);
 		}
 	};
-	idx_t attempt = 0;
-	while (true) {
-		attempt++;
+	// The retry loop runs under the PAGE's budget: a nested Run whose decisions consume the
+	// shared allowance, so a corrected re-send (the pager's region redirect) never restarts
+	// it, attempts keep numbering across the correction, and the budget keeps the correction
+	// and host-quota books. The loop returns Finish() when the page's outcome is known - the
+	// pager (the coordinator) judges the response and settles the budget.
+	auto &budget = attempt_budget.budget;
+	uint64_t last_attempt = 0;
+	budget.Run([&]() -> HTTPRetryDecision {
+		if (options.interrupt_check) {
+			// A cancelled query must not start another send.
+			options.interrupt_check();
+		}
+		last_attempt = budget.BeginAttempt();
 		// Re-sign every attempt: X-Amz-Date must be fresh if retries back off for a while.
 		auto signed_request = BuildAwsSdkRequest(model, operation, inputs, region, endpoint_url, credentials, resolved,
 		                                         payload, &options);
@@ -2617,29 +2679,45 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 			status.error_code.clear();
 			status.error_message.clear();
 			status.request_id = RequestIdFromHeaders(response.headers);
-			break;
+			return HTTPRetryDecision::Finish();
 		}
 		status.error_code.clear();
 		status.error_message.clear();
 		parse_error_info(response, status);
 		if (!IsRetryable(response, status.error_code)) {
-			break;
+			return HTTPRetryDecision::Finish();
 		}
-		bool budget_based = options.retry_budget_ms > 0;
-		auto backoff_ms = AwsRetryBackoffMs(options, attempt);
-		if (budget_based) {
+		auto backoff_ms = AwsRetryBackoffMs(options, NumericCast<idx_t>(last_attempt));
+		bool throttled = AwsResponseIsThrottle(response, status.error_code);
+		if (options.retry_budget_ms > 0) {
+			// Time-budget mode: stop once the next wait would overrun the budget.
 			if (elapsed_ms() + backoff_ms >= options.retry_budget_ms) {
-				break;
+				return HTTPRetryDecision::Finish();
 			}
-		} else if (attempt >= options.MaxAttempts()) {
-			break;
+		} else if (last_attempt >= options.MaxAttempts() + budget.Corrections()) {
+			// Count mode keeps botocore's strict max_attempts contract per corrected leg:
+			// a correction is a new send of the operation, never a consumed retry.
+			return HTTPRetryDecision::Finish();
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-	}
+		// A throttle's Retry-After is the FLOOR of the wait, like the SDKs treat it.
+		if (throttled) {
+			auto it = response.headers.find("retry-after");
+			uint64_t floor_ms = 0;
+			if (it != response.headers.end() && HTTPRetryBudget::TryParseRetryAfterMs(it->second, floor_ms)) {
+				backoff_ms = MaxValue<int64_t>(backoff_ms, NumericCast<int64_t>(floor_ms));
+			}
+		}
+		// The budget's own wait is zero (AwsBudgetParams); this sliced wait honors
+		// cancellation mid-backoff.
+		AwsInterruptibleBackoff(backoff_ms, options.interrupt_check);
+		if (!response.request_made) {
+			return HTTPRetryDecision::Transient();
+		}
+		return throttled ? HTTPRetryDecision::Throttled() : HTTPRetryDecision::Retry();
+	});
 
-	status.attempts = NumericCast<int32_t>(attempt);
-	status.elapsed_micros =
-	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+	status.attempts = NumericCast<int32_t>(last_attempt);
+	status.elapsed_micros = attempt_budget.ElapsedMicros();
 	result.response_headers = response.headers;
 
 	if (!response.request_made) {

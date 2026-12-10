@@ -755,6 +755,26 @@ class Handler(BaseHTTPRequestHandler):
                 # keep call_status.message small instead of carrying the whole body.
                 self._send(400, {"__type": "BadRequestException", "message": "x" * 2_000_000})
                 return
+            if seg[1] == "giant-error":
+                # A 16 MB ERROR body, recording whether the client hung up mid-transfer:
+                # DuckDB's HTTP layer buffers error bodies whole before the extension's
+                # bounded receive can see them (only success-status GETs stream through
+                # it), so today's expected verdict is "completed" - max_body_size bounds
+                # what is ACCEPTED on this path, not what is received. A streaming hook
+                # for error bodies flips the verdict to "aborted".
+                body = json.dumps({"__type": "BadRequestException",
+                                   "message": "x" * (16 * 1024 * 1024)}).encode()
+                CALL_COUNTS["giant-error"] = "started"
+                self.send_response(400)
+                self.send_header("content-type", "application/x-amz-json-1.1")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                    CALL_COUNTS["giant-error"] = "completed"
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    CALL_COUNTS["giant-error"] = "aborted"
+                return
             if seg[1] == "chatty-error":
                 # Under the body cap, but with a message field larger than any sane
                 # call_status.message: the parsed message gets truncated.
@@ -817,6 +837,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if seg[1] == "giant-state":
                 data = str(CALL_COUNTS.get("giant", "none")).encode()
+            elif seg[1] == "giant-error-state":
+                data = str(CALL_COUNTS.get("giant-error", "none")).encode()
             elif seg[1] == "big":
                 data = b"x" * 4096
             else:

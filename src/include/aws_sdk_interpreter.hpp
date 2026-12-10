@@ -5,12 +5,36 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/main/http/http_retry_budget.hpp"
+#include "duckdb/main/http/http_util.hpp"
 
 #include "aws_sigv4.hpp"
 #include "aws_json.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 class ClientContext;
+class DatabaseInstance;
+
+//! The retry budget and clock of ONE logical page, shared by every send the page makes -
+//! admitted retries AND corrected re-sends (the S3 region redirect). Attempts keep
+//! numbering across a correction, call_status.elapsed spans the whole page from `start`,
+//! and the retry allowance never restarts mid-page. Admission and the host-quota books are
+//! core's HTTPRetryBudget (coordinator-owned); the backoff WAITS are run by the
+//! interpreter itself, in slices, so options.interrupt_check can stop a cancelled query
+//! mid-backoff - the budget's own wait is configured to zero.
+struct AwsCallAttemptBudget {
+	AwsCallAttemptBudget(DatabaseInstance &db, const AwsCallOptions &options);
+
+	//! The schedule the budget reads; waits are zero by design (see above).
+	HTTPParams params;
+	HTTPRetryBudget budget;
+	std::chrono::steady_clock::time_point start;
+
+	int64_t ElapsedMs() const;
+	int64_t ElapsedMicros() const;
+};
 
 //===--------------------------------------------------------------------===//
 // aws_sdk_call: the interpreter internals under the AwsSdkCall API (aws_sdk_call.hpp).
@@ -114,11 +138,15 @@ struct AwsSdkCallResult {
 //! response customizations must URL-decode the listing (botocore's encoding_type_auto_set).
 //! `payload`: the input blob payload (see BuildAwsSdkRequest). `raw_payload_out`: deliver a
 //! blob-payload output in AwsSdkCallResult::raw_payload (no copy, no base64) instead of the tree.
+//! `attempt_budget` is the LOGICAL PAGE's budget and clock: the caller constructs one per page
+//! and keeps it across a corrected re-send, so attempts, elapsed and the retry allowance
+//! describe every send the page made.
 AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &model, const AwsOperation &operation,
                                    aws_json::JsonView inputs, const AwsCallOptions &options, const string &region,
                                    const string &endpoint_url, const AwsCredentialsSource &credentials,
-                                   const AwsResolvedEndpoint *resolved = nullptr, bool s3_listing_encoding_auto = false,
-                                   const AwsPayload *payload = nullptr, bool raw_payload_out = false);
+                                   AwsCallAttemptBudget &attempt_budget, const AwsResolvedEndpoint *resolved = nullptr,
+                                   bool s3_listing_encoding_auto = false, const AwsPayload *payload = nullptr,
+                                   bool raw_payload_out = false);
 
 //! The call_request value for a dry_run row.
 Value AwsCallRequestValue(const AwsSdkSignedRequest &request);

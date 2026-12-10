@@ -125,7 +125,10 @@ bool TryGetRequestType(Aws::Http::HttpMethod method, RequestType &result) {
 //! Core HTTPUtil implements only GET; Put/Head/Delete/Post all throw NotImplemented. Some
 //! AWS calls use POST, so an httpfs-provided transport is required.
 //! Auto-load it rather than surfacing an opaque "POST request not implemented".
-HTTPUtil &GetTransport(DatabaseInstance &db) {
+//! `suggest_sdk_fallback`: only the SDK-bridge path may point at the
+//! aws_network_calls_via_duckdb opt-out - aws_sdk_call always uses DuckDB's HTTP layer, so
+//! its failure must never suggest a setting that does not apply to it.
+HTTPUtil &GetTransport(DatabaseInstance &db, bool suggest_sdk_fallback = false) {
 	auto &http_util = HTTPUtil::Get(db);
 	if (http_util.GetName() != "Built-In") {
 		return http_util;
@@ -136,15 +139,20 @@ HTTPUtil &GetTransport(DatabaseInstance &db) {
 			return loaded;
 		}
 	}
+#if AWS_HTTP_SDK_FALLBACK
+	if (suggest_sdk_fallback) {
+		throw InvalidConfigurationException(
+		    "AWS network calls are routed through DuckDB's HTTP layer, which only supports GET without the httpfs "
+		    "extension. Run 'INSTALL httpfs; LOAD httpfs;', or 'SET GLOBAL %s = false' to use the AWS SDK's own "
+		    "HTTP client",
+		    NETWORK_VIA_DUCKDB_SETTING);
+	}
+#else
+	(void)suggest_sdk_fallback;
+#endif
 	throw InvalidConfigurationException(
 	    "AWS network calls are routed through DuckDB's HTTP layer, which only supports GET without the httpfs "
-	    "extension. Run 'INSTALL httpfs; LOAD httpfs;'"
-#if AWS_HTTP_SDK_FALLBACK
-	    ", or 'SET GLOBAL %s = false' to use the AWS SDK's own HTTP client",
-	    NETWORK_VIA_DUCKDB_SETTING);
-#else
-	);
-#endif
+	    "extension. Run 'INSTALL httpfs; LOAD httpfs;'");
 }
 
 //! HTTPUtil::DecomposeURL throws unless a '/' follows the authority, but the SDK
@@ -209,7 +217,7 @@ public:
 				    Aws::Http::HttpMethodMapper::GetNameForHttpMethod(request->GetMethod()));
 			}
 
-			auto &http_util = GetTransport(*db_instance);
+			auto &http_util = GetTransport(*db_instance, /*suggest_sdk_fallback=*/true);
 			string url = EnsureUrlHasPath(request->GetUri().GetURIString(true).c_str());
 
 			auto params = http_util.InitializeParameters(*db_instance, url);

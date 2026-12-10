@@ -202,6 +202,19 @@ std::pair<AwsCredentialsSource, string> ResolveCallCredentialsAndRegion(ClientCo
 
 } // namespace
 
+void AwsInstallInterruptCheck(AwsCallOptions &options, ClientContext &context) {
+	if (options.interrupt_check) {
+		return;
+	}
+	weak_ptr<ClientContext> weak_context = context.shared_from_this();
+	options.interrupt_check = [weak_context]() {
+		auto ctx = weak_context.lock();
+		if (ctx) {
+			ctx->BlockingInterruptCheck();
+		}
+	};
+}
+
 std::pair<AwsCredentialsSource, string> AwsSdkCall::ResolveCredentialsAndRegion(ClientContext &context,
                                                                                 const AwsSdkOp &op, const Value &inputs,
                                                                                 const AwsCallOptions &options) {
@@ -213,7 +226,9 @@ AwsCallResult AwsSdkCall::Execute(ClientContext &context, const AwsSdkOp &op, co
 	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsInstanceBinding aws_binding(db);
 	auto resolved = ResolveCallCredentialsAndRegion(context, op, inputs, options);
-	return Execute(db, op, inputs, payload, options, resolved.first, resolved.second);
+	auto run_options = options;
+	AwsInstallInterruptCheck(run_options, context);
+	return Execute(db, op, inputs, payload, run_options, resolved.first, resolved.second);
 }
 
 AwsCallResult AwsSdkCall::Execute(DatabaseInstance &db, const AwsSdkOp &op, const Value &inputs,
@@ -451,34 +466,46 @@ struct AwsSdkCallPager::Impl {
 		AwsInstanceBinding aws_binding(db);
 
 		current_token = next_token;
-		auto call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
-		                              credentials, &resolved, applied.s3_listing_encoding_auto, &payload,
-		                              /*raw_payload_out=*/true);
+		// ONE budget and clock for the logical page: the retries inside ExecuteAwsSdkCall and
+		// the region-corrected re-send below share it, so a 301 followed by a 200 reports
+		// every send in call_status.attempts, elapsed spans both legs, the retry allowance
+		// never restarts mid-page, and the correction is booked as a correction (it consumes
+		// no retry). This loop is the budget's coordinator: it judges the final response.
+		AwsCallAttemptBudget attempt_budget(db, options);
+		AwsSdkCallResult call;
+		attempt_budget.budget.Run([&]() -> HTTPRetryDecision {
+			call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
+			                         credentials, attempt_budget, &resolved, applied.s3_listing_encoding_auto, &payload,
+			                         /*raw_payload_out=*/true);
+			if (!call.status.ok && redirect_behavior && call.status.http_status == redirect_behavior->redirect_status) {
+				// S3 answers 301 with the bucket's real region in x-amz-bucket-region when a
+				// per-bucket request is signed for the wrong region. Correct ONCE: re-resolve
+				// the endpoint for that region and re-send, re-signed, under the same budget.
+				auto hint = call.response_headers.find(redirect_behavior->redirect_region_header);
+				auto bucket_region = hint == call.response_headers.end() ? string() : hint->second;
+				if (!bucket_region.empty() && bucket_region != effective_region && !region_redirected) {
+					region_redirected = true;
+					effective_region = bucket_region;
+					resolved = ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region,
+					                                   endpoint_override);
+					endpoint =
+					    resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, effective_region);
+					return HTTPRetryDecision::Correction();
+				}
+			}
+			return call.status.ok ? HTTPRetryDecision::Success() : HTTPRetryDecision::Failure();
+		});
 		if (!call.status.ok && redirect_behavior && call.status.http_status == redirect_behavior->redirect_status) {
-			// S3 answers 301 with the bucket's real region in x-amz-bucket-region when a
-			// per-bucket request is signed for the wrong region. Retry ONCE in that region
-			// (re-resolve the endpoint, re-sign); when not retried, surface the region in
-			// the message - the row used to read bare HTTP301 with nothing actionable in it.
+			// Not corrected (no hint, same region, or already corrected once): surface the
+			// region hint in the message - the row used to read bare HTTP301 with nothing
+			// actionable in it. The status-only error fallback may already have filled the
+			// message with the bare reason phrase ("Moved Permanently"); the region hint is
+			// strictly more actionable, so it also replaces that generic rendering - never a
+			// modeled error message.
 			auto hint = call.response_headers.find(redirect_behavior->redirect_region_header);
 			auto bucket_region = hint == call.response_headers.end() ? string() : hint->second;
-			if (!bucket_region.empty() && bucket_region != effective_region && !region_redirected) {
-				region_redirected = true;
-				effective_region = bucket_region;
-				resolved = ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region,
-				                                   endpoint_override);
-				endpoint = resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, effective_region);
-				call = ExecuteAwsSdkCall(db, model, operation, inputs_json.View(), options, effective_region, endpoint,
-				                         credentials, &resolved, applied.s3_listing_encoding_auto, &payload,
-				                         /*raw_payload_out=*/true);
-				auto retry_hint = call.response_headers.find(redirect_behavior->redirect_region_header);
-				bucket_region = retry_hint == call.response_headers.end() ? string() : retry_hint->second;
-			}
-			// The status-only error fallback may already have filled the message with the bare
-			// reason phrase ("Moved Permanently"); the region hint is strictly more actionable,
-			// so it also replaces that generic rendering - never a modeled error message.
 			auto generic_message = HTTPUtil::GetStatusMessage(HTTPUtil::ToStatusCode(call.status.http_status));
-			if (!call.status.ok && call.status.http_status == redirect_behavior->redirect_status &&
-			    !bucket_region.empty() &&
+			if (!bucket_region.empty() &&
 			    (call.status.error_message.empty() || call.status.error_message == generic_message)) {
 				call.status.error_message =
 				    bucket_region == effective_region
@@ -633,9 +660,11 @@ unique_ptr<AwsSdkCallPager> AwsSdkCallPager::Start(ClientContext &context, const
 	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsInstanceBinding aws_binding(db);
 	auto credentials_and_region = ResolveCallCredentialsAndRegion(context, op, inputs, options);
+	auto run_options = options;
+	AwsInstallInterruptCheck(run_options, context);
 	auto result = unique_ptr<AwsSdkCallPager>(new AwsSdkCallPager());
-	result->impl =
-	    make_uniq<Impl>(db, op, inputs, payload, options, credentials_and_region.first, credentials_and_region.second);
+	result->impl = make_uniq<Impl>(db, op, inputs, payload, run_options, credentials_and_region.first,
+	                               credentials_and_region.second);
 	return result;
 }
 

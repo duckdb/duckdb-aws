@@ -45,21 +45,24 @@ SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
 # x-amz-bucket-region eu-central-1 until the request is signed for eu-central-1.
 #===----------------------------------------------------------------------===#
 
-# The first call pays the redirect: 2 requests (the 301, the re-signed retry).
-query III
-SELECT call_status.ok, call_status.http_status, len(TagSet)
+# The first call pays the redirect: 2 requests (the 301, the re-signed retry) - and
+# call_status.attempts says the same 2, because the corrected re-send is an attempt of the
+# SAME logical call (one budget and clock), never a fresh call that forgot its first leg.
+query IIII
+SELECT call_status.ok, call_status.http_status, call_status.attempts, len(TagSet)
 FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
                   options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
 ----
-true	200	2
+true	200	2	2
 
-# Three more calls: each starts in the cached region - one request each, no 301s.
-query I
-SELECT call_status.ok
+# Three more calls: each starts in the cached region - one request each (attempts agrees),
+# no 301s.
+query II
+SELECT call_status.ok, call_status.attempts
 FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
                   options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
 ----
-true
+true	1
 
 query I
 SELECT call_status.ok
