@@ -173,6 +173,13 @@ def main():
                 # disableDoubleEncoding) are part of the contract: a URL can match while
                 # the request would be mis-signed (a regression the suite once caught).
                 diffs = compare_auth_schemes(expect["endpoint"].get("properties", {}), got)
+                # Expected headers are part of the contract too; the engine reports every
+                # value of a repeated name as a list, exactly the vectors' shape.
+                want_headers = expect["endpoint"].get("headers") or {}
+                got_headers = got.get("headers") or {}
+                for name, values in want_headers.items():
+                    if got_headers.get(name) != values:
+                        diffs.append(f"header {name}: expected {values!r} got {got_headers.get(name)!r}")
                 if diffs:
                     record.update(verdict="FAIL", reason="; ".join(diffs))
             else:

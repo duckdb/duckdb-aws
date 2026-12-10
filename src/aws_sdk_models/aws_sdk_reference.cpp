@@ -184,6 +184,23 @@ void RunApiTests(ClientContext &context, const ApiTestsBindData &data, ApiTestsS
 		}
 		return string("no x-amz-target header");
 	});
+	RunApiTest(state, "a signed operation with an empty credentials source fails before send", [&] {
+		// A provider that resolves to nothing (an exhausted chain at call time): the request
+		// must not go out unsigned - dry_run exercises the same build+sign path.
+		auto op = AwsSdkCall::Resolve(context, "s3tables list-table-buckets");
+		AwsCallOptions options;
+		options.dry_run = true;
+		options.endpoint = PINNED_S3TABLES_ENDPOINT;
+		AwsCredentialsSource empty_credentials = []() {
+			return aws_sigv4::Credentials();
+		};
+		return ExpectApiError(
+		    [&] {
+			    AwsSdkCall::Execute(DatabaseInstance::GetDatabase(context), op, maxbuckets_input, options,
+			                        empty_credentials, "us-east-1");
+		    },
+		    "resolved credentials are empty");
+	});
 	RunApiTest(state, "the DatabaseInstance + resolved-credential entry builds the same request", [&] {
 		auto op = AwsSdkCall::Resolve(context, "s3tables list-table-buckets");
 		AwsCallOptions options;

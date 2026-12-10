@@ -30,10 +30,12 @@ namespace duckdb {
 string ResolveAwsRegion(ClientContext &context, const string &explicit_region, const string &profile_name);
 
 //! Extension-supplied credentials resolution for the library: a named `secret` must
-//! resolve; unnamed, the single explicit AWS secret, else the default credential-chain
-//! secret (FindAwsSecret's rules). `secret_region` gets the secret's own region.
+//! resolve; unnamed, secrets are scored by scope against `target_path` - the S3 path the
+//! call acts on, or the type's root path when empty - with the default credential-chain
+//! secret as the fallback (FindAwsSecret's rules). `secret_region` gets the secret's own
+//! region.
 AwsCredentialsSource ResolveAwsCredentialsSource(ClientContext &context, const string &secret_name, const char *who,
-                                                 string &secret_region);
+                                                 string &secret_region, const string &target_path = string());
 
 //! Empty description parameter types apply the metadata to every overload.
 CreateTableFunctionInfo Documented(TableFunctionSet set, const string &description, const string &example,

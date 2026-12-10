@@ -103,6 +103,17 @@ CASES = [
     ("s3 key with encoded-looking data", "s3 delete-object",
      {"Bucket": "examplebucket", "Key": "a%2Fb/real slash/c"},
      "single", "s3"),
+    # Repeated slashes: S3 keys keep the empty segment on the wire AND in the canonical
+    # path (single encoding, unnormalized); a signer or wire path that collapses '//'
+    # breaks the signature or addresses the wrong key.
+    ("s3 key with repeated slashes", "s3 get-object-tagging",
+     {"Bucket": "examplebucket", "Key": "a//b"},
+     "single", "s3"),
+    # The double-encoding regime normalizes the canonical path (dot segments, empty
+    # segments) while the wire path keeps the slashes - both signers must agree here too.
+    ("mediastore-data greedy path with repeated slashes", "mediastore-data describe-object",
+     {"Path": "a//b"},
+     "double", "mediastore"),
     ("s3 bare path + query", "s3 list-objects-v2",
      {"Bucket": "examplebucket", "Prefix": "dir with space/x=y/"},
      "single", "s3"),

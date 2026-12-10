@@ -174,53 +174,45 @@ namespace {
 
 //! Credential + region resolution shared by the context-taking Execute and the pager's Start.
 //! Caller holds the AwsInstanceBinding: secret resolution may walk a credential chain whose
-//! SDK-internal HTTP must follow this database's settings.
+//! SDK-internal HTTP must follow this database's settings. `inputs` feeds the modeled target
+//! path (the S3 bucket/object the call acts on), which unnamed-secret lookup scores scopes
+//! against; a NAMED secret resolves by name regardless.
 std::pair<AwsCredentialsSource, string> ResolveCallCredentialsAndRegion(ClientContext &context, const AwsSdkOp &op,
+                                                                        const Value &inputs,
                                                                         const AwsCallOptions &options) {
 	string secret_region;
 	AwsCredentialsSource credentials;
+	auto target_path = options.secret.empty() ? AwsSdkCallTargetPath(op, inputs) : string();
 	if (!op.operation || !op.operation->auth_none) {
-		// Extension-supplied (utils): a named secret must resolve; unnamed, the single
-		// explicit AWS secret, else the default credential-chain secret.
-		credentials = ResolveAwsCredentialsSource(context, options.secret, "aws_sdk_call", secret_region);
+		// Extension-supplied (utils): a named secret must resolve; unnamed, the scoped
+		// lookup against the call's target, else the default credential-chain secret.
+		credentials = ResolveAwsCredentialsSource(context, options.secret, "aws_sdk_call", secret_region, target_path);
 	} else if (!options.secret.empty()) {
 		// authtype none (e.g. sts assume-role-with-web-identity) sends unsigned, so missing
 		// credentials must not stop the call - but a secret the caller NAMED must still
 		// resolve (for its region, and so a typo'd name does not pass silently).
 		credentials = ResolveAwsCredentialsSource(context, options.secret, "aws_sdk_call", secret_region);
-	} else {
-		// No named secret: pick up a region hint from an unnamed secret when one resolves,
-		// and proceed without credentials when none does. Only RESOLUTION failures are
-		// swallowed (the request is unsigned either way): a cancelled query or an
-		// invalidated database must stop here, not proceed into the network request -
-		// chain resolution can walk slow providers (IMDS, profile, process).
-		try {
-			credentials = ResolveAwsCredentialsSource(context, options.secret, "aws_sdk_call", secret_region);
-		} catch (InterruptException &) {
-			throw;
-		} catch (FatalException &) {
-			throw;
-		} catch (PermissionException &) {
-			throw;
-		} catch (std::exception &) {
-		}
 	}
+	// authtype none without a named secret: the request goes out unsigned, so no signing
+	// credentials are fetched at all - the call must work with zero secrets anywhere, and
+	// chain resolution can walk slow providers (IMDS, profile, process) it has no use for.
 	auto region = ResolveAwsSdkRegion(context, options, secret_region);
 	return {std::move(credentials), std::move(region)};
 }
 
 } // namespace
 
-std::pair<AwsCredentialsSource, string>
-AwsSdkCall::ResolveCredentialsAndRegion(ClientContext &context, const AwsSdkOp &op, const AwsCallOptions &options) {
-	return ResolveCallCredentialsAndRegion(context, op, options);
+std::pair<AwsCredentialsSource, string> AwsSdkCall::ResolveCredentialsAndRegion(ClientContext &context,
+                                                                                const AwsSdkOp &op, const Value &inputs,
+                                                                                const AwsCallOptions &options) {
+	return ResolveCallCredentialsAndRegion(context, op, inputs, options);
 }
 
 AwsCallResult AwsSdkCall::Execute(ClientContext &context, const AwsSdkOp &op, const Value &inputs,
                                   const AwsPayload &payload, const AwsCallOptions &options) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsInstanceBinding aws_binding(db);
-	auto resolved = ResolveCallCredentialsAndRegion(context, op, options);
+	auto resolved = ResolveCallCredentialsAndRegion(context, op, inputs, options);
 	return Execute(db, op, inputs, payload, options, resolved.first, resolved.second);
 }
 
@@ -640,7 +632,7 @@ unique_ptr<AwsSdkCallPager> AwsSdkCallPager::Start(ClientContext &context, const
                                                    const AwsPayload &payload, const AwsCallOptions &options) {
 	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsInstanceBinding aws_binding(db);
-	auto credentials_and_region = ResolveCallCredentialsAndRegion(context, op, options);
+	auto credentials_and_region = ResolveCallCredentialsAndRegion(context, op, inputs, options);
 	auto result = unique_ptr<AwsSdkCallPager>(new AwsSdkCallPager());
 	result->impl =
 	    make_uniq<Impl>(db, op, inputs, payload, options, credentials_and_region.first, credentials_and_region.second);

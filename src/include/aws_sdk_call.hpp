@@ -130,6 +130,12 @@ struct AwsSdkOp {
 	const AwsOperation *operation = nullptr;
 };
 
+//! The S3 path a call acts on ("s3://<bucket>[/<key>]"), from the operation's modeled Bucket
+//! (and Key) input members - what scope-aware unnamed-secret lookup scores secrets against.
+//! "" for non-S3 services, ARN buckets and operations without a Bucket input (those calls
+//! have no narrower target than the secret type's root path).
+string AwsSdkCallTargetPath(const AwsSdkOp &op, const Value &inputs);
+
 //! HTTP payload bytes held by reference: the bytes of a BLOB (or raw VARCHAR) input member, or
 //! a received response body. Copying an AwsPayload shares the bytes - normalization, signing,
 //! retries, the transport and the output vector all read the same buffer. Unset (IsSet()
@@ -300,13 +306,15 @@ public:
 
 	//! The credential + region resolution the context-taking Execute performs, exposed for
 	//! callers that split resolution (query thread) from the db-level Execute (worker
-	//! threads): options.secret (or the default AWS secret) -> credentials source, with
-	//! authtype-none operations tolerating missing credentials; region from
-	//! options/secret/settings. Returns {credentials, region}. The source may still walk a
-	//! lazy provider chain when invoked - snapshot it on the resolving thread before
-	//! handing it to another.
-	static std::pair<AwsCredentialsSource, string>
-	ResolveCredentialsAndRegion(ClientContext &context, const AwsSdkOp &op, const AwsCallOptions &options);
+	//! threads): options.secret, else the scoped lookup against the call's modeled target
+	//! (AwsSdkCallTargetPath over `inputs`), else the default AWS secret -> credentials
+	//! source; authtype-none operations without a named secret fetch no credentials at all;
+	//! region from options/secret/settings. Returns {credentials, region}. The source may
+	//! still walk a lazy provider chain when invoked - snapshot it on the resolving thread
+	//! before handing it to another.
+	static std::pair<AwsCredentialsSource, string> ResolveCredentialsAndRegion(ClientContext &context,
+	                                                                           const AwsSdkOp &op, const Value &inputs,
+	                                                                           const AwsCallOptions &options);
 
 	//! The two entries above with the input's blob payload member supplied separately, by
 	//! reference (a set `payload` replaces whatever `inputs` holds for that member - callers

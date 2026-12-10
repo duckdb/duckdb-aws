@@ -139,19 +139,35 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 	// scope wins), one scoped to specific buckets or paths claims only the calls on them. Only a genuine
 	// tie — several secrets with equally specific matching scopes — is ambiguous and refused. The default
 	// secrets only apply when no explicit one matches, so they stay out of this pass.
+	// With a REAL target path (an S3 bucket or object the call acts on), the most specific
+	// matching scope wins across BOTH types: a bucket-scoped s3 secret beats a broad aws
+	// secret for calls on its bucket. The type order (AwsSecretTypes(); aws before s3) only
+	// breaks exact score ties. Account-level calls (no target) keep the type-ordered pick:
+	// an aws-type identity outranks every s3 one there, however the s3 ones are scoped.
 	auto all_secrets = secret_manager.AllSecrets(transaction);
-	for (const auto &wanted_type : AwsSecretTypes()) {
-		const string root_path = wanted_type == "s3" ? "s3://" : "";
-		auto candidates = ScopeCandidates(target_path.empty() ? root_path : target_path);
+	auto &type_order = AwsSecretTypes();
+	bool cross_type = !target_path.empty();
+	for (idx_t pass = 0; pass < (cross_type ? idx_t(1) : type_order.size()); pass++) {
 		vector<const SecretEntry *> best_matches;
 		int64_t best_score = NumericLimits<int64_t>::Minimum();
+		idx_t best_type_rank = type_order.size();
 		for (const auto &entry : all_secrets) {
 			if (AwsDefaultSecretStorage::IsDefaultSecret(entry)) {
 				continue;
 			}
-			if (entry.secret->GetType().GetIdentifierName() != wanted_type) {
+			const auto &type = entry.secret->GetType().GetIdentifierName();
+			idx_t type_rank = type_order.size();
+			for (idx_t rank = 0; rank < type_order.size(); rank++) {
+				if (type_order[rank] == type) {
+					type_rank = rank;
+					break;
+				}
+			}
+			if (type_rank == type_order.size() || (!cross_type && type_rank != pass)) {
 				continue;
 			}
+			const string root_path = type == "s3" ? "s3://" : "";
+			auto candidates = ScopeCandidates(target_path.empty() ? root_path : target_path);
 			auto score = NumericLimits<int64_t>::Minimum();
 			for (const auto &candidate : candidates) {
 				score = MaxValue(score, entry.secret->MatchScore(candidate));
@@ -159,17 +175,20 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 			if (score == NumericLimits<int64_t>::Minimum()) {
 				continue;
 			}
-			if (best_matches.empty() || score > best_score) {
-				best_matches = {&entry};
+			bool better = best_matches.empty() || score > best_score ||
+			              (score == best_score && type_rank < best_type_rank);
+			if (better) {
 				best_score = score;
-			} else if (score == best_score) {
+				best_type_rank = type_rank;
+				best_matches = {&entry};
+			} else if (score == best_score && type_rank == best_type_rank) {
 				best_matches.push_back(&entry);
 			}
 		}
 		if (best_matches.size() > 1) {
 			throw BinderException("Found %d secrets of type \"%s\" with equally specific scopes; name the one to "
 			                      "use with a SECRET option",
-			                      best_matches.size(), wanted_type);
+			                      best_matches.size(), type_order[best_type_rank]);
 		}
 		if (best_matches.size() == 1) {
 			return make_uniq<SecretEntry>(*best_matches[0]);
@@ -289,8 +308,8 @@ string PostgresAttachErrorMessage(std::exception &ex, const string &password) {
 }
 
 AwsCredentialsSource ResolveAwsCredentialsSource(ClientContext &context, const string &secret_name, const char *who,
-                                                 string &secret_region) {
-	auto entry = FindAwsSecret(context, secret_name);
+                                                 string &secret_region, const string &target_path) {
+	auto entry = FindAwsSecret(context, secret_name, target_path);
 	auto &secret = entry->secret->Cast<KeyValueSecret>();
 	secret_region = GetSecretString(secret, "region");
 	return AwsCredentialsFromProvider(CredentialsProviderFromSecret(secret, who));

@@ -540,6 +540,68 @@ JsonValue JsonToCanonicalJson(const AwsServiceModel &model, const string &shape_
 
 } // namespace
 
+string AwsSdkCallTargetPath(const AwsSdkOp &op, const Value &inputs) {
+	if (!op.model || !op.operation || op.model->service_name != "s3") {
+		// Scoped secrets cover s3:// paths; other services' calls have no narrower target
+		// than the type's root path, which an empty result stands for.
+		return string();
+	}
+	if (inputs.IsNull() || op.operation->input_shape.empty()) {
+		return string();
+	}
+	auto &shape = op.model->RequireShape(op.operation->input_shape);
+	bool has_bucket_member = false;
+	bool has_key_member = false;
+	for (auto &member : shape.members) {
+		if (member.name == "Bucket") {
+			has_bucket_member = true;
+		} else if (member.name == "Key") {
+			has_key_member = true;
+		}
+	}
+	if (!has_bucket_member) {
+		return string();
+	}
+	string bucket;
+	string key;
+	auto read_member = [&](const string &name, const string &value) {
+		auto normalized = NormalizeMemberKey(name);
+		if (normalized == "bucket") {
+			bucket = value;
+		} else if (has_key_member && normalized == "key") {
+			key = value;
+		}
+	};
+	if (inputs.type().id() == LogicalTypeId::STRUCT) {
+		auto &children = StructValue::GetChildren(inputs);
+		for (idx_t i = 0; i < children.size(); i++) {
+			auto &child = children[i];
+			if (!child.IsNull() && child.type().id() == LogicalTypeId::VARCHAR) {
+				read_member(StructType::GetChildName(inputs.type(), i).GetIdentifierName(), StringValue::Get(child));
+			}
+		}
+	} else if (inputs.type().id() == LogicalTypeId::VARCHAR) {
+		JsonValue parsed((ToAws(StringValue::Get(inputs))));
+		auto view = parsed.View();
+		if (parsed.WasParseSuccessful() && view.IsObject()) {
+			for (const auto &entry : view.GetAllObjects()) {
+				if (entry.second.IsString()) {
+					read_member(FromAws(entry.first), FromAws(entry.second.AsString()));
+				}
+			}
+		}
+	}
+	// An ARN bucket (access point, outposts) is not an s3:// path; scope scoring has
+	// nothing to match it against, so those calls keep the root-path lookup.
+	if (bucket.empty() || StringUtil::StartsWith(bucket, "arn:")) {
+		return string();
+	}
+	if (key.empty()) {
+		return "s3://" + bucket;
+	}
+	return "s3://" + bucket + "/" + key;
+}
+
 //===--------------------------------------------------------------------===//
 // Request serialization (shared helpers + the json / rest-json protocols; the
 // query / rest-xml protocols live in aws_sdk_xml_protocols.cpp)
@@ -2182,8 +2244,11 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 		uri.SetQueryString(combined);
 	}
 
+	// The Host (and wire authority) keeps an explicit port unless it is the SCHEME'S default:
+	// http://host:443 stays host:443 - dropping it would silently send to port 80 and sign
+	// for the wrong authority.
 	auto host = uri.GetAuthority();
-	if (uri.GetPort() != 80 && uri.GetPort() != 443) {
+	if (!uri.IsDefaultPort()) {
 		host += ":" + std::to_string(uri.GetPort());
 	}
 
@@ -2255,8 +2320,16 @@ AwsSdkSignedRequest BuildAwsSdkRequest(const AwsServiceModel &model, const AwsOp
 	}
 
 	auto native_credentials = credentials ? credentials() : aws_sigv4::Credentials();
+	if (native_credentials.access_key_id.empty() || native_credentials.secret_access_key.empty()) {
+		// The operation needs a signature and the provider came back empty (an exhausted
+		// credential chain, an expired process credential): sending the request unsigned
+		// would only trade this clear failure for the service's AccessDenied.
+		throw InvalidConfigurationException(
+		    "aws_sdk_call: %s %s must be signed, but the resolved credentials are empty - the secret's "
+		    "credential chain found no credentials",
+		    model.service_name, AwsXformName(operation.name));
+	}
 
-	// Empty credentials sign nothing and the request goes out anonymous, like the SDK signer.
 	AwsBodyPhase sign_phase("request.sign");
 	auto signed_request = aws_sigv4::SignRequest(native_request, native_credentials, config);
 	result.headers = std::move(signed_request.headers);

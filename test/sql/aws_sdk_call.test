@@ -1018,5 +1018,136 @@ SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"at
 ----
 is out of range
 
+#===----------------------------------------------------------------------===#
+# Endpoint ports: an explicit port survives unless it is the SCHEME'S default.
+# http://host:443 must keep :443 on the wire and in the signed Host - dropping
+# it would send to port 80 with a signature made for another authority.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT call_request.url, call_request.headers['host']
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'http://local-stub:443'});
+----
+http://local-stub:443/buckets	local-stub:443
+
+query II
+SELECT call_request.url, call_request.headers['host']
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://local-stub:80'});
+----
+https://local-stub:80/buckets	local-stub:80
+
+# The scheme's own default port IS dropped, like every HTTP client writes it.
+query II
+SELECT call_request.url, call_request.headers['host']
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'http://local-stub:80'});
+----
+http://local-stub/buckets	local-stub
+
+query II
+SELECT call_request.url, call_request.headers['host']
+FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://local-stub:443'});
+----
+https://local-stub/buckets	local-stub
+
+#===----------------------------------------------------------------------===#
+# Identity resolution: unnamed secrets are scored by scope against the call's
+# modeled target (the S3 bucket/object the inputs name)
+#===----------------------------------------------------------------------===#
+
+statement ok
+CREATE SECRET scoped_a (
+    TYPE s3,
+    KEY_ID 'AKIDBUCKETA',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1',
+    SCOPE 's3://scoped-bucket-a'
+);
+
+statement ok
+CREATE SECRET scoped_b (
+    TYPE s3,
+    KEY_ID 'AKIDBUCKETB',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1',
+    SCOPE 's3://scoped-bucket-b'
+);
+
+# The table form: each bucket's call signs with the secret whose scope covers it.
+query I
+SELECT split_part(call_request.headers['authorization'], '/', 1)
+FROM aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: 'scoped-bucket-a'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+AWS4-HMAC-SHA256 Credential=AKIDBUCKETA
+
+# The scalar form, two buckets inside ONE chunk: per-row resolution must not reuse the
+# first bucket's identity for the second (the credential cache is keyed by target too).
+query II
+SELECT b, split_part(aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: b}, options :=
+                                          {dry_run: true, region: 'us-east-1'}).call_request.headers['authorization']::VARCHAR, '/', 1)
+FROM (VALUES ('scoped-bucket-a'), ('scoped-bucket-b')) t(b);
+----
+scoped-bucket-a	AWS4-HMAC-SHA256 Credential=AKIDBUCKETA
+scoped-bucket-b	AWS4-HMAC-SHA256 Credential=AKIDBUCKETB
+
+# An object-level operation scores against the object path; the bucket-scoped secret
+# still covers it.
+query I
+SELECT split_part(call_request.headers['authorization'], '/', 1)
+FROM aws_sdk_call('s3 get-object-tagging', inputs := {Bucket: 'scoped-bucket-b', Key: 'dir/file.parquet'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+AWS4-HMAC-SHA256 Credential=AKIDBUCKETB
+
+# A NAMED secret takes precedence over any scope match.
+query I
+SELECT split_part(call_request.headers['authorization'], '/', 1)
+FROM aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: 'scoped-bucket-a'},
+                  options := {dry_run: true, region: 'us-east-1', secret: 'fixture_secret'});
+----
+AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE
+
+# A bucket no scope covers falls back to the unscoped secret.
+query I
+SELECT split_part(call_request.headers['authorization'], '/', 1)
+FROM aws_sdk_call('s3 get-bucket-location', inputs := {Bucket: 'unrelated-bucket'},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE
+
+#===----------------------------------------------------------------------===#
+# Signed headers in dry_run: every header of the signed request comes back,
+# including x-amz-security-token for temporary credentials. The projection is
+# REDACTED (names only / presence checks) - exact signature bytes are pinned in
+# the fixture-only paths (test/aws_sigv4 and the SigV4 parity harness).
+#===----------------------------------------------------------------------===#
+
+statement ok
+CREATE SECRET token_secret (
+    TYPE aws,
+    KEY_ID 'AKIDSESSION',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    SESSION_TOKEN 'FIXTURESESSIONTOKEN',
+    REGION 'us-east-1'
+);
+
+query I
+SELECT list_sort(map_keys(call_request.headers))
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {dry_run: true, region: 'us-east-1', secret: 'token_secret'});
+----
+[authorization, content-length, content-type, host, x-amz-content-sha256, x-amz-date, x-amz-security-token]
+
+# The scalar dry-run form carries the same signed headers.
+query I
+SELECT (aws_sdk_call('sts get-caller-identity', options :=
+                             {dry_run: true, region: 'us-east-1', secret: 'token_secret'}).call_request.headers['x-amz-security-token'])::VARCHAR IS NOT NULL;
+----
+true
+
 # The C++ API's direct unit tests live in test/sql/aws_sdk_test_functions.test: the suite
 # table functions exist only in builds with the AWS_SDK_CALL_TEST_FUNCTIONS option ON.
