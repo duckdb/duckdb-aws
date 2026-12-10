@@ -1,10 +1,12 @@
 #include "utils/utils.hpp"
+#include "aws_default_secret_storage.hpp"
 
 #include "aws_client.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -84,7 +86,30 @@ bool IsAwsSecretType(const string &type) {
 	return false;
 }
 
-unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name) {
+//! The default AWS secret when the default credential chain found credentials, otherwise nullptr
+static unique_ptr<SecretEntry> DefaultAwsSecretWithCredentials(ClientContext &context) {
+	auto entry = AwsDefaultSecretStorage::GetDefaultAwsSecret(context);
+	if (!entry || entry->secret->Cast<KeyValueSecret>().TryGetValue("key_id").IsNull()) {
+		return nullptr;
+	}
+	return entry;
+}
+
+//! The paths a secret's scope is scored against: the target itself and, when it is an S3 URL, the
+//! same path in the other S3 scheme spellings — bucket-level SDK operations are scheme-agnostic,
+//! so a secret scoped to 's3n://bucket' or 's3a://bucket' covers that bucket just as well.
+static vector<string> ScopeCandidates(const string &target_path) {
+	vector<string> candidates {target_path};
+	const string s3_scheme = "s3://";
+	if (StringUtil::StartsWith(target_path, s3_scheme)) {
+		auto rest = target_path.substr(s3_scheme.size());
+		candidates.push_back("s3n://" + rest);
+		candidates.push_back("s3a://" + rest);
+	}
+	return candidates;
+}
+
+unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name, const string &target_path) {
 	auto &secret_manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 
@@ -92,6 +117,12 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 		auto secret_entry = secret_manager.GetSecretByName(transaction, secret_name);
 		if (!secret_entry) {
 			throw BinderException("Secret with name \"%s\" not found", secret_name);
+		}
+		if (AwsDefaultSecretStorage::IsDefaultSecret(*secret_entry)) {
+			secret_entry = DefaultAwsSecretWithCredentials(context);
+			if (!secret_entry) {
+				throw BinderException("No AWS credentials found: the default credential chain found none");
+			}
 		}
 		const auto &type = secret_entry->secret->GetType().GetIdentifierName();
 		if (!IsAwsSecretType(type)) {
@@ -102,21 +133,51 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 		return secret_entry;
 	}
 
+	// Resolve by scope, the way the rest of DuckDB picks a secret: score each secret against the call's
+	// target path — the bucket (or object) a bucket-level operation acts on, or the type's root path for
+	// account-level calls, which have no narrower target. An unscoped secret matches everything (longest
+	// scope wins), one scoped to specific buckets or paths claims only the calls on them. Only a genuine
+	// tie — several secrets with equally specific matching scopes — is ambiguous and refused. The default
+	// secrets only apply when no explicit one matches, so they stay out of this pass.
 	auto all_secrets = secret_manager.AllSecrets(transaction);
 	for (const auto &wanted_type : AwsSecretTypes()) {
-		vector<const SecretEntry *> matches;
+		const string root_path = wanted_type == "s3" ? "s3://" : "";
+		auto candidates = ScopeCandidates(target_path.empty() ? root_path : target_path);
+		vector<const SecretEntry *> best_matches;
+		int64_t best_score = NumericLimits<int64_t>::Minimum();
 		for (const auto &entry : all_secrets) {
-			if (entry.secret->GetType().GetIdentifierName() == wanted_type) {
-				matches.push_back(&entry);
+			if (AwsDefaultSecretStorage::IsDefaultSecret(entry)) {
+				continue;
+			}
+			if (entry.secret->GetType().GetIdentifierName() != wanted_type) {
+				continue;
+			}
+			auto score = NumericLimits<int64_t>::Minimum();
+			for (const auto &candidate : candidates) {
+				score = MaxValue(score, entry.secret->MatchScore(candidate));
+			}
+			if (score == NumericLimits<int64_t>::Minimum()) {
+				continue;
+			}
+			if (best_matches.empty() || score > best_score) {
+				best_matches = {&entry};
+				best_score = score;
+			} else if (score == best_score) {
+				best_matches.push_back(&entry);
 			}
 		}
-		if (matches.size() > 1) {
-			throw BinderException("Found %d secrets of type \"%s\"; name the one to use with a SECRET option",
-			                      matches.size(), wanted_type);
+		if (best_matches.size() > 1) {
+			throw BinderException("Found %d secrets of type \"%s\" with equally specific scopes; name the one to "
+			                      "use with a SECRET option",
+			                      best_matches.size(), wanted_type);
 		}
-		if (matches.size() == 1) {
-			return make_uniq<SecretEntry>(*matches[0]);
+		if (best_matches.size() == 1) {
+			return make_uniq<SecretEntry>(*best_matches[0]);
 		}
+	}
+	auto default_secret = DefaultAwsSecretWithCredentials(context);
+	if (default_secret) {
+		return default_secret;
 	}
 	throw BinderException("No AWS credentials found. Create a secret holding them, e.g. "
 	                      "CREATE SECRET (TYPE aws, PROVIDER credential_chain, REGION '<region>')");
@@ -144,6 +205,24 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CredentialsProviderFromSecret
 	                                                                session_token.c_str());
 }
 
+CreateTableFunctionInfo Documented(TableFunctionSet set, const string &description, const string &example,
+                                   const string &category) {
+	CreateTableFunctionInfo info(std::move(set));
+	FunctionDescription doc;
+	doc.description = description;
+	doc.examples.push_back(example);
+	doc.categories.push_back(category);
+	info.descriptions.push_back(std::move(doc));
+	return info;
+}
+
+CreateTableFunctionInfo Documented(TableFunction function, const string &description, const string &example,
+                                   const string &category) {
+	TableFunctionSet set(function.name);
+	set.AddFunction(std::move(function));
+	return Documented(std::move(set), description, example, category);
+}
+
 string EscapeConnectionValue(const string &value) {
 	string result = "'";
 	for (auto c : value) {
@@ -164,12 +243,11 @@ optional_ptr<StorageExtension> FindPostgresStorageExtension(const DBConfig &conf
 }
 
 optional_ptr<StorageExtension> RequirePostgresStorageExtension(ClientContext &context, const string &attach_type) {
+	auto &instance = DatabaseInstance::GetDatabase(context);
 	auto &db_config = DBConfig::GetConfig(context);
+
+	ExtensionHelper::AutoLoadExtension(instance, POSTGRES_EXTENSION_NAME);
 	auto postgres_extension = FindPostgresStorageExtension(db_config);
-	if (!postgres_extension) {
-		Catalog::TryAutoLoad(context, POSTGRES_EXTENSION_NAME);
-		postgres_extension = FindPostgresStorageExtension(db_config);
-	}
 	if (!postgres_extension || !postgres_extension->attach) {
 		throw InvalidConfigurationException("Attaching %s requires the postgres extension, which could not be loaded. "
 		                                    "Run 'INSTALL postgres; LOAD postgres;' and retry",

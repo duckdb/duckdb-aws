@@ -1,0 +1,31 @@
+# name: test/sql/s3/s3_resource_region.test
+# description: the create params of aws.s3.bucket reach s3_create_bucket, whatever their case
+# group: [s3]
+
+require no_extension_autoloading "EXPECTED: Test relies on explicit INSTALL and LOAD"
+
+require httpfs
+
+require aws
+
+# Shadowing the create function pins down exactly what the create callback forwards, with no AWS
+# or environment involved: a NAME or REGION the callback dropped would come back as a random
+# 'duckdb-' name or a NULL region in the handle.
+statement ok
+CREATE MACRO s3_create_bucket(bucket_name, region := NULL, tags := NULL) AS TABLE
+SELECT MAP {'name': bucket_name, 'region': region} AS handle;
+
+query T
+SELECT handle FROM __aws__s3__bucket__create(MAP {'NAME': 'upper', 'REGION': 'ap-northeast-3'});
+----
+{name=upper, region=ap-northeast-3}
+
+query T
+SELECT handle FROM __aws__s3__bucket__create(MAP {'Name': 'mixed', 'Region': 'ap-northeast-3'});
+----
+{name=mixed, region=ap-northeast-3}
+
+query T
+SELECT handle FROM __aws__s3__bucket__create(MAP {'name': 'lower', 'region': 'ap-northeast-3'});
+----
+{name=lower, region=ap-northeast-3}

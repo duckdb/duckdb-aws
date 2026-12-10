@@ -1,0 +1,180 @@
+# name: test/sql/s3/s3_resource_aws.test
+# description: the aws.s3.bucket external-resource type against AWS: provision, inspect, adopt, destroy
+# group: [s3]
+
+# Needs the fixture environment: `source test/sql/s3/s3.env`. The test creates
+# `{AWS_S3_BUCKET}-res`, `{AWS_S3_BUCKET}-adopt` and `{AWS_S3_BUCKET}-empty` and deletes them.
+# If a run stops early, inspect these exact buckets and explicitly clean up the leftovers:
+#   FROM s3_delete_bucket('<AWS_S3_BUCKET>-res', cascade := true);
+#   FROM s3_delete_bucket('<AWS_S3_BUCKET>-adopt', cascade := true);
+#   FROM s3_delete_bucket('<AWS_S3_BUCKET>-empty', cascade := true);
+
+require-env S3_TEST_AVAILABLE 1
+
+require-env AWS_S3_BUCKET
+
+require-env AWS_REGION
+
+require-env AWS_ACCESS_KEY_ID
+
+require-env AWS_SECRET_ACCESS_KEY
+
+require aws
+
+require httpfs
+
+require parquet
+
+statement ok
+SET allow_persistent_secrets=false
+
+statement ok
+CREATE TEMPORARY SECRET s3_fixture_credentials (
+    TYPE s3,
+    PROVIDER credential_chain,
+    CHAIN 'env',
+    REGION '{AWS_REGION}'
+);
+
+# The list callback sees the fixture bucket; this is what SHOW ALL EXTERNAL RESOURCES unions in.
+query II
+SELECT reference, state FROM __aws__s3__bucket__list(MAP {'region': '{AWS_REGION}'})
+WHERE handle['name'] = '{AWS_S3_BUCKET}';
+----
+s3://{AWS_S3_BUCKET}/	ready
+
+# Provisioning creates the bucket and stamps the resource-type tag.
+statement ok
+CREATE EXTERNAL RESOURCE 'aws.s3.bucket' AS scratch (REGION '{AWS_REGION}', NAME '{AWS_S3_BUCKET}-res');
+
+query IIII
+SELECT type, managed, uri, handle FROM duckdb_external_resources() WHERE name = 'scratch';
+----
+aws.s3.bucket	true	s3://{AWS_S3_BUCKET}-res/	{name={AWS_S3_BUCKET}-res, region={AWS_REGION}}
+
+query II
+SELECT key, value FROM s3_bucket_tags('{AWS_S3_BUCKET}-res')
+WHERE key IN ('created-by', 'duckdb-external-resource-type') ORDER BY key;
+----
+created-by	duckdb
+duckdb-external-resource-type	aws.s3.bucket
+
+# Tagged buckets still require explicit cascade. Preserve both object versions on failed DESTROY.
+statement ok
+SELECT * FROM s3_update_bucket('{AWS_S3_BUCKET}-res', versioning := true);
+
+statement ok
+COPY (SELECT 1 AS i) TO 's3://{AWS_S3_BUCKET}-res/one.parquet';
+
+statement ok
+COPY (SELECT 2 AS i) TO 's3://{AWS_S3_BUCKET}-res/one.parquet';
+
+statement error
+DESTROY EXTERNAL RESOURCE scratch;
+----
+BucketNotEmpty
+
+query I
+SELECT i FROM read_parquet('s3://{AWS_S3_BUCKET}-res/one.parquet');
+----
+2
+
+query I
+SELECT deleted_objects FROM s3_delete_bucket('{AWS_S3_BUCKET}-res', dry_run := true);
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_external_resources() WHERE name = 'scratch';
+----
+1
+
+query I
+SELECT status FROM s3_delete_bucket('{AWS_S3_BUCKET}-res', cascade := true);
+----
+deleted
+
+statement ok
+SELECT * FROM deregister_external_resource('scratch');
+
+query I
+SELECT count(*) FROM duckdb_external_resources() WHERE name = 'scratch';
+----
+0
+
+# Adoption: a bucket created outside the framework carries no resource-type tag.
+statement ok
+SELECT * FROM s3_create_bucket('{AWS_S3_BUCKET}-adopt', region := '{AWS_REGION}');
+
+statement ok
+REGISTER EXTERNAL RESOURCE 'aws.s3.bucket' AS adopted
+FROM MAP {'name': '{AWS_S3_BUCKET}-adopt', 'region': '{AWS_REGION}'};
+
+query III
+SELECT type, managed, uri FROM duckdb_external_resources() WHERE name = 'adopted';
+----
+aws.s3.bucket	true	s3://{AWS_S3_BUCKET}-adopt/
+
+# A non-empty adopted bucket survives, and stays registered so deletion can be retried.
+statement ok
+COPY (SELECT 1 AS i) TO 's3://{AWS_S3_BUCKET}-adopt/one.parquet';
+
+statement error
+DESTROY EXTERNAL RESOURCE adopted;
+----
+BucketNotEmpty
+
+query II
+SELECT (SELECT count(*) FROM duckdb_external_resources() WHERE name = 'adopted'),
+       (SELECT count(*) FROM s3_buckets() WHERE name = '{AWS_S3_BUCKET}-adopt');
+----
+1	1
+
+# Adding the shared resource-type tag must not change the deletion policy.
+statement ok
+SELECT * FROM s3_update_bucket('{AWS_S3_BUCKET}-adopt', tags := MAP {'duckdb-external-resource-type': 'aws.s3.bucket'});
+
+statement error
+DESTROY EXTERNAL RESOURCE adopted;
+----
+BucketNotEmpty
+
+query I
+SELECT i FROM read_parquet('s3://{AWS_S3_BUCKET}-adopt/one.parquet');
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_external_resources() WHERE name = 'adopted';
+----
+1
+
+query I
+SELECT status FROM s3_delete_bucket('{AWS_S3_BUCKET}-adopt', cascade := true);
+----
+deleted
+
+statement ok
+SELECT * FROM deregister_external_resource('adopted');
+
+query I
+SELECT count(*) FROM duckdb_external_resources() WHERE name = 'adopted';
+----
+0
+
+statement ok
+SELECT * FROM s3_create_bucket('{AWS_S3_BUCKET}-empty', region := '{AWS_REGION}');
+
+statement ok
+REGISTER EXTERNAL RESOURCE 'aws.s3.bucket' AS empty_adopted
+FROM MAP {'name': '{AWS_S3_BUCKET}-empty', 'region': '{AWS_REGION}'};
+
+statement ok
+DESTROY EXTERNAL RESOURCE empty_adopted;
+
+# ListBuckets is eventually consistent after DeleteBucket, so the DESTROY succeeding is the proof the
+# bucket is gone; only the local registration is checked here.
+query I
+SELECT count(*) FROM duckdb_external_resources() WHERE name = 'empty_adopted';
+----
+0

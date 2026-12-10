@@ -10,6 +10,7 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "aws_http_client.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parallel/task_executor.hpp"
@@ -39,6 +40,12 @@ namespace {
 //! via the C string is exact under both builds: no strlen, and embedded NULs survive.
 string FromAws(const Aws::String &s) {
 	return {s.data(), s.size()};
+}
+
+static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CloudFormationCredentialsProvider(ClientContext &context) {
+	auto entry = FindAwsSecret(context, "");
+	auto &secret = entry->secret->Cast<KeyValueSecret>();
+	return CredentialsProviderFromSecret(secret, "CloudFormation");
 }
 
 //! Case-sensitive, insertion-order-preserving string map. The index map must be
@@ -223,7 +230,12 @@ namespace {
 struct ResolvedStackRequest {
 	string stack_name;
 	bool template_is_url = false;
+	//! The parameters sent with the request: exactly what the caller supplied.
 	Aws::Vector<Aws::CloudFormation::Model::Parameter> parameters;
+	//! Template defaults for the declared parameters the caller did not supply (NoEcho ones excluded), so
+	//! the result row can report the effective parameter set the stack runs with. Not sent: CloudFormation
+	//! applies them itself.
+	vector<pair<string, string>> defaulted_parameters;
 	Aws::Vector<Aws::CloudFormation::Model::Tag> tags;
 	Aws::Vector<Aws::CloudFormation::Model::Capability> capabilities;
 	string description;
@@ -264,6 +276,8 @@ ResolvedStackRequest ResolveStackRequest(Aws::CloudFormation::CloudFormationClie
 		declared_params.insert(key);
 		if (!pd.DefaultValueHasBeenSet()) {
 			unsatisfied_params.insert(key);
+		} else if (!data.template_parameters.contains(key) && !pd.GetNoEcho()) {
+			resolved.defaulted_parameters.emplace_back(key, FromAws(pd.GetDefaultValue()));
 		}
 	}
 
@@ -358,6 +372,7 @@ ResolvedStackRequest ResolveStackRequest(Aws::CloudFormation::CloudFormationClie
 } // namespace
 
 static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &data = (CloudFormationCreateStackBindData &)*data_p.bind_data;
 	if (data.finished) {
 		return;
@@ -373,7 +388,7 @@ static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionIn
 	// for describe_stack, delete_stack and list_stacks. Accepting per-call
 	// credential overrides here and nowhere else meant a stack created under an
 	// assumed role could not be deleted through this extension.
-	auto provider = BuildAwsCredentialsProvider("", /*require_credentials=*/true);
+	auto provider = CloudFormationCredentialsProvider(context);
 	auto client_config = BuildClientConfigWithCa();
 	client_config.region = region.c_str();
 	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, client_config);
@@ -420,11 +435,16 @@ static void CloudFormationCreateStackFun(ClientContext &context, TableFunctionIn
 		handle = Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
 	}
 
+	// Effective parameters: the caller's values, then the template defaults filling in the rest.
 	vector<Value> param_keys;
 	vector<Value> param_values;
 	for (const auto &p : resolved.parameters) {
 		param_keys.emplace_back(FromAws(p.GetParameterKey()));
 		param_values.emplace_back(FromAws(p.GetParameterValue()));
+	}
+	for (const auto &p : resolved.defaulted_parameters) {
+		param_keys.emplace_back(p.first);
+		param_values.emplace_back(p.second);
 	}
 	vector<Value> tag_keys;
 	vector<Value> tag_values;
@@ -525,12 +545,13 @@ static unique_ptr<FunctionData> CloudFormationDescribeStackBind(ClientContext &c
 }
 
 static void CloudFormationDescribeStackFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &data = (CloudFormationDescribeStackBindData &)*data_p.bind_data;
 	if (data.finished) {
 		return;
 	}
 
-	auto provider = BuildAwsCredentialsProvider("", /*require_credentials=*/true);
+	auto provider = CloudFormationCredentialsProvider(context);
 	auto cfg = BuildClientConfigWithCa();
 	cfg.region = data.handle.region.c_str();
 	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
@@ -634,12 +655,13 @@ static unique_ptr<FunctionData> CloudFormationDeleteStackBind(ClientContext &con
 }
 
 static void CloudFormationDeleteStackFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &data = (CloudFormationDeleteStackBindData &)*data_p.bind_data;
 	if (data.finished) {
 		return;
 	}
 
-	auto provider = BuildAwsCredentialsProvider("", /*require_credentials=*/true);
+	auto provider = CloudFormationCredentialsProvider(context);
 	auto cfg = BuildClientConfigWithCa();
 	cfg.region = data.handle.region.c_str();
 	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
@@ -788,10 +810,11 @@ static unique_ptr<FunctionData> CloudFormationListStacksBind(ClientContext &cont
 }
 
 static void CloudFormationListStacksFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &data = (CloudFormationListStacksBindData &)*data_p.bind_data;
 
 	if (!data.initialized) {
-		auto provider = BuildAwsCredentialsProvider("", /*require_credentials=*/true);
+		auto provider = CloudFormationCredentialsProvider(context);
 		auto cfg = BuildClientConfigWithCa();
 		cfg.region = data.region.c_str();
 		Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
@@ -882,8 +905,12 @@ struct CloudFormationDescribeStacksRow {
 };
 
 // Fetch all stacks in one region (paginated), appending to `out`. Throws on AWS error.
-static void DescribeRegionStacks(const string &region, vector<CloudFormationDescribeStacksRow> &out) {
-	auto provider = BuildAwsCredentialsProvider("", /*require_credentials=*/true);
+static void DescribeRegionStacks(DatabaseInstance &db,
+                                 const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                                 const string &region, vector<CloudFormationDescribeStacksRow> &out) {
+	// Runs as a scheduler task on another thread, where the thread-local binding set by the
+	// table function does not reach, so establish one here.
+	AwsInstanceBinding aws_binding(db);
 	auto cfg = BuildClientConfigWithCa();
 	cfg.region = region.c_str();
 	Aws::CloudFormation::CloudFormationClient cloudformation_client(provider, cfg);
@@ -944,12 +971,15 @@ static void DescribeRegionStacks(const string &region, vector<CloudFormationDesc
 // abort the whole sweep via WorkOnTasks) and replaces its slot with a single 'error' sentinel row, so
 // a dead region is surfaced-but-not-fatal instead of silently vanishing.
 struct DescribeRegionTask : public BaseExecutorTask {
-	DescribeRegionTask(TaskExecutor &executor, string region_p, vector<CloudFormationDescribeStacksRow> &slot_p)
-	    : BaseExecutorTask(executor), region(std::move(region_p)), slot(slot_p) {
+	DescribeRegionTask(TaskExecutor &executor, DatabaseInstance &db_p,
+	                   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider_p, string region_p,
+	                   vector<CloudFormationDescribeStacksRow> &slot_p)
+	    : BaseExecutorTask(executor), db(db_p), provider(std::move(provider_p)), region(std::move(region_p)),
+	      slot(slot_p) {
 	}
 	void ExecuteTask() override {
 		try {
-			DescribeRegionStacks(region, slot);
+			DescribeRegionStacks(db, provider, region, slot);
 		} catch (const std::exception &e) {
 			EmitError(e.what());
 		} catch (...) {
@@ -965,6 +995,8 @@ struct DescribeRegionTask : public BaseExecutorTask {
 		err.outputs = Value(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)); // NULL
 		slot.push_back(std::move(err));
 	}
+	DatabaseInstance &db;
+	std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider;
 	string region;
 	vector<CloudFormationDescribeStacksRow> &slot;
 };
@@ -1042,19 +1074,22 @@ static unique_ptr<FunctionData> CloudFormationDescribeStacksBind(ClientContext &
 }
 
 static void CloudFormationDescribeStacksFun(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	auto &data = (CloudFormationDescribeStacksBindData &)*data_p.bind_data;
 
 	if (!data.initialized) {
+		auto provider = CloudFormationCredentialsProvider(context);
 		if (data.throw_on_region_error) {
 			// Single explicit region: run inline and let its error propagate.
-			DescribeRegionStacks(data.regions[0], data.rows);
+			DescribeRegionStacks(DatabaseInstance::GetDatabase(context), provider, data.regions[0], data.rows);
 		} else {
 			// Parallel fan-out: one task per region into its own slot; a region that errors is skipped. Fixed-size
 			// `slots` so the vector never reallocates while tasks hold references into it.
 			vector<vector<CloudFormationDescribeStacksRow>> slots(data.regions.size());
 			TaskExecutor executor(context);
 			for (idx_t i = 0; i < data.regions.size(); i++) {
-				executor.ScheduleTask(make_uniq<DescribeRegionTask>(executor, data.regions[i], slots[i]));
+				executor.ScheduleTask(make_uniq<DescribeRegionTask>(executor, DatabaseInstance::GetDatabase(context),
+				                                                    provider, data.regions[i], slots[i]));
 			}
 			executor.WorkOnTasks();
 			for (auto &slot : slots) {

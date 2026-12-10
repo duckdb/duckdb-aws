@@ -1,4 +1,6 @@
+#include "aws_http_client.hpp"
 #include "redshift/redshift_utils.hpp"
+#include "arn.hpp"
 
 #include "aws_client.hpp"
 #include "utils/utils.hpp"
@@ -26,6 +28,7 @@ struct RedshiftAttachOptions {
 	string region;
 	string account_id;
 	string resource;
+	string resource_type;
 	string db_name;
 	string host;
 	string port;
@@ -51,6 +54,8 @@ RedshiftAttachOptions ParseAttachOptions(AttachOptions &options) {
 			parsed.account_id = value;
 		} else if (key == "resource") {
 			parsed.resource = value;
+		} else if (key == "resource_type") {
+			parsed.resource_type = value;
 		} else if (key == "database" || key == "dbname") {
 			parsed.db_name = value;
 		} else if (key == "host") {
@@ -72,7 +77,135 @@ RedshiftAttachOptions ParseAttachOptions(AttachOptions &options) {
 	return parsed;
 }
 
-//! `ATTACH '<cluster-id>' AS db (TYPE redshift, SECRET <aws-or-s3-secret>)`.
+struct RedshiftAttachTarget {
+	RedshiftTargetType type = RedshiftTargetType::PROVISIONED_CLUSTER;
+	string resource_id;
+	string account_id;
+	string region;
+};
+
+//! What to attach: a bare cluster identifier, or an ARN that names a provisioned namespace
+//! (arn:aws:redshift:<region>:<account>:namespace:<id>) or a Serverless workgroup or namespace
+//! (arn:aws:redshift-serverless:<region>:<account>:workgroup/<id> | namespace/<id>). The ARN carries the region and the
+//! account, so ATTACH may not set them.
+RedshiftAttachTarget GetRedshiftTarget(const RedshiftAttachOptions &attach_options, const string &path) {
+	if (!attach_options.account_id.empty() || !attach_options.resource.empty() ||
+	    !attach_options.resource_type.empty()) {
+		throw InvalidInputException("Redshift ARN options cannot be set directly");
+	}
+	RedshiftAttachTarget target;
+	if (!ParsedArn::IsArn(path)) {
+		target.resource_id = path;
+		target.region = attach_options.region;
+		return target;
+	}
+
+	auto arn = ParsedArn::Parse(path);
+	if (!attach_options.region.empty()) {
+		throw InvalidInputException("ATTACH option 'region' is derived from the ARN and cannot be set explicitly");
+	}
+	if (arn.service == "redshift") {
+		if (arn.region.empty()) {
+			throw InvalidInputException("Redshift namespace ARN '%s' does not specify a region", arn.raw);
+		}
+		if (arn.account_id.empty()) {
+			throw InvalidInputException("Redshift namespace ARN '%s' does not specify an account ID", arn.raw);
+		}
+		static const string prefix = "namespace:";
+		if (!StringUtil::StartsWith(arn.resource, prefix) || arn.resource.size() == prefix.size()) {
+			throw InvalidInputException(
+			    "Expected a Redshift namespace ARN with a resource of the form 'namespace:<namespace-id>', got '%s'",
+			    arn.raw);
+		}
+		target.type = RedshiftTargetType::PROVISIONED_NAMESPACE;
+		target.resource_id = arn.resource;
+	} else if (arn.service == "redshift-serverless") {
+		if (arn.region.empty()) {
+			throw InvalidInputException("Redshift Serverless ARN '%s' does not specify a region", arn.raw);
+		}
+		if (arn.account_id.empty()) {
+			throw InvalidInputException("Redshift Serverless ARN '%s' does not specify an account ID", arn.raw);
+		}
+		auto separator = arn.resource.find('/');
+		auto resource_type = separator == string::npos ? string() : arn.resource.substr(0, separator);
+		if (separator == string::npos || separator == 0 || separator == arn.resource.size() - 1 ||
+		    arn.resource.find('/', separator + 1) != string::npos ||
+		    (resource_type != "workgroup" && resource_type != "namespace")) {
+			throw InvalidInputException("Expected a Redshift Serverless ARN with a resource of the form "
+			                            "'workgroup/<workgroup-id>' or 'namespace/<namespace-id>', got '%s'",
+			                            arn.raw);
+		}
+		target.type = resource_type == "namespace" ? RedshiftTargetType::SERVERLESS_NAMESPACE
+		                                           : RedshiftTargetType::SERVERLESS_WORKGROUP;
+		target.resource_id = arn.resource.substr(separator + 1);
+	} else {
+		throw InvalidInputException("Expected a Redshift ARN (service 'redshift' or 'redshift-serverless'), got '%s'",
+		                            arn.raw);
+	}
+	target.account_id = arn.account_id;
+	target.region = arn.region;
+	return target;
+}
+
+struct RedshiftResolvedConnection {
+	string credential_target;
+	string host;
+	string port;
+	string db_name;
+	RedshiftIamCredentials credentials;
+};
+
+void FillMissingConnectionOptions(RedshiftResolvedConnection &connection, const string &endpoint_address,
+                                  int32_t endpoint_port, const string &db_name) {
+	connection.host = connection.host.empty() ? endpoint_address : connection.host;
+	connection.port = connection.port.empty() ? to_string(endpoint_port) : connection.port;
+	connection.db_name = connection.db_name.empty() ? db_name : connection.db_name;
+}
+
+RedshiftResolvedConnection ResolveConnection(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
+                                             const RedshiftAttachOptions &attach_options,
+                                             const RedshiftAttachTarget &target) {
+	RedshiftResolvedConnection connection;
+	connection.credential_target = target.resource_id;
+	connection.host = attach_options.host;
+	connection.port = attach_options.port;
+	connection.db_name = attach_options.db_name;
+
+	switch (target.type) {
+	case RedshiftTargetType::SERVERLESS_NAMESPACE:
+	case RedshiftTargetType::SERVERLESS_WORKGROUP: {
+		auto resolved_target = RedshiftServerless::ResolveTarget(provider, target.account_id, target.type,
+		                                                         target.resource_id, target.region);
+		connection.credential_target = resolved_target.credential_target;
+		FillMissingConnectionOptions(connection, resolved_target.endpoint_address, resolved_target.endpoint_port,
+		                             resolved_target.db_name);
+		connection.credentials = RedshiftServerless::GetCredentials(
+		    provider, connection.credential_target, connection.db_name, target.region, attach_options.duration_seconds);
+		return connection;
+	}
+	case RedshiftTargetType::PROVISIONED_NAMESPACE:
+		connection.credential_target =
+		    Redshift::ClusterIdentifierFromNamespace(provider, target.account_id, target.resource_id, target.region);
+		break;
+	case RedshiftTargetType::PROVISIONED_CLUSTER:
+		break;
+	}
+
+	// Anything ATTACH pins explicitly wins over what the cluster reports, so when it pins all of
+	// them there is nothing left to discover - skip the call rather than require the caller to
+	// hold the redshift:DescribeClusters permission.
+	if (connection.host.empty() || connection.port.empty() || connection.db_name.empty()) {
+		auto cluster = Redshift::DescribeCluster(provider, connection.credential_target, target.region);
+		FillMissingConnectionOptions(connection, cluster.endpoint_address, cluster.endpoint_port, cluster.db_name);
+	}
+
+	connection.credentials = Redshift::GetClusterCredentials(provider, connection.credential_target, connection.db_name,
+	                                                         target.region, attach_options.duration_seconds);
+	return connection;
+}
+
+//! `ATTACH '<cluster-id>' AS db (TYPE redshift_postgres, SECRET <aws-or-s3-secret>)`, or with a Redshift ARN as the
+//! path. `TYPE redshift` is the redshift extension from aws.amazon.com, see arn_storage.cpp.
 //!
 //! The cluster identifier is all the user gives us, so we ask Redshift for the rest:
 //! DescribeClusters supplies the endpoint host/port and the default database name, and
@@ -85,15 +218,13 @@ unique_ptr<Catalog> RedshiftAttach(optional_ptr<StorageExtensionInfo> storage_in
 	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
 		throw PermissionException("Attaching Redshift databases is disabled through configuration");
 	}
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 
 	auto attach_options = ParseAttachOptions(options);
-	auto cluster_id = info.path;
-	if (attach_options.account_id.empty() != attach_options.resource.empty()) {
-		throw InvalidInputException("Redshift namespace resolution requires both ACCOUNT_ID and RESOURCE");
-	}
-	if (cluster_id.empty() && attach_options.resource.empty()) {
+	auto target = GetRedshiftTarget(attach_options, info.path);
+	if (target.resource_id.empty()) {
 		throw BinderException("No Redshift cluster identifier given. Pass it as the ATTACH path, e.g. "
-		                      "ATTACH '<cluster-id>' AS db (TYPE redshift)");
+		                      "ATTACH '<cluster-id>' AS db (TYPE redshift_postgres)");
 	}
 
 	auto secret_entry = FindAwsSecret(context, attach_options.secret_name);
@@ -101,41 +232,28 @@ unique_ptr<Catalog> RedshiftAttach(optional_ptr<StorageExtensionInfo> storage_in
 
 	// An s3 secret's region is the bucket region, which need not be the cluster's, so an explicit
 	// ATTACH region wins over it. Past those two, fall back to the sources CREATE SECRET uses.
-	auto explicit_region = attach_options.region.empty() ? GetSecretString(secret, "region") : attach_options.region;
-	auto region = ResolveAwsRegion(context, explicit_region, "");
-	if (region.empty()) {
-		throw InvalidConfigurationException(
-		    "No AWS region found for the Redshift cluster. Pass it to ATTACH, e.g. "
-		    "ATTACH '<cluster-id>' AS db (TYPE redshift, REGION '<region>'), set it on the secret, "
-		    "or configure the AWS_REGION environment variable");
+	if (target.type == RedshiftTargetType::PROVISIONED_CLUSTER) {
+		auto explicit_region =
+		    attach_options.region.empty() ? GetSecretString(secret, "region") : attach_options.region;
+		target.region = ResolveAwsRegion(context, explicit_region, "");
+		if (target.region.empty()) {
+			throw InvalidConfigurationException(
+			    "No AWS region found for the Redshift cluster. Pass it to ATTACH, e.g. "
+			    "ATTACH '<cluster-id>' AS db (TYPE redshift_postgres, REGION '<region>'), set it on the secret, "
+			    "or configure the AWS_REGION environment variable");
+		}
 	}
 
 	// Resolve the postgres extension before spending API calls on a connection we cannot open.
 	auto postgres_extension = RequirePostgresStorageExtension(context, "a Redshift cluster");
 
 	auto provider = CredentialsProviderFromSecret(secret, "Redshift");
-	// The ARN trampoline injects these together. Resolving them here keeps all Redshift control-plane
-	// calls behind the Redshift storage layer while preserving direct TYPE redshift attaches.
-	if (!attach_options.resource.empty()) {
-		cluster_id = Redshift::ClusterIdentifierFromNamespace(provider, attach_options.account_id,
-		                                                      attach_options.resource, region);
-	}
-
-	// Anything ATTACH pins explicitly wins over what the cluster reports, so when it pins all of
-	// them there is nothing left to discover - skip the call rather than require the caller to
-	// hold the redshift:DescribeClusters permission.
-	auto host = attach_options.host;
-	auto port = attach_options.port;
-	auto db_name = attach_options.db_name;
-	if (host.empty() || port.empty() || db_name.empty()) {
-		auto cluster = Redshift::DescribeCluster(provider, cluster_id, region);
-		host = host.empty() ? cluster.endpoint_address : host;
-		port = port.empty() ? to_string(cluster.endpoint_port) : port;
-		db_name = db_name.empty() ? cluster.db_name : db_name;
-	}
-
-	auto credentials =
-	    Redshift::GetClusterCredentials(provider, cluster_id, db_name, region, attach_options.duration_seconds);
+	auto connection = ResolveConnection(provider, attach_options, target);
+	auto cluster_id = connection.credential_target;
+	const auto &host = connection.host;
+	const auto &port = connection.port;
+	const auto &db_name = connection.db_name;
+	const auto &credentials = connection.credentials;
 
 	// Redshift requires SSL.
 	string connection_string = "host=" + EscapeConnectionValue(host) + " port=" + EscapeConnectionValue(port) +
@@ -187,11 +305,81 @@ public:
 	}
 };
 
+//! Whether the ARN names its target by ID, the forms the redshift extension cannot serve without a lookup:
+//! `namespace:<id>` for redshift, `workgroup/<id>` or `namespace/<id>` for redshift-serverless. Only the shape is
+//! read here; GetRedshiftTarget checks the rest (region, account, an empty ID). Any other ARN, such as the long-form
+//! workgroup ARN `workgroup/<label>/<workgroup-name>`, is left for the redshift extension to serve or refuse.
+bool NamesTargetById(const ParsedArn &arn) {
+	if (arn.service == "redshift") {
+		return StringUtil::StartsWith(arn.resource, "namespace:");
+	}
+	auto separator = arn.resource.find('/');
+	return arn.service == "redshift-serverless" && separator != string::npos &&
+	       arn.resource.find('/', separator + 1) == string::npos &&
+	       (StringUtil::StartsWith(arn.resource, "workgroup/") || StringUtil::StartsWith(arn.resource, "namespace/"));
+}
+
 } // namespace
+
+void Redshift::ResolveArnById(ClientContext &context, const ParsedArn &arn, AttachInfo &info, AttachOptions &options) {
+	if (!NamesTargetById(arn)) {
+		return;
+	}
+	// The lookup is an AWS call, which external access governs, as it does for TYPE redshift_postgres
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException("Attaching Redshift databases is disabled through configuration");
+	}
+	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
+
+	// Only the ARN is read, for its region, account and ID: no ATTACH option is checked here, so every option goes
+	// on to the redshift extension as given, and it decides what it takes beside a redshift:// path
+	auto target = GetRedshiftTarget(RedshiftAttachOptions(), arn.raw);
+
+	// The AWS identity for the lookup: the secret SECRET names, else the one FindAwsSecret picks, as for
+	// TYPE redshift_postgres. SECRET is only read, not removed
+	auto secret_option = options.options.find("secret");
+	auto secret_name = secret_option == options.options.end() ? string() : secret_option->second.ToString();
+	auto secret_entry = FindAwsSecret(context, secret_name);
+	const auto &secret = dynamic_cast<const KeyValueSecret &>(*secret_entry->secret);
+	auto provider = CredentialsProviderFromSecret(secret, "Redshift");
+
+	// The lookups TYPE redshift_postgres makes, in the ARN's region; no credential call, since the redshift
+	// extension's driver gets the database credentials itself. A target that is not found is refused here, with
+	// those lookups' messages
+	RedshiftTargetInfo resolved;
+	if (target.type == RedshiftTargetType::PROVISIONED_NAMESPACE) {
+		// DescribeClusters, unfiltered, finds the cluster whose namespace ARN matches; then DescribeClusters for that
+		// cluster gives its endpoint, port and database
+		auto cluster_id =
+		    Redshift::ClusterIdentifierFromNamespace(provider, target.account_id, target.resource_id, target.region);
+		resolved = Redshift::DescribeCluster(provider, cluster_id, target.region);
+	} else {
+		// ListWorkgroups and GetNamespace for a workgroup; ListNamespaces then ListWorkgroups for a namespace
+		resolved = RedshiftServerless::ResolveTarget(provider, target.account_id, target.type, target.resource_id,
+		                                             target.region);
+	}
+
+	// The redshift:// URI the redshift extension takes, pinned to the endpoint found, with the target's own port. It
+	// names no database: the database goes on as an option, below or as the user gave it
+	info.path = "redshift://" + resolved.endpoint_address + ":" + to_string(resolved.endpoint_port);
+	// Without DATABASE or DBNAME, add the target's default database as DATABASE: the redshift extension's driver would
+	// otherwise connect to `dev`, which need not be the target's default. A DATABASE or DBNAME the user gave is their
+	// choice and wins over the default, as it does for TYPE redshift_postgres (FillMissingConnectionOptions), so it is
+	// left as it is
+	const bool database_given = options.options.count("database") || options.options.count("dbname");
+	if (!database_given && !resolved.db_name.empty()) {
+		options.options["database"] = Value(resolved.db_name);
+	}
+	// Without SECRET, name the secret the lookup used (`__aws_default` included): the redshift extension cannot know
+	// which one FindAwsSecret picked, and this way the lookup and the connection use the same AWS identity
+	if (secret_name.empty()) {
+		options.options["secret"] = Value(secret.GetName().GetIdentifierName());
+	}
+}
 
 void Redshift::RegisterStorageExtension(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-	StorageExtension::Register(config, "redshift", make_shared_ptr<RedshiftStorageExtension>());
+	StorageExtension::Register(config, "redshift_postgres", make_shared_ptr<RedshiftStorageExtension>());
 }
 
 } // namespace duckdb

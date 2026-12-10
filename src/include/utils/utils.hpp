@@ -2,6 +2,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 
 #include <aws/core/auth/AWSCredentialsProvider.h>
@@ -33,9 +34,13 @@ const vector<string> &AwsSecretTypes();
 bool IsAwsSecretType(const string &type);
 
 //! Find the secret holding the AWS identity to authenticate with. A named secret must be one of
-//! AwsSecretTypes(); when unnamed, there must be exactly one secret of the most-preferred type
-//! that is present. Throws rather than returning null.
-unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name);
+//! AwsSecretTypes(); when unnamed, secrets are scored by scope against `target_path` — the object
+//! the call acts on (e.g. "s3://<bucket>" for a bucket-level operation), or the type's root path
+//! when empty, as account-level calls have no narrower target. The longest matching scope of the
+//! most-preferred type wins; the lazy default secrets are the fallback. Throws rather than
+//! returning null.
+unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secret_name,
+                                      const string &target_path = string());
 
 //! Read a string field out of a key-value secret, "" when the field is not set.
 string GetSecretString(const KeyValueSecret &secret, const string &key);
@@ -44,6 +49,12 @@ string GetSecretString(const KeyValueSecret &secret, const string &key);
 //! caller in SDK allocation tags. Throws when the secret carries no credentials.
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CredentialsProviderFromSecret(const KeyValueSecret &secret,
                                                                                  const string &service);
+
+//! Empty description parameter types apply the metadata to every overload.
+CreateTableFunctionInfo Documented(TableFunctionSet set, const string &description, const string &example,
+                                   const string &category);
+CreateTableFunctionInfo Documented(TableFunction function, const string &description, const string &example,
+                                   const string &category);
 
 //! Quote a value for a libpq connection string. Backslashes and single quotes must be escaped
 //! with a backslash; quoting the whole value keeps empty values and embedded spaces valid.

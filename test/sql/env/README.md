@@ -33,3 +33,16 @@ Configured endpoint resolution currently applies to `TYPE s3`. Explicit SQL
 `ENDPOINT` options take precedence; HTTP/HTTPS schemes, ports, and base paths are
 preserved for httpfs. Addressing-style settings in AWS config are not imported:
 use `URL_STYLE 'path'` explicitly when required by your S3-compatible service.
+
+## Rotated credentials file
+
+`aws_default_secret_rotated_credentials_file.test` rewrites a credentials file to check that the
+default secrets follow a rotation. It only writes to the file declared scratch, and the default
+chain must get to that file (no `AWS_ACCESS_KEY_ID`, no `AWS_PROFILE`):
+
+```sh
+export DUCKDB_AWS_SCRATCH_CREDENTIALS_FILE=/some/scratch/credentials
+export AWS_SHARED_CREDENTIALS_FILE=$DUCKDB_AWS_SCRATCH_CREDENTIALS_FILE
+build/release/test/unittest test/sql/env/aws_default_secret_rotated_credentials_file.test
+```
+
