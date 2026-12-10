@@ -1308,6 +1308,11 @@ def main():
     backend = MotoBackend(args.endpoint or start_moto(args.port))
     details = run_sweep(backend, args, only_services, only_ops, scoped_ops)
     write_outputs(args, details)
+    # Fail-closed: green CI must mean zero FAILs, never a runner that always exits 0 -
+    # and a sweep that discovered zero operations proves nothing, so it fails too.
+    if not details:
+        print("FAIL: zero operations discovered - check --services/--ops/--subset", file=sys.stderr)
+        return 1
     return 1 if any(r["verdict"] == "FAIL" for r in details) else 0
 
 

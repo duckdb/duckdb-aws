@@ -117,10 +117,12 @@ def main():
                        "--models", sts_models, "--data", data] + build_args, None))
     try:
         import moto  # noqa: F401
+        have_moto = True
         injectable.append(
             ("moto-subset", [sys.executable, "run_moto_sweep.py", "--data", data,
                              "--subset"] + build_args, HERE))
     except ImportError:
+        have_moto = False
         print("SKIP meta:moto-subset (moto not installed)")
     # The comparator-style runners that take no --duckdb/--extension (they resolve the
     # build via adv_lib.default_paths); their exit plumbing is proven here like the rest.
@@ -143,6 +145,18 @@ def main():
                     code != 0 and ("meta" in out.lower() or "FAIL" in out),
                     f"with the oracle corrupted the runner must exit nonzero and report the "
                     f"case (exit {code}): {out[-500:]}")
+
+    # --- 1c. a sweep that discovers ZERO operations proves nothing and must fail ----------
+    # (run_conformance.py and run_endpoint_tests.py carry the same guard; the moto leg is
+    # the one that needs a server, so it is proven here behind the same moto gate.)
+    if have_moto:
+        code, out = run([sys.executable, "run_moto_sweep.py", "--data", data,
+                         "--services", "no-such-service"] + build_args, cwd=HERE)
+        suite.check("moto-zero-ops:fails-closed", code != 0 and "zero operations" in out,
+                    f"a sweep that discovered zero operations must exit nonzero and say so "
+                    f"(exit {code}): {out[-300:]}")
+    else:
+        print("SKIP meta:moto-zero-ops (moto not installed)")
 
     # --- 2. the stub's signature verification fails closed ------------------------------
     verifier = os.path.join(ROOT, "scripts", "aws_sdk_call_test", "stub_verification_test.py")
