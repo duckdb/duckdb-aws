@@ -249,6 +249,17 @@ FROM aws_sdk_call('s3tables list-tables',
 ----
 true	200	true
 
+# get-table-metadata-location end to end: the ARN travels percent-encoded as one path
+# segment, the GET is signed (the stub rejects any signature mismatch with a 403), and the
+# three modeled output members come back as typed columns.
+query IIII
+SELECT call_status.ok, metadataLocation, versionToken, warehouseLocation
+FROM aws_sdk_call('s3tables get-table-metadata-location',
+                  inputs := {tableBucketARN: 'arn:aws:s3tables:us-east-1:123456789012:bucket/b0', namespace: 'ns1', name: 't1'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	s3://warehouse/ns1/t1/metadata.json	vt-1	s3://warehouse/ns1/t1
+
 # The scalar form: one page as a tree, status embedded under 'call_status', no auto-pagination.
 query III
 SELECT v.call_status.ok::BOOLEAN, v.tableBuckets[1].name::VARCHAR, v.continuationToken::VARCHAR
