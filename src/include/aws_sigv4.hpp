@@ -1,7 +1,7 @@
 #pragma once
 
 //===--------------------------------------------------------------------===//
-// AWS Signature Version 4: header signing and query-string presigning.
+// AWS Signature Version 4: header signing.
 //
 // Part of the aws_sdk_models library (it signs its own requests). No I/O, no DuckDB or
 // aws-sdk-cpp types; the
@@ -47,7 +47,8 @@ enum class PathEncoding {
 enum class PayloadMode {
 	//! Hex SHA-256 of the body (the empty-body hash when there is none).
 	HASH_BODY,
-	//! The literal UNSIGNED-PAYLOAD (S3 over TLS, and every S3 presigned URL).
+	//! The literal UNSIGNED-PAYLOAD (operations modeled authtype v4-unsigned-body /
+	//! unsignedPayload: the streaming services behind them do not read a payload hash).
 	UNSIGNED,
 	//! The literal STREAMING-UNSIGNED-PAYLOAD-TRAILER (aws-chunked upload with a trailing
 	//! checksum; the body is not hashed).
