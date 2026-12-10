@@ -391,14 +391,8 @@ SELECT (r->>'error_code'), (r->>'error_message') FROM (
 ----
 400	token expired
 
-#===----------------------------------------------------------------------===#
-# The overlay's C++ unit tests: parser, unknown-rule-kind gate tokens, and the
-# parity-sensitive helpers (python-pinned UTF-8 replacement, versionId split)
-#===----------------------------------------------------------------------===#
-
-query II
-SELECT test, detail FROM aws_sdk_customizations_tests() WHERE NOT pass;
-----
+# The overlay's C++ unit tests live in test/sql/aws_sdk_test_functions.test: the suite
+# table functions exist only in builds with the AWS_SDK_CALL_TEST_FUNCTIONS option ON.
 
 #===----------------------------------------------------------------------===#
 # handle_copy_source_param parity: the ?versionId= split is botocore's re.search

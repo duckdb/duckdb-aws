@@ -381,15 +381,8 @@ FROM (SELECT aws_sdk_call('redshift-serverless get-credentials', inputs := {work
 ----
 true	2	true	IAM:stub
 
-# The C++ API's execute/pagination/retry cases, against the stub.
-query III
-SELECT test, pass, detail FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}') WHERE NOT pass;
-----
-
-query I
-SELECT count(*) >= 13 FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}');
-----
-true
+# The C++ API's execute/pagination/retry cases run in aws_sdk_call_api_tests_stub.test:
+# the suite table function exists only in builds with AWS_SDK_CALL_TEST_FUNCTIONS ON.
 
 #===----------------------------------------------------------------------===#
 # A response event stream (vnd.amazon.eventstream): one VARIANT row per decoded

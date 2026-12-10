@@ -29,7 +29,8 @@ a new quirk is a JSON edit, not a C++ change:
   `src/aws_sdk_customizations.cpp`. A kind the build does not implement contributes a
   `customization:<kind>` token through the trait gate, refusing every operation the rule
   matches up front - exactly like an unimplemented model trait, so new rules are safe to
-  ship before their interpreter exists (`aws_sdk_customizations_tests()` pins this).
+  ship before their interpreter exists (`aws_sdk_customizations_tests()` pins this; the
+  suite function exists in builds with `-DAWS_SDK_CALL_TEST_FUNCTIONS=ON` only).
 - **Application points.** The overlay is applied data-driven on the request side
   (`ApplyAwsInputCustomizations` on the canonical input tree before the trait gate,
   `ApplyAwsRequestCustomizations` at the end of the request build - one conceptual

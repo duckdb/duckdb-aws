@@ -22,6 +22,10 @@ jobs:
       VCPKG_TARGET_TRIPLET: x64-linux
       VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
       DONT_STATIC_LINK_DUCKDB: 1 # fixes oom while linking
+      # Test builds carry the fixed aws_sdk_call test-suite table functions (release
+      # builds ship without them); the env variable un-gates their test files.
+      EXT_FLAGS: -DAWS_SDK_CALL_TEST_FUNCTIONS=ON
+      DUCKDB_AWS_TEST_FUNCTIONS: 1
 
     steps:
       - uses: actions/checkout@v4

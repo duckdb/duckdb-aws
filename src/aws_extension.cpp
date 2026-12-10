@@ -101,9 +101,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "naming the directory.",
 	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
+#ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
+	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build
+	// option is ON (test builds); release builds do not carry them.
 	RegisterAwsSdkCallApiTests(loader);
 	RegisterAwsXmlTests(loader);
 	RegisterAwsSdkCustomizationTests(loader);
+#endif
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

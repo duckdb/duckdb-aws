@@ -28,19 +28,19 @@ set(AWS_SDK_MODELS_CORE_SOURCES_REL
     aws_models/aws_baked_support.cpp
     aws_models/aws_baked_customizations.cpp)
 
-# Extension-only sources: the SQL function surface and the test registrations. These stay
-# out of the consumer library - they presume the aws extension (its secrets, settings and
-# registrations) around them.
-set(AWS_SDK_MODELS_EXTENSION_SOURCES_REL aws_sdk_call.cpp aws_sdk_reference.cpp
-    aws_xml_tests.cpp)
+# Extension-only sources: the SQL function surface. These stay out of the consumer
+# library - they presume the aws extension (its secrets, settings and registrations)
+# around them.
+set(AWS_SDK_MODELS_EXTENSION_SOURCES_REL aws_sdk_call.cpp)
+
+# Test-function sources: the fixed suite/probe table functions (aws_sdk_call_api_tests,
+# aws_sdk_call_api_probe, aws_xml_tests). Compiled and registered only when the
+# AWS_SDK_CALL_TEST_FUNCTIONS CMake option is ON; release builds ship without them.
+set(AWS_SDK_MODELS_TEST_FUNCTION_SOURCES_REL aws_sdk_reference.cpp aws_xml_tests.cpp)
 
 # Headers are not compiled on their own but their includes are checked too. Relative to the
-# repository root because they live in the flat contract directory - except the consumer
-# umbrella header, which lives under the library's own include/ and is listed here so the
-# one header a vendoring consumer includes is digested by the pin and closed over by the
-# checker (nothing in-repo includes it otherwise).
+# repository root because they live in the flat contract directory.
 set(AWS_SDK_MODELS_CORE_HEADERS_REL
-    src/aws_sdk_models/include/duckdb_aws/aws_sdk_models.hpp
     src/include/aws_bucket_region_cache.hpp
     src/include/aws_sdk_call.hpp
     src/include/aws_sdk_call_functions.hpp

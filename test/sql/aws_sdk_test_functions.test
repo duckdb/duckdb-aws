@@ -1,0 +1,64 @@
+# name: test/sql/aws_sdk_test_functions.test
+# description: the fixed aws_sdk_call test suites, offline cases.
+# group: [sql]
+
+#              aws_sdk_call_api_tests(), aws_xml_tests() and aws_sdk_customizations_tests()
+#              exist only in builds configured with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON (release
+#              builds ship without them), so this file is gated on the environment variable
+#              the test-enabled builds export. The stub-backed half of the API suite runs in
+#              test/sql/env/aws_sdk_call_api_tests_stub.test.
+
+require-env DUCKDB_AWS_TEST_FUNCTIONS
+
+require no_extension_autoloading "EXPECTED: the aws_sdk test functions are not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+set ignore_error_messages __never_matched__
+
+#===----------------------------------------------------------------------===#
+# The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
+#===----------------------------------------------------------------------===#
+
+query III
+SELECT test, pass, detail FROM aws_sdk_call_api_tests() WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 9 FROM aws_sdk_call_api_tests();
+----
+true
+
+#===----------------------------------------------------------------------===#
+# The minimal XML reader/writer behind the query/rest-xml protocols
+#===----------------------------------------------------------------------===#
+
+# Every case passes; a failure prints its test name and detail.
+query II
+SELECT test, detail FROM aws_xml_tests() WHERE NOT pass;
+----
+
+# The suite is not accidentally empty.
+query I
+SELECT count(*) >= 15 FROM aws_xml_tests();
+----
+true
+
+#===----------------------------------------------------------------------===#
+# The overlay's C++ unit tests: parser, unknown-rule-kind gate tokens, and the
+# parity-sensitive helpers (python-pinned UTF-8 replacement, versionId split)
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT test, detail FROM aws_sdk_customizations_tests() WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 8 FROM aws_sdk_customizations_tests();
+----
+true

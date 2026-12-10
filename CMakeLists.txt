@@ -52,6 +52,21 @@ foreach(src IN LISTS AWS_SDK_MODELS_EXTENSION_SOURCES_REL)
   list(APPEND EXTENSION_SOURCES src/aws_sdk_models/${src})
 endforeach()
 
+# The fixed test-suite table functions (aws_sdk_call_api_tests, aws_sdk_call_api_probe,
+# aws_xml_tests, aws_sdk_customizations_tests) are a development surface: OFF by default,
+# so release builds ship without them. Test builds (CI, local development) enable them
+# with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON (e.g. make EXT_FLAGS=-DAWS_SDK_CALL_TEST_FUNCTIONS=ON).
+option(AWS_SDK_CALL_TEST_FUNCTIONS
+       "Compile and register the aws_sdk_call test-suite table functions" OFF)
+if(AWS_SDK_CALL_TEST_FUNCTIONS)
+  # Directory-scoped on purpose: the aws_sdk_customizations_tests body lives in the
+  # library core, which is created by the include() below.
+  add_compile_definitions(DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS=1)
+  foreach(src IN LISTS AWS_SDK_MODELS_TEST_FUNCTION_SOURCES_REL)
+    list(APPEND EXTENSION_SOURCES src/aws_sdk_models/${src})
+  endforeach()
+endif()
+
 # AWS_BAKED_SERVICES restricts which generated service models compile in: a
 # semicolon list of service names, or "all". Default: all services (~4.5 MB
 # compressed); on wasm the six the typed functions use, because the extra
@@ -70,10 +85,8 @@ set(AWS_BAKED_SERVICES
       "Baked AWS service models: a semicolon list of botocore service names, or \"all\""
 )
 
-# The aws_sdk_models library core, baked models and per-service model targets.
-# The include guards the targets, so a second consumer in the same build tree
-# (another extension vendoring the library) shares them; see
-# src/aws_sdk_models/aws_sdk_models.cmake.
+# The aws_sdk_models library core, baked models and per-service model targets;
+# see src/aws_sdk_models/aws_sdk_models.cmake.
 if(DUCKDB_EXPORT_SET)
   set_property(GLOBAL PROPERTY AWS_SDK_MODELS_EXPORT_SET "${DUCKDB_EXPORT_SET}")
 endif()

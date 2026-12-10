@@ -49,6 +49,9 @@ AWS_SDK_CALL_STUB_ENDPOINT=$(wait_for_endpoint "$ready_file" "$server_pid")
 AWS_SDK_CALL_STUB_ENDPOINT_B=$(wait_for_endpoint "$ready_file_b" "$server_pid_b")
 export AWS_SDK_CALL_STUB_ENDPOINT AWS_SDK_CALL_STUB_ENDPOINT_B
 "$UNITTEST" "test/sql/env/aws_sdk_call_stub.test"
+# Runs only against a build with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON (the test file is gated
+# on DUCKDB_AWS_TEST_FUNCTIONS, which such builds export; it skips cleanly otherwise).
+"$UNITTEST" "test/sql/env/aws_sdk_call_api_tests_stub.test"
 "$UNITTEST" "test/sql/env/aws_sdk_call_xml_stub.test"
 "$UNITTEST" "test/sql/env/aws_bucket_region_cache_stub.test"
 "$UNITTEST" "test/sql/env/aws_bucket_region_cache_endpoint_scope.test"

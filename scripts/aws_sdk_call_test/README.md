@@ -52,3 +52,11 @@ poison each other's entries). run_stub_tests.sh starts and exports both.
 
 AWS_SDK_CALL_STUB_ENDPOINT is only read
 by the stub tests themselves and is safe to export anywhere.
+
+`test/sql/env/aws_sdk_call_api_tests_stub.test` drives `aws_sdk_call_api_tests()`, which
+exists only in builds configured with `-DAWS_SDK_CALL_TEST_FUNCTIONS=ON` (release builds
+ship without the fixed test-suite functions). Such builds export
+`DUCKDB_AWS_TEST_FUNCTIONS=1` to un-gate the file; without it the file skips cleanly:
+
+    make release EXT_FLAGS=-DAWS_SDK_CALL_TEST_FUNCTIONS=ON
+    DUCKDB_AWS_TEST_FUNCTIONS=1 scripts/aws_sdk_call_test/run_stub_tests.sh

@@ -1169,8 +1169,10 @@ vector<AwsCustomizationListEntry> AwsSdkCustomizationList() {
 
 //===--------------------------------------------------------------------===//
 // aws_sdk_customizations_tests(): unit tests for the overlay parser and the
-// parity-sensitive helpers (expectations pinned against python/botocore)
+// parity-sensitive helpers (expectations pinned against python/botocore).
+// Compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build option is ON.
 //===--------------------------------------------------------------------===//
+#ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
 
 namespace {
 
@@ -1391,5 +1393,7 @@ void RegisterAwsSdkCustomizationTests(ExtensionLoader &loader) {
 	               "parser, the unknown-rule-kind gate and the botocore-parity helpers, one row per case.",
 	               "FROM aws_sdk_customizations_tests()", "aws_sdk-test"));
 }
+
+#endif // DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
 
 } // namespace duckdb

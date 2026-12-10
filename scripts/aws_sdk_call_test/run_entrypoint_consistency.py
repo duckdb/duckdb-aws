@@ -22,7 +22,9 @@ happen ONLY when the mode needs it: authtype none succeeds unsigned; sigv4 fails
 for credentials; sigv4a-only and unknown schemes are refused for the SCHEME, never for
 missing credentials (the refusal needs no secret to be decided).
 
-Run after `make release`:
+Run after a build with the test functions enabled (the capi entry point is
+aws_sdk_call_api_probe, which release builds do not register):
+    make release EXT_FLAGS=-DAWS_SDK_CALL_TEST_FUNCTIONS=ON
     python3 scripts/aws_sdk_call_test/run_entrypoint_consistency.py
 """
 import base64

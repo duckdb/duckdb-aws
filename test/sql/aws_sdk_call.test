@@ -1018,15 +1018,5 @@ SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"at
 ----
 is out of range
 
-#===----------------------------------------------------------------------===#
-# The C++ API (aws_sdk_call.hpp): direct unit tests, offline cases
-#===----------------------------------------------------------------------===#
-
-query III
-SELECT test, pass, detail FROM aws_sdk_call_api_tests() WHERE NOT pass;
-----
-
-query I
-SELECT count(*) >= 9 FROM aws_sdk_call_api_tests();
-----
-true
+# The C++ API's direct unit tests live in test/sql/aws_sdk_test_functions.test: the suite
+# table functions exist only in builds with the AWS_SDK_CALL_TEST_FUNCTIONS option ON.
