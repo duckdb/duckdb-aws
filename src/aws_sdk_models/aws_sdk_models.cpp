@@ -349,7 +349,6 @@ AwsShape ParseShape(const string &name, JsonView def) {
 	return shape;
 }
 
-
 //! A pagination config value this cut interprets: a plain member name, no JMESPath.
 bool PlainName(JsonView value, string &out) {
 	if (!value.IsString()) {
@@ -553,9 +552,9 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 	// request bodies are ordered (xs:sequence), and the parsed document itself knows the
 	// order - GetAllObjectsOrdered walks each shape's members in document order, with
 	// member names fully unescaped by the JSON parser (an escaped name is rare but legal).
-	for (const auto &shape_entry :
-	     view.KeyExists("shapes") ? view.GetObject("shapes").GetAllObjectsOrdered()
-	                              : std::vector<std::pair<std::string, aws_json::JsonView>>()) {
+	for (const auto &shape_entry : view.KeyExists("shapes")
+	                                   ? view.GetObject("shapes").GetAllObjectsOrdered()
+	                                   : std::vector<std::pair<std::string, aws_json::JsonView>>()) {
 		auto shapes_it = model->shapes.find(FromAws(shape_entry.first));
 		if (shapes_it == model->shapes.end()) {
 			continue;
@@ -1165,8 +1164,8 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 	} else {
 		// External models are scoped to the DATABASE that supplied them: the path is read
 		// through this database's filesystem, and its content is this database's business.
-		external_cache = ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>(
-		    "aws_sdk_external_models");
+		external_cache =
+		    ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>("aws_sdk_external_models");
 		auto external_key = models_path + ":" + StringUtil::Lower(service);
 		lock_guard<mutex> guard(external_cache->lock);
 		auto it = external_cache->models.find(external_key);

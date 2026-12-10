@@ -500,8 +500,8 @@ struct AwsSdkCallPager::Impl {
 				AwsBodyPhase trait_gate_phase("request.trait_gate");
 				CheckAwsSdkTraitGateForInputs(model, operation, inputs_json.View());
 			}
-			resolved =
-			    ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region, endpoint_override);
+			resolved = ResolveAwsEndpointRules(model, operation, inputs_json.View(), options, effective_region,
+			                                   endpoint_override);
 			endpoint = resolved.from_rules ? resolved.url : ResolveAwsSdkEndpoint(model, options, effective_region);
 		}
 		// ONE budget and clock for the logical page: the retries inside ExecuteAwsSdkCall and

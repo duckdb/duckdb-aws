@@ -52,15 +52,17 @@ foreach(src IN LISTS AWS_SDK_MODELS_EXTENSION_SOURCES_REL)
   list(APPEND EXTENSION_SOURCES src/aws_sdk_models/${src})
 endforeach()
 
-# The fixed test-suite table functions (aws_sdk_call_api_tests, aws_sdk_call_api_probe,
-# aws_xml_tests, aws_sdk_customizations_tests) are a development surface: OFF by default,
-# so release builds ship without them. Test builds (CI, local development) enable them
-# with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON (e.g. make EXT_FLAGS=-DAWS_SDK_CALL_TEST_FUNCTIONS=ON).
+# The fixed test-suite table functions (aws_sdk_call_api_tests,
+# aws_sdk_call_api_probe, aws_xml_tests, aws_sdk_customizations_tests) are a
+# development surface: OFF by default, so release builds ship without them. Test
+# builds (CI, local development) enable them with
+# -DAWS_SDK_CALL_TEST_FUNCTIONS=ON (e.g. make
+# EXT_FLAGS=-DAWS_SDK_CALL_TEST_FUNCTIONS=ON).
 option(AWS_SDK_CALL_TEST_FUNCTIONS
        "Compile and register the aws_sdk_call test-suite table functions" OFF)
 if(AWS_SDK_CALL_TEST_FUNCTIONS)
-  # Directory-scoped on purpose: the aws_sdk_customizations_tests body lives in the
-  # library core, which is created by the include() below.
+  # Directory-scoped on purpose: the aws_sdk_customizations_tests body lives in
+  # the library core, which is created by the include() below.
   add_compile_definitions(DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS=1)
   foreach(src IN LISTS AWS_SDK_MODELS_TEST_FUNCTION_SOURCES_REL)
     list(APPEND EXTENSION_SOURCES src/aws_sdk_models/${src})

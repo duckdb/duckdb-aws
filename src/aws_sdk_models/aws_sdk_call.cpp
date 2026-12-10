@@ -22,7 +22,6 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-
 namespace duckdb {
 
 namespace {

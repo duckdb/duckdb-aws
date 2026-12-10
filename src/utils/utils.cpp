@@ -175,8 +175,8 @@ unique_ptr<SecretEntry> FindAwsSecret(ClientContext &context, const string &secr
 			if (score == NumericLimits<int64_t>::Minimum()) {
 				continue;
 			}
-			bool better = best_matches.empty() || score > best_score ||
-			              (score == best_score && type_rank < best_type_rank);
+			bool better =
+			    best_matches.empty() || score > best_score || (score == best_score && type_rank < best_type_rank);
 			if (better) {
 				best_score = score;
 				best_type_rank = type_rank;
