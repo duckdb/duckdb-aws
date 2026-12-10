@@ -322,10 +322,6 @@ std::string AmzDate(int64_t epoch_seconds) {
 	       pad(secs % 60, 2) + "Z";
 }
 
-PayloadMode PresignPayloadFor(const std::string &service) {
-	return (service == "s3" || service == "s3-object-lambda") ? PayloadMode::UNSIGNED : PayloadMode::HASH_BODY;
-}
-
 SigV4Result SignRequest(const SigV4Request &request, const Credentials &credentials, const SigV4Config &config) {
 	SigV4Result result;
 	HeaderSet headers;
@@ -359,42 +355,6 @@ SigV4Result SignRequest(const SigV4Request &request, const Credentials &credenti
 	if (!credentials.session_token.empty() && !config.sign_security_token) {
 		headers.Set("x-amz-security-token", credentials.session_token);
 	}
-	result.headers = headers.Wire();
-	result.signed_request = true;
-	return result;
-}
-
-SigV4Result PresignRequest(const SigV4Request &request_p, const Credentials &credentials, const SigV4Config &config,
-                           int64_t expires_seconds) {
-	SigV4Result result;
-	HeaderSet headers;
-	for (auto &h : request_p.headers) {
-		headers.Add(h.first, h.second);
-	}
-	if (credentials.Empty()) {
-		result.wire_query = WireQuery(request_p.query);
-		result.headers = headers.Wire();
-		return result;
-	}
-	std::string canonical_headers;
-	Canonicalize(headers, config.unsigned_headers, canonical_headers, result.signed_headers);
-
-	auto query = request_p.query;
-	query.push_back({"X-Amz-Expires", std::to_string(expires_seconds), false});
-	if (!credentials.session_token.empty()) {
-		query.push_back({"X-Amz-Security-Token", credentials.session_token, false});
-	}
-	query.push_back({"X-Amz-Date", config.amz_date, false});
-	query.push_back({"X-Amz-SignedHeaders", result.signed_headers, false});
-	query.push_back({"X-Amz-Algorithm", ALGORITHM, false});
-	query.push_back({"X-Amz-Credential", credentials.access_key_id + "/" + Scope(config), false});
-
-	auto canonical_query = CanonicalQuery(query);
-	auto canonical_request = request_p.method + "\n" + CanonicalPath(request_p.path, config.path_encoding) + "\n" +
-	                         canonical_query + "\n" + canonical_headers + "\n" + result.signed_headers + "\n" +
-	                         PayloadHash(request_p, config);
-	Finish(result, canonical_request, credentials, config);
-	result.wire_query = canonical_query + "&X-Amz-Signature=" + result.signature;
 	result.headers = headers.Wire();
 	result.signed_request = true;
 	return result;

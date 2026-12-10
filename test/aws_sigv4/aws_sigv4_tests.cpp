@@ -269,22 +269,6 @@ void S3DocSuite() {
 		r.headers = {{"Host", "examplebucket.s3.amazonaws.com"}};
 		Check("s3-doc GET list", "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7", sig(r, config));
 	}
-	{
-		SigV4Request r;
-		r.method = "GET";
-		r.path = "/test.txt";
-		r.headers = {{"Host", "examplebucket.s3.amazonaws.com"}};
-		auto presign_config = config;
-		presign_config.payload = PresignPayloadFor("s3");
-		auto result = PresignRequest(r, creds, presign_config, 86400);
-		Check("s3-doc presign signature", "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
-		      result.signature);
-		Check("s3-doc presign query",
-		      "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%"
-		      "2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-"
-		      "Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
-		      result.wire_query);
-	}
 	Check("amz-date", "20130524T000000Z", AmzDate(1369353600));
 	Check("amz-date-leap", "20240229T235959Z", AmzDate(1709251199));
 }

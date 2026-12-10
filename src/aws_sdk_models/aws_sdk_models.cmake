@@ -1,92 +1,35 @@
-# duckdb_aws_sdk_models: the model-driven interpreter as an includable source library.
+# duckdb_aws_sdk_models: the model-driven interpreter as a source library INTERNAL to the
+# aws extension. The extension's CMakeLists.txt includes this file once and calls
 #
-# A consumer (the aws extension itself, or another extension such as aws-glue vendoring this
-# directory) does:
-#
-#     include(<path>/src/aws_sdk_models/aws_sdk_models.cmake)
 #     duckdb_aws_sdk_models_link(<target> SERVICES sts s3 ...)   # or SERVICES all
 #
-# Guarantees:
+# for each of its targets (static and loadable). Structure:
 #
-#  - ONE core target. The first include creates `duckdb_aws_sdk_models` (static: interpreter,
-#    wire protocols, trait gate, endpoint rules, customization overlay, baked-model support);
-#    every later include just links it. So two extensions statically linked into one duckdb
-#    binary share a single copy; in loadable builds each extension's own build tree has its own.
-#  - One OBJECT-equivalent target per service model, `duckdb_aws_model_<service>` (tiny static
-#    libraries from the generated units). A consumer links the core plus the model targets it
-#    names; the union across consumers is linked once, with no configure-order merging and no
-#    global service list.
-#  - The baked lookup table is written ONCE, at the end of configure, from the union of every
-#    consumer's selection (a deferred call at the root directory scope), and compiled into the
+#  - ONE core target, `duckdb_aws_sdk_models` (static: interpreter, wire protocols, trait
+#    gate, endpoint rules, customization overlay, baked-model support).
+#  - One tiny static library per generated service model, `duckdb_aws_model_<service>`;
+#    a target links the core plus the model targets it names.
+#  - The baked lookup table is written ONCE, at the end of configure, from the union of
+#    every selection (a deferred call at the root directory scope), and compiled into the
 #    core target.
-#  - A version pin. The pin is the SHA-256 of this library's manifest and source list, so two
-#    vendored checkouts of identical content are compatible by definition; a second include
-#    whose pin differs is a CONFIGURE-TIME error, never a silent first-wins.
 #
 # What the core pulls in: DuckDB headers (types, HTTPUtil, utf8proc) and ZLIB (the baked
 # model blobs decompress through it) - no aws-sdk-cpp, at the symbol level or the include
-# level. The consumer's extension must provide the seam symbols declared in
+# level. The seam symbols the core expects are declared in
 # src/include/aws_sdk_models_seams.hpp - ResolveAwsRegion, ResolveAwsCredentialsSource and
-# Documented - plus the HTTP transport behind src/include/aws_http_client.hpp. Inside the aws
-# extension those come from src/utils and src/aws_http_client.cpp.
+# Documented - plus the HTTP transport behind src/include/aws_http_client.hpp; inside the
+# aws extension those come from src/utils and src/aws_http_client.cpp.
 
 include_guard(GLOBAL)
 
 set(_AWS_SDK_MODELS_DIR ${CMAKE_CURRENT_LIST_DIR})
 
-# ---- version pin ---------------------------------------------------------------------------
-# The pin must vary with CONTENT, not just with the file lists: a botocore data refresh keeps
-# the same service names, and a code change keeps the same source list, yet either one makes
-# two checkouts incompatible (the second consumer would compile against its own headers and
-# link the first checkout's core - silent ODR skew, the exact failure the pin guards). So the
-# pin digests the manifest, the source lists, every core source and header, and every
-# generated model unit (~15 MB; measured well under a second at configure).
-include(${_AWS_SDK_MODELS_DIR}/sources.cmake)
-# This file digests ITSELF too: two checkouts with identical sources but divergent cmake
-# logic would otherwise compare equal, and the second include would silently redefine
-# duckdb_aws_sdk_models_link for every consumer (cmake functions are last-definition-wins).
-set(_aws_sdk_models_pin_files ${CMAKE_CURRENT_LIST_FILE}
-                              ${_AWS_SDK_MODELS_DIR}/aws_models/baked_manifest.cmake
-                              ${_AWS_SDK_MODELS_DIR}/sources.cmake)
-foreach(src IN LISTS AWS_SDK_MODELS_CORE_SOURCES_REL)
-  list(APPEND _aws_sdk_models_pin_files ${_AWS_SDK_MODELS_DIR}/${src})
-endforeach()
-foreach(hdr IN LISTS AWS_SDK_MODELS_CORE_HEADERS_REL)
-  # Header paths are repo-root-relative (they live in the flat contract directory).
-  list(APPEND _aws_sdk_models_pin_files ${_AWS_SDK_MODELS_DIR}/../../${hdr})
-endforeach()
-file(GLOB _aws_sdk_models_pin_units ${_AWS_SDK_MODELS_DIR}/aws_models/*.cpp)
-list(SORT _aws_sdk_models_pin_units)
-list(APPEND _aws_sdk_models_pin_files ${_aws_sdk_models_pin_units})
-set(_aws_sdk_models_pin_acc "")
-foreach(pin_file IN LISTS _aws_sdk_models_pin_files)
-  file(SHA256 ${pin_file} _aws_sdk_models_pin_one)
-  string(APPEND _aws_sdk_models_pin_acc "${_aws_sdk_models_pin_one}")
-endforeach()
-string(SHA256 AWS_SDK_MODELS_PIN "${_aws_sdk_models_pin_acc}")
-get_property(_aws_sdk_models_seen_pin GLOBAL PROPERTY AWS_SDK_MODELS_PIN_SEEN)
-if(_aws_sdk_models_seen_pin)
-  if(NOT _aws_sdk_models_seen_pin STREQUAL "${AWS_SDK_MODELS_PIN}")
-    message(
-      FATAL_ERROR
-        "aws_sdk_models.cmake included from two DIFFERENT pins in one build tree:\n"
-        "  first:  ${_aws_sdk_models_seen_pin}\n"
-        "  second: ${AWS_SDK_MODELS_PIN} (${_AWS_SDK_MODELS_DIR})\n"
-        "Every consumer in a static build must vendor the SAME aws_sdk_models revision; "
-        "align the submodule pins.")
-  endif()
-else()
-  set_property(GLOBAL PROPERTY AWS_SDK_MODELS_PIN_SEEN "${AWS_SDK_MODELS_PIN}")
-endif()
-
 include(${_AWS_SDK_MODELS_DIR}/aws_models/baked_manifest.cmake)
 include(${_AWS_SDK_MODELS_DIR}/sources.cmake)
 
-# The full service list goes into a GLOBAL property because include_guard(GLOBAL) skips this
-# whole file for a SECOND consumer including the SAME path: that consumer's directory scope
-# never gets AWS_ALL_BAKED_SERVICES, so a variable-based `SERVICES all` silently expanded to
-# the EMPTY list there (zero model targets linked, nothing registered in the union, failures
-# only at runtime as missing-model lookups). The link function reads the property instead.
+# The full service list goes into a GLOBAL property so the link function (and the deferred
+# finalize call, which runs in the root directory scope) can read it regardless of which
+# directory scope they execute in.
 set_property(GLOBAL PROPERTY AWS_SDK_MODELS_ALL_SERVICES "${AWS_ALL_BAKED_SERVICES}")
 
 # ---- the one core target -------------------------------------------------------------------
@@ -96,11 +39,8 @@ if(NOT TARGET duckdb_aws_sdk_models)
     list(APPEND _aws_sdk_models_core_sources ${_AWS_SDK_MODELS_DIR}/${src})
   endforeach()
   add_library(duckdb_aws_sdk_models STATIC ${_aws_sdk_models_core_sources})
-  target_include_directories(
-    duckdb_aws_sdk_models PUBLIC ${_AWS_SDK_MODELS_DIR}/include
-                                 ${_AWS_SDK_MODELS_DIR}/../include)
-  target_compile_definitions(duckdb_aws_sdk_models
-                             PUBLIC DUCKDB_AWS_SDK_MODELS_VERSION="${AWS_SDK_MODELS_PIN}")
+  target_include_directories(duckdb_aws_sdk_models
+                             PUBLIC ${_AWS_SDK_MODELS_DIR}/../include)
   set_property(GLOBAL PROPERTY AWS_SDK_MODELS_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR})
   set_property(GLOBAL PROPERTY AWS_SDK_MODELS_SOURCE_DIR ${_AWS_SDK_MODELS_DIR})
 
@@ -181,16 +121,13 @@ const uint32_t BAKED_AWS_MODEL_COUNT = ${_count};
   cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL _duckdb_aws_sdk_models_finalize)
 endif()
 
-# ---- consumer entry point ------------------------------------------------------------------
+# ---- link entry point ----------------------------------------------------------------------
 # duckdb_aws_sdk_models_link(<target> SERVICES <service...|all>): registers the services in
 # the build-wide union (the lookup table) and links the core plus those model targets.
 function(duckdb_aws_sdk_models_link target)
   cmake_parse_arguments(ARG "" "" "SERVICES" ${ARGN})
   set(_services ${ARG_SERVICES})
   if(_services STREQUAL "all" OR NOT _services)
-    # From the GLOBAL property, not the AWS_ALL_BAKED_SERVICES variable: include_guard
-    # skips the manifest include for a second same-path consumer, whose scope would see
-    # the variable empty (see the property's definition above).
     get_property(_services GLOBAL PROPERTY AWS_SDK_MODELS_ALL_SERVICES)
     if(NOT _services)
       message(FATAL_ERROR "aws_sdk_models: the baked service list is empty - was "

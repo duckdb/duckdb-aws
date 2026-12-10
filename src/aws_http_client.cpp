@@ -485,8 +485,7 @@ static void ReserveForContentLength(const HTTPResponse &response, idx_t max_resp
 
 AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url_p,
                                          const vector<pair<string, string>> &request_headers, const string &body,
-                                         idx_t timeout_seconds, idx_t max_response_bytes,
-                                         optional_ptr<AwsHttpBodySink> body_sink) {
+                                         idx_t timeout_seconds, idx_t max_response_bytes) {
 	// Transport failures (DNS, connect, TLS, a stopped transfer) come back as INVALID
 	// responses because every request runs with try_request - those are what request_made
 	// = false (and the caller's retry loop) is for. Any exception that still escapes here
@@ -555,13 +554,11 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		AwsBodyPhase transport_phase("transport");
 		case_insensitive_map_t<string> seen_headers;
 
-		bool sink_active = false; // the current attempt streams its (2xx) body into body_sink
 		if (method == "GET") {
 			// The response callback runs before any body bytes, so status and headers survive
 			// an early stop of the transfer (the client reports an aborted receive as an
 			// error, not as this response).
 			bool body_overflow = false;
-			bool sink_overflow = false;
 			int32_t seen_status = 0;
 			GetRequestInfo info(
 			    url, headers, params,
@@ -569,12 +566,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 				    // Reset per attempt: a retry replays the body from the start.
 				    response_body.clear();
 				    seen_status = static_cast<int32_t>(server_response.status);
-				    sink_active = body_sink && seen_status >= 200 && seen_status < 300;
-				    if (sink_active) {
-					    body_sink->written = 0;
-				    } else {
-					    ReserveForContentLength(server_response, max_response_bytes, response_body);
-				    }
+				    ReserveForContentLength(server_response, max_response_bytes, response_body);
 				    for (const auto &header : server_response.headers) {
 					    // A repeated response header is one ", "-joined value - the view
 					    // urllib3 gives botocore, which the error-code parity relies on.
@@ -584,17 +576,6 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 				    return true;
 			    },
 			    [&](const_data_ptr_t data, idx_t len) {
-				    if (sink_active) {
-					    if (body_sink->written + len > body_sink->capacity) {
-						    // The server sent more bytes than the caller's buffer holds (more
-						    // than the Range asked for): stop and fail the request.
-						    sink_overflow = true;
-						    return false;
-					    }
-					    memcpy(body_sink->dest + body_sink->written, data, len);
-					    body_sink->written += len;
-					    return true;
-				    }
 				    if (max_response_bytes > 0 && response_body.size() + len > max_response_bytes) {
 					    // Over the caller's bound: stop the transfer instead of buffering
 					    // the rest of an arbitrarily large body.
@@ -612,22 +593,10 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 				response = session.Request(info);
 			} catch (std::exception &) {
 				// A deliberately stopped transfer may surface as a client error; it is not one.
-				if (!body_overflow && !sink_overflow) {
+				if (!body_overflow) {
 					throw;
 				}
 				response.reset();
-			}
-			if (sink_overflow) {
-				// Deterministic: the server answers the Range request with more bytes than it
-				// asks for, so a retry re-downloads the same oversized body. request_made stays
-				// true to make the caller's retry loop treat the failure as terminal.
-				result.request_made = true;
-				result.status = seen_status;
-				result.error =
-				    StringUtil::Format("the response body exceeds the caller's %llu-byte buffer (the server sent more "
-				                       "than the requested range)",
-				                       body_sink->capacity);
-				return result;
 			}
 			if (body_overflow) {
 				result.request_made = true;
@@ -669,7 +638,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			result.error = response->GetError();
 			return result;
 		}
-		if (!sink_active && response_body.empty()) {
+		if (response_body.empty()) {
 			response_body = std::move(response->body);
 		}
 		{
@@ -686,7 +655,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			// that decoded the body would otherwise be misreported as died-mid-body.
 			bool has_content_encoding =
 			    response->HasHeader("content-encoding") || seen_headers.count("content-encoding");
-			auto received = sink_active ? body_sink->written : response_body.size();
+			auto received = response_body.size();
 			if (AwsResponseBodyTruncated(method, static_cast<int32_t>(response->status), content_length,
 			                             has_content_encoding, received, expected)) {
 				// request_made stays false: the retry loop treats a mid-body death like any
@@ -704,15 +673,8 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			// botocore, which the error-code parity relies on.
 			result.headers[header.first] = StringUtil::Join(response->headers.GetHeaderValues(header.first), ", ");
 		}
-		if (sink_active) {
-			// The body went straight into the caller's buffer: the one necessary write.
-			result.body_in_sink = true;
-			result.sink_bytes = body_sink->written;
-			AwsBodyStats::Copy("response.receive", body_sink->written);
-		} else {
-			AwsBodyStats::Copy("response.receive", response_body.size());
-			result.body = std::move(response_body);
-		}
+		AwsBodyStats::Copy("response.receive", response_body.size());
+		result.body = std::move(response_body);
 	}
 	return result;
 }

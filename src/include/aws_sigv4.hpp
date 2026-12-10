@@ -107,11 +107,10 @@ struct SigV4Result {
 	std::string canonical_request;
 	std::string string_to_sign;
 	std::string signature;
-	//! Header signing: the Authorization header value. Empty for presign.
+	//! Header signing: the Authorization header value.
 	std::string authorization;
 	std::string signed_headers;
-	//! The query string to send, without '?': canonical order, as aws-sdk-cpp sends it
-	//! (presign: including the X-Amz-* parameters and the trailing X-Amz-Signature).
+	//! The query string to send, without '?': canonical order, as aws-sdk-cpp sends it.
 	std::string wire_query;
 	//! Every header of the request as it must be sent: the input headers plus the ones
 	//! signing adds (x-amz-date, x-amz-content-sha256, x-amz-security-token, authorization),
@@ -123,16 +122,6 @@ struct SigV4Result {
 
 //! Sign with an Authorization header.
 SigV4Result SignRequest(const SigV4Request &request, const Credentials &credentials, const SigV4Config &config);
-
-//! Presign: signature and credentials go into the query string, valid for `expires_seconds`.
-//! `config.payload` is honoured as given; S3 presigned URLs use UNSIGNED (see
-//! PresignPayloadFor()), everything else the empty-body hash.
-SigV4Result PresignRequest(const SigV4Request &request, const Credentials &credentials, const SigV4Config &config,
-                           int64_t expires_seconds);
-
-//! The payload mode a presigned URL of `service` uses: UNSIGNED for s3 / s3-object-lambda,
-//! the empty-body hash otherwise (what the SigV4 specification and RDS/Redshift expect).
-PayloadMode PresignPayloadFor(const std::string &service);
 
 //! YYYYMMDD'T'HHMMSS'Z' for a Unix time in seconds.
 std::string AmzDate(int64_t epoch_seconds);
