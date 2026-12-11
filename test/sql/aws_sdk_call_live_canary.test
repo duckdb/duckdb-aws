@@ -1,0 +1,64 @@
+# name: test/sql/aws_sdk_call_live_canary.test
+# description: One real AWS call per wire protocol: query (sts),
+# group: [sql]
+
+#              json (dynamodb), ec2 (describe-regions), smithy-rpc-v2-cbor
+#              (cloudwatchomni) and rest-json (s3tables), pagination on where modelled.
+#              Needs live credentials plus a botocore data checkout for the non-baked
+#              services. rest-xml's live leg is the s3 live tests.
+
+require-env S3TABLES_TEST_AVAILABLE 1
+
+require-env AWS_S3TABLES_REGION
+
+require-env S3TABLES_AWS_CREDENTIAL_CHAIN
+
+require-env AWS_SDK_CALL_MODELS_PATH
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET canary_secret (
+    TYPE aws,
+    PROVIDER credential_chain,
+    CHAIN '{S3TABLES_AWS_CREDENTIAL_CHAIN}',
+    REGION '{AWS_S3TABLES_REGION}'
+);
+
+statement ok
+SET GLOBAL aws_sdk_models_path='{AWS_SDK_CALL_MODELS_PATH}';
+
+# query protocol: sts get-caller-identity.
+query II
+SELECT call_status.ok, Account IS NOT NULL
+FROM aws_sdk_call('sts get-caller-identity');
+----
+true	true
+
+# json protocol: dynamodb list-tables (paginated; an empty account is zero rows, still ok).
+statement ok
+FROM aws_sdk_call('dynamodb list-tables');
+
+# ec2 protocol: describe-regions.
+query II
+SELECT call_status.ok, len(Regions) > 10
+FROM aws_sdk_call('ec2 describe-regions');
+----
+true	true
+
+# smithy-rpc-v2-cbor: cloudwatchomni is a cbor-only service with an input-less listing.
+statement ok
+FROM aws_sdk_call('cloudwatchomni list-anomalies', options := {paginate: false});
+
+# rest-json, VARIANT mode, pagination on.
+statement ok
+FROM aws_sdk_call('s3tables list-table-buckets', output_format := 'variant');

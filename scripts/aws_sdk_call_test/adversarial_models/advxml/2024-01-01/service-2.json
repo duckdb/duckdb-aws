@@ -1,0 +1,40 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "advxml",
+  "protocol": "rest-xml",
+  "protocols": [
+   "rest-xml"
+  ],
+  "serviceFullName": "Adversarial rest-xml test service for aws_sdk_call",
+  "serviceId": "AdvXml",
+  "signatureVersion": "v4",
+  "uid": "advxml-2024-01-01"
+ },
+ "operations": {
+  "GetXmlThing": {
+   "name": "GetXmlThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/xml-things"
+   },
+   "output": {
+    "shape": "XmlThingResponse"
+   }
+  }
+ },
+ "shapes": {
+  "String": {
+   "type": "string"
+  },
+  "XmlThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  }
+ }
+}

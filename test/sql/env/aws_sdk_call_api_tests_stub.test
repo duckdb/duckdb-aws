@@ -1,0 +1,39 @@
+# name: test/sql/env/aws_sdk_call_api_tests_stub.test
+# description: aws_sdk_call_api_tests() against the local stub server — the C++ API's
+# group: [env]
+
+#              execute/pagination/retry cases. The suite table function exists only in
+#              builds configured with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON, so this file is
+#              gated on the environment variable the test-enabled builds export.
+
+require-env DUCKDB_AWS_TEST_FUNCTIONS
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call_api_tests is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+query III
+SELECT test, pass, detail FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}') WHERE NOT pass;
+----
+
+query I
+SELECT count(*) >= 13 FROM aws_sdk_call_api_tests(endpoint := '{AWS_SDK_CALL_STUB_ENDPOINT}');
+----
+true

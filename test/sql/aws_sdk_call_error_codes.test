@@ -1,0 +1,114 @@
+# name: test/sql/aws_sdk_call_error_codes.test
+# description: call_status.code derivation mirrors botocore per protocol — offline.
+# group: [sql]
+
+#              botocore derives the error code differently per protocol (parsers.py):
+#                json      BaseJSONParser._do_error_parse: body __type else str(status);
+#                          ':' split (left) then '#' rsplit (right); x-amzn-query-error
+#                          ("Code;Type", exactly two parts) replaces it. The x-amzn-errortype
+#                          header and body code/Code are NOT consulted.
+#                rest-json the json result, then _inject_error_code overrides: header
+#                          x-amzn-errortype first, else body code/Code.
+#                rest-xml  the XML body only; a non-XML body falls back to str(status) +
+#                          the reason phrase. JSON bodies and headers are never mined.
+#              Every expected value below was produced by botocore 1.44.17 itself from the
+#              same (status, headers, body) triple.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+# rest-xml: a JSON error body is not XML, so botocore reports the raw status string and
+# the reason phrase — never a code mined out of the JSON (the emulator's UnknownService).
+query I
+SELECT aws_sdk_parse_response('s3control get-access-point-scope', 404, '{}',
+    '{"__type":"UnknownService","message":"no emulated service"}', false);
+----
+{"error_code":"404","error_message":"Not Found"}
+
+# rest-json: without an x-amzn-errortype header, a body code/Code overrides __type.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400, '{}',
+    '{"__type":"A","code":"B","message":"m"}', false);
+----
+{"error_code":"B","error_message":"m"}
+
+# rest-json: the x-amzn-errortype header wins over everything in the body.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400,
+    '{"x-amzn-errortype": "HeaderCode"}', '{"__type":"BodyType","message":"m"}', false);
+----
+{"error_code":"HeaderCode","error_message":"m"}
+
+# rest-json: a repeated x-amzn-errortype header arrives ", "-joined (urllib3's view, which
+# is what botocore parses) and passes through untouched - the emulator really sends it
+# twice and botocore reports the joined string.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 401,
+    '{"x-amzn-errortype": "UnauthorizedException, UnauthorizedException"}',
+    '{"__type":"UnauthorizedException","message":"m"}', false);
+----
+{"error_code":"UnauthorizedException, UnauthorizedException","error_message":"m"}
+
+# Sanitization is ':' split (keep left) THEN '#' rsplit (keep right), botocore's order.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400, '{}',
+    '{"__type":"A:B#C","message":"m"}', false);
+----
+{"error_code":"A","error_message":"m"}
+
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400,
+    '{"x-amzn-errortype": "ns#RealCode:stuff"}', '{"message":"m"}', false);
+----
+{"error_code":"RealCode","error_message":"m"}
+
+# json protocol: the x-amzn-errortype header is NOT consulted; __type decides.
+query I
+SELECT aws_sdk_parse_response('dynamodb get-item', 400,
+    '{"x-amzn-errortype": "HeaderCode"}', '{"__type":"BodyCode","message":"m"}', false);
+----
+{"error_code":"BodyCode","error_message":"m"}
+
+# json protocol: a body code/Code is NOT consulted either; without __type the code is the
+# raw status string.
+query I
+SELECT aws_sdk_parse_response('dynamodb get-item', 400, '{}',
+    '{"code":"OnlyBodyCode","message":"m"}', false);
+----
+{"error_code":"400","error_message":"m"}
+
+# x-amzn-query-error replaces the code only when it is exactly "Code;Type" with a
+# non-empty code; a malformed value is ignored.
+query I
+SELECT aws_sdk_parse_response('dynamodb get-item', 400,
+    '{"x-amzn-query-error": "CustomCode;Sender"}', '{"__type":"Orig","message":"m"}', false);
+----
+{"error_code":"CustomCode","error_message":"m"}
+
+query I
+SELECT aws_sdk_parse_response('dynamodb get-item', 400,
+    '{"x-amzn-query-error": "CustomCodeOnly"}', '{"__type":"Orig","message":"m"}', false);
+----
+{"error_code":"Orig","error_message":"m"}
+
+# rest-json + both headers: _inject_error_code overrides the query-compatible code.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400,
+    '{"x-amzn-query-error": "QC;Sender", "x-amzn-errortype": "ET"}',
+    '{"__type":"T","message":"m"}', false);
+----
+{"error_code":"ET","error_message":"m"}
+
+# The message comes from message/Message only - botocore never reads errorMessage.
+query I
+SELECT aws_sdk_parse_response('license-manager-user-subscriptions associate-user', 400, '{}',
+    '{"__type":"A","errorMessage":"em"}', false);
+----
+{"error_code":"A","error_message":""}

@@ -1,0 +1,81 @@
+[
+  {
+    "description": "Sparse containers keep their nulls, dense maps drop them (rest-json)",
+    "metadata": {
+      "protocol": "rest-json",
+      "protocols": ["rest-json"],
+      "apiVersion": "2024-01-01"
+    },
+    "shapes": {
+      "SparseResponse": {
+        "type": "structure",
+        "members": {
+          "items": {"shape": "SparseStringList"},
+          "labels": {"shape": "SparseStringMap"},
+          "dense": {"shape": "DenseStringMap"}
+        }
+      },
+      "SparseStringList": {
+        "type": "list",
+        "member": {"shape": "String"},
+        "sparse": true
+      },
+      "SparseStringMap": {
+        "type": "map",
+        "key": {"shape": "String"},
+        "value": {"shape": "String"},
+        "sparse": true
+      },
+      "DenseStringMap": {
+        "type": "map",
+        "key": {"shape": "String"},
+        "value": {"shape": "String"}
+      },
+      "String": {"type": "string"}
+    },
+    "cases": [
+      {
+        "id": "RestJsonSparseListDeserializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "GET", "requestUri": "/sparse"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "A sparse list's wire nulls survive into the parsed output",
+        "result": {"items": ["a", null, "b"]},
+        "response": {
+          "status_code": 200,
+          "body": "{\"items\":[\"a\",null,\"b\"]}"
+        }
+      },
+      {
+        "id": "RestJsonSparseMapDeserializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "GET", "requestUri": "/sparse"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "A sparse map's wire nulls survive into the parsed output",
+        "result": {"labels": {"x": null, "y": "v"}},
+        "response": {
+          "status_code": 200,
+          "body": "{\"labels\":{\"x\":null,\"y\":\"v\"}}"
+        }
+      },
+      {
+        "id": "RestJsonDenseMapDropsNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "GET", "requestUri": "/sparse"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "Clients skip a null value in a dense map",
+        "result": {"dense": {"y": "v"}},
+        "response": {
+          "status_code": 200,
+          "body": "{\"dense\":{\"x\":null,\"y\":\"v\"}}"
+        }
+      }
+    ]
+  }
+]

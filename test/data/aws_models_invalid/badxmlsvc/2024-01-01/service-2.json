@@ -1,0 +1,43 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "badxmlsvc",
+  "protocol": "rest-xml",
+  "protocols": [
+   "rest-xml"
+  ],
+  "serviceFullName": "Hostile rest-xml model fixtures for aws_sdk_call (deliberately broken shapes)",
+  "serviceId": "BadXmlSvc",
+  "signatureVersion": "v4",
+  "uid": "badxmlsvc-2024-01-01"
+ },
+ "operations": {
+  "GetBadPayloadThing": {
+   "name": "GetBadPayloadThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/payload-thing"
+   },
+   "output": {
+    "shape": "BadPayloadResponse"
+   }
+  }
+ },
+ "shapes": {
+  "BadPayloadResponse": {
+   "type": "structure",
+   "members": {
+    "etag": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "ETag"
+    }
+   },
+   "payload": "data"
+  },
+  "String": {
+   "type": "string"
+  }
+ }
+}

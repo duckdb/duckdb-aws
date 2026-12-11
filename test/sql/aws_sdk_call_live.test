@@ -1,0 +1,71 @@
+# name: test/sql/aws_sdk_call_live.test
+# description: aws_sdk_call against real AWS — the same environment the s3tables live tests
+# group: [sql]
+
+#              use. Exercises auto-pagination, VARIANT output and modelled error rows live.
+
+require-env S3TABLES_TEST_AVAILABLE 1
+
+require-env AWS_S3TABLES_REGION
+
+require-env AWS_S3TABLES_TABLE_BUCKET_ARN
+
+require-env S3TABLES_AWS_CREDENTIAL_CHAIN
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET live_secret (
+    TYPE aws,
+    PROVIDER credential_chain,
+    CHAIN '{S3TABLES_AWS_CREDENTIAL_CHAIN}',
+    REGION '{AWS_S3TABLES_REGION}'
+);
+
+# Auto-pagination: a page size of 1 must still return every bucket.
+query I
+SELECT (SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1}))
+     = (SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets'));
+----
+true
+
+# paginate := false returns exactly one raw page.
+query I
+SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
+                                  inputs := {maxBuckets: 1}, options := {paginate: false});
+----
+1
+
+# output_format := 'variant': call_status | output, with the response under output.
+query II
+SELECT call_status.ok, output.arn IS NOT NULL
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: '{AWS_S3TABLES_TABLE_BUCKET_ARN}'},
+                  output_format := 'variant');
+----
+true	true
+
+# A missing bucket (the test bucket name with a suffix, so same account/region) is a ROW with the modelled error, output columns NULL — not an exception.
+query IIII
+SELECT call_status.ok, call_status.code, call_status.request_id IS NOT NULL, name IS NULL
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: '{AWS_S3TABLES_TABLE_BUCKET_ARN}-duckdb-nonexistent'});
+----
+false	NotFoundException	true	true
+
+# on_error := 'raise' turns it back into an exception.
+statement error
+FROM aws_sdk_call('s3tables get-table-bucket',
+                  inputs := {tableBucketARN: '{AWS_S3TABLES_TABLE_BUCKET_ARN}-duckdb-nonexistent'},
+                  options := {on_error: 'raise'});
+----
+NotFoundException

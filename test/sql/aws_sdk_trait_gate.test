@@ -1,0 +1,441 @@
+# name: test/sql/aws_sdk_trait_gate.test
+# description: The aws_sdk_call trait gate: operations whose C2J model carries traits the
+# group: [sql]
+
+#              interpreter does not implement are refused at BIND time with a
+#              NotImplementedException naming the trait - never serialized best-effort.
+#              The implemented set is a single table (src/aws_sdk_trait_gate.cpp); this
+#              test pins its exact contents so it only ever changes deliberately, together
+#              with the code that implements the trait.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+# This test is offline by construction; never skip on an HTTP-looking error message.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials for the dry_run cases; nothing is sent.
+statement ok
+CREATE SECRET gate_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE', SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', REGION 'us-east-1');
+
+#===----------------------------------------------------------------------===#
+# The implemented-trait table, pinned verbatim
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT trait FROM aws_sdk_implemented_traits() ORDER BY trait;
+----
+in:member:flattened
+in:member:hostLabel
+in:member:idempotencyToken
+in:member:streaming
+in:member:timestampFormat:iso8601
+in:member:timestampFormat:rfc822
+in:member:timestampFormat:unixTimestamp
+in:shape:requiresLength
+in:shape:streaming
+in:shape:timestampFormat:iso8601
+in:shape:timestampFormat:rfc822
+in:shape:timestampFormat:unixTimestamp
+member:box
+member:contextParam
+member:deprecated
+member:deprecatedMessage
+member:deprecatedSince
+member:location:header
+member:location:headers
+member:location:querystring
+member:location:uri
+member:locationName
+member:queryName
+member:xmlAttribute
+member:xmlNamespace
+op:auth:smithy.api#noAuth
+op:authtype:none
+op:authtype:v4-unsigned-body
+op:deprecated
+op:deprecatedMessage
+op:deprecatedSince
+op:endpoint.hostPrefix
+op:endpointdiscovery
+op:endpointoperation
+op:http.method:DELETE
+op:http.method:GET
+op:http.method:HEAD
+op:http.method:POST
+op:http.method:PUT
+op:httpChecksum.requestAlgorithmMember
+op:httpChecksum.requestChecksumRequired
+op:httpChecksum.requestValidationModeMember
+op:httpChecksum.responseAlgorithms
+op:httpChecksumRequired
+op:idempotent
+op:operationContextParams
+op:readonly
+op:requestcompression
+op:staticContextParams
+op:unsignedPayload
+out:member:eventheader
+out:member:eventpayload
+out:member:flattened
+out:member:location:statusCode
+out:member:streaming
+out:member:timestampFormat:iso8601
+out:member:timestampFormat:rfc822
+out:shape:event
+out:shape:eventstream
+out:shape:streaming
+out:shape:timestampFormat:iso8601
+out:shape:timestampFormat:rfc822
+shape:box
+shape:deprecated
+shape:deprecatedMessage
+shape:deprecatedSince
+shape:document
+shape:enum
+shape:error
+shape:exception
+shape:fault
+shape:flattened
+shape:locationName
+shape:max
+shape:min
+shape:pattern
+shape:retryable
+shape:sensitive
+shape:synthetic
+shape:union
+shape:wrapper
+shape:xmlNamespace
+shape:xmlOrder
+
+#===----------------------------------------------------------------------===#
+# Gated traits refuse at bind, dry_run included (dry_run is NOT a bypass).
+#
+# The INPUT half of the gate is scoped to the members a call actually passes: an absent
+# member has no wire effect (no serializer emits a header, query parameter, uri label or
+# body node for a member the canonical input tree does not contain), so its traits cannot
+# make the request non-conformant. Operation-level traits and the whole OUTPUT tree gate
+# unconditionally - responses arrive whole, the caller does not choose their members.
+#===----------------------------------------------------------------------===#
+
+# A REQUEST event stream (a bidirectional operation) stays refused once the stream member
+# is passed - the transport cannot stream frames out.
+statement error
+FROM aws_sdk_call('testsvc put-thing-stream',
+                  inputs := {events: {thing: {name: 'x'}}},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation PutThingStream uses model traits 'in:shape:event', 'in:shape:eventstream' which aws_sdk_call does not implement yet
+
+# Without the stream member the same operation serializes: nothing stream-shaped can
+# reach the wire (testsvc models `events` as optional; real bidirectional operations
+# require their stream member, so they cannot dodge the gate this way).
+query I
+SELECT call_request.body FROM aws_sdk_call('testsvc put-thing-stream',
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+{}
+
+# A RESPONSE event stream passes the gate; columns mode refuses before anything is sent
+# and points to the table form's variant mode (one row per decoded event - exercised
+# against the stub server in test/sql/env/aws_sdk_call_stub.test).
+statement error
+FROM aws_sdk_call('testsvc stream-things',
+                  options := {models_path: 'test/data/aws_models'});
+----
+is an event stream; use the table form
+
+# The scalar form is refused the same way: it returns one value, which would collapse the
+# stream to its first frame and drop exception frames.
+statement error
+SELECT aws_sdk_call('testsvc stream-things', options := {models_path: 'test/data/aws_models'});
+----
+is an event stream; use the table form
+
+# operationContextParams (endpoint parameters bound through JMESPath expressions over the
+# input, botocore's jmespath.search) is implemented: dynamodb's operations feed the table
+# names - or table ARNs - into the ruleset's ResourceArn/ResourceArnList, so a table ARN
+# routes to the owning account's endpoint (AccountIdEndpointMode 'preferred', botocore's
+# default). Before, the trait was refused here (and before THAT it was accepted
+# with the parameter silently unset - the wrong endpoint, no error).
+# keys(RequestItems):
+query I
+SELECT call_request.url
+FROM aws_sdk_call('dynamodb batch-get-item',
+                  inputs := {RequestItems: MAP {'arn:aws:dynamodb:us-east-1:222222222222:table/t':
+                                                {Keys: [MAP {'pk': {S: 'x'}}]}}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://222222222222.ddb.us-east-1.amazonaws.com
+
+# A plain table name is no ARN: the regional endpoint, as before.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('dynamodb batch-write-item',
+                  inputs := {RequestItems: MAP {'t': [{PutRequest: {Item: MAP {'pk': {S: 'x'}}}}]}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://dynamodb.us-east-1.amazonaws.com
+
+# A projection: TransactItems[*].Get.TableName.
+query I
+SELECT call_request.url
+FROM aws_sdk_call('dynamodb transact-get-items',
+                  inputs := {TransactItems: [{Get: {TableName: 'arn:aws:dynamodb:us-east-1:333333333333:table/a',
+                                                    "Key": MAP {'pk': {S: 'x'}}}}]},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://333333333333.ddb.us-east-1.amazonaws.com
+
+# A projected multiselect list, flattened:
+# TransactItems[*].[ConditionCheck.TableName, Put.TableName, Delete.TableName, Update.TableName][].
+query I
+SELECT call_request.url
+FROM aws_sdk_call('dynamodb transact-write-items',
+                  inputs := {TransactItems: [{Put: {TableName: 'arn:aws:dynamodb:us-east-1:444444444444:table/b',
+                                                    Item: MAP {'pk': {S: 'x'}}}}]},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://444444444444.ddb.us-east-1.amazonaws.com
+
+# A field path: TableCreationParameters.TableName (import-table).
+query I
+SELECT call_request.url
+FROM aws_sdk_call('dynamodb import-table',
+                  inputs := {S3BucketSource: {S3Bucket: 'b'}, InputFormat: 'CSV',
+                             TableCreationParameters: {TableName: 'arn:aws:dynamodb:us-east-1:555555555555:table/c',
+                                                       AttributeDefinitions: [{AttributeName: 'pk', AttributeType: 'S'}],
+                                                       KeySchema: [{AttributeName: 'pk', KeyType: 'HASH'}],
+                                                       BillingMode: 'PAY_PER_REQUEST'}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+https://555555555555.ddb.us-east-1.amazonaws.com
+
+# requestcompression is implemented (cloudwatch put-metric-data gzips bodies of at least
+# request_min_compression_size_bytes, default 10240; the full matrix is
+# scripts/aws_sdk_call_test/request_compression_test.py). A small body is sent as is:
+query I
+SELECT call_request.headers['content-encoding'] IS NULL
+FROM aws_sdk_call('cloudwatch put-metric-data',
+                  inputs := {Namespace: 'n', MetricData: [{MetricName: 'm', "Value": 1.0}]},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+true
+
+query I
+SELECT call_request.headers['content-encoding']
+FROM aws_sdk_call('cloudwatch put-metric-data',
+                  inputs := {Namespace: 'n', MetricData: [{MetricName: 'm', "Value": 1.0}]},
+                  options := {dry_run: true, region: 'us-east-1', request_min_compression_size_bytes: 0});
+----
+gzip
+
+statement error
+FROM aws_sdk_call('cloudwatch put-metric-data', inputs := {Namespace: 'n', MetricData: []},
+                  options := {dry_run: true, region: 'us-east-1', request_min_compression_size_bytes: 1048577});
+----
+request_min_compression_size_bytes must be between 0 and 1048576
+
+#===----------------------------------------------------------------------===#
+# The input-scoped gate, per member location (testsvc GatedMemberThing carries an
+# unimplemented trait on an optional header member, an optional querystring member, the
+# target shape of an optional body member, and the target shape of a member nested inside
+# list elements). Absent, each serializes nothing - the pinned request proves no header,
+# no query parameter and no body node exists for them; present, each refuses. A uri-label
+# member cannot be omitted: template expansion fails loudly before anything is signed.
+#===----------------------------------------------------------------------===#
+
+# None of the gated members passed: the request carries only what was given.
+query II
+SELECT call_request.url, call_request.body
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+https://testsvc.example.com/gated-member-things	{"name":"x"}
+
+query I
+SELECT count(*) FROM (
+    SELECT unnest(map_keys(call_request.headers)) AS h
+    FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
+                      options := {models_path: 'test/data/aws_models', dry_run: true,
+                                  endpoint: 'https://testsvc.example.com'})
+) WHERE h ILIKE '%gated%';
+----
+0
+
+# A gated header member passed -> refused before anything is built.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedHeader: 'v'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
+
+# A gated querystring member passed -> refused.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedQuery: 'v'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
+
+# A body member whose TARGET SHAPE carries the unimplemented trait -> refused when passed.
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedBody: {"inner": 'v'}},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
+
+# The scoping recurses into LIST elements: an element without the trait-carrying member
+# serializes; an element with it refuses (the lifecycle-rule-without-tags class).
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc gated-member-thing', inputs := {rules: [{status: 'Enabled'}]},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"rules":[{"status":"Enabled"}]}
+
+statement error
+FROM aws_sdk_call('testsvc gated-member-thing',
+                  inputs := {rules: [{status: 'Enabled'}, {status: 'Enabled', deep: {"inner": 'v'}}]},
+                  options := {models_path: 'test/data/aws_models', dry_run: true});
+----
+operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
+
+#===----------------------------------------------------------------------===#
+# Implemented traits, pinned behavior
+#===----------------------------------------------------------------------===#
+
+# endpoint.hostPrefix: the prefix lands in front of the endpoint host (and is covered by
+# the signature via the Host header).
+query I
+SELECT call_request.url
+FROM aws_sdk_call('testsvc host-prefix-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+https://data-testsvc.example.com/host-prefix-thing
+
+# idempotencyToken: auto-filled when absent; deterministic under dry_run, and an explicit
+# value is passed through untouched. The injected token lands after the caller's members,
+# exactly where botocore's inject-idempotency handler appends it to the params dict.
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"name":"x","clientToken":"00000000-0000-4000-8000-000000000000"}
+
+query I
+SELECT call_request.body
+FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x', clientToken: 'my-token'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+{"name":"x","clientToken":"my-token"}
+
+# jsonvalue headers carry base64 of the JSON text ('"x1"' -> IngxIg==).
+query I
+SELECT call_request.headers['x-test-meta']
+FROM aws_sdk_call('testsvc json-value-thing', inputs := {meta: 'x1'},
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.example.com'});
+----
+IngxIg==
+
+# xmlAttribute + shape xmlNamespace (S3 Grantee): the member rides as an attribute named
+# by its locationName (xsi:type) on the element, which declares the shape's xmlns:xsi; it
+# must never appear as a child element. The exact bytes are byte-compared against
+# botocore's serializer by scripts/aws_sdk_call_conformance/run_restxml_oracle.py; this
+# pins the shape of the output so a regression fails offline too.
+query I
+SELECT call_request.body
+FROM aws_sdk_call('s3 put-bucket-acl',
+                  inputs := {Bucket: 'examplebucket',
+                             AccessControlPolicy: {Grants: [{Grantee: {ID: 'id1', Type: 'CanonicalUser'},
+                                                             Permission: 'READ'}]}},
+                  options := {dry_run: true, region: 'us-east-1'});
+----
+<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><ID>id1</ID></Grantee><Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>
+
+# The reader surfaces attributes to the model-driven parser: Grantee.Type fills from
+# xsi:type, and the attribute does not leak into child members.
+query I
+SELECT aws_sdk_parse_response('s3 get-bucket-acl', 200, '{}',
+    '<AccessControlPolicy><Owner><ID>owner1</ID></Owner><AccessControlList><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee><Permission>WRITE</Permission></Grant></AccessControlList></AccessControlPolicy>',
+    false)::VARCHAR;
+----
+{"output":{"Grants":[{"Grantee":{"Type":"Group","URI":"http://acs.amazonaws.com/groups/global/AllUsers"},"Permission":"WRITE"}],"Owner":{"ID":"owner1"}}}
+
+#===----------------------------------------------------------------------===#
+# Non-gated operations of the same service still bind and dry_run fine
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.url
+FROM aws_sdk_call('testsvc get-union-thing',
+                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                              endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
+----
+https://testsvc.us-east-1.amazonaws.com/union-thing
+
+#===----------------------------------------------------------------------===#
+# Representative operations of the re-pointed typed functions pass the gate: binding
+# (DESCRIBE never sends anything) is where the gate runs.
+#===----------------------------------------------------------------------===#
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3tables list-table-buckets'));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('redshift-serverless get-credentials', inputs := {workgroupName: 'w'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-tagging',
+    inputs := {Bucket: 'b', Tagging: {TagSet: [{Key: 'k', Value: 'v'}]}}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 delete-objects', inputs := {Bucket: 'b', Delete: {Objects: [{Key: 'a'}]}}));
+
+# Member-level flattened (LifecycleRuleAndOperator.Tags = {shape: TagSet, flattened: true,
+# locationName: Tag}) passes the gate since in:/out:member:flattened are implemented.
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-bucket-lifecycle-configuration', inputs := {Bucket: 'b'}));
+
+# Request-side streaming blob members pass the gate as BOUNDED blobs (the body is sent
+# whole with a plain SigV4 payload hash; no aws-chunked framing).
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 put-object', inputs := {Bucket: 'b', Key: 'k'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('glacier upload-archive', inputs := {accountId: '-', vaultName: 'v'}));
+
+# Response-side streaming blobs pass the gate as bounded blobs too (buffered whole up to
+# options.max_body_size, a BLOB column).
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 get-object-torrent', inputs := {Bucket: 'b', Key: 'k'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('mediastore-data get-object', inputs := {Path: 'p'}));
+
+# s3 get-object also carries httpChecksum.requestValidationModeMember (ChecksumMode
+# response validation), implemented too - the full motivating set now binds.
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'b', Key: 'k'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('cloudformation create-stack', inputs := {StackName: 's'}));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('redshift describe-clusters'));
+
+statement ok
+FROM (DESCRIBE FROM aws_sdk_call('rds describe-db-instances'));

@@ -1,0 +1,207 @@
+{
+  "comment": [
+    "The botocore-parity customization overlay for aws_sdk_call: client behavior botocore",
+    "keeps OUTSIDE the service models (handlers.py BUILTIN_HANDLERS and friends), expressed",
+    "as data we own. scripts/pack_aws_models.py --customizations validates every",
+    "service/operation/shape/member named here against the botocore models and bakes this",
+    "file into src/aws_sdk_models/aws_models/aws_baked_customizations.cpp; the interpreter",
+    "(src/aws_sdk_customizations.cpp) implements one small interpreter per rule `kind` and",
+    "applies matching rules on the request side and the response side. A rule whose `kind`",
+    "this build does not implement GATES every operation it matches (a `customization:<kind>`",
+    "token through the trait gate), exactly like an unimplemented model trait - new rules",
+    "are safe to add before their interpreter exists. aws_sdk_customizations() lists the",
+    "rules; test/sql/aws_sdk_customizations.test pins them verbatim;",
+    "docs/aws_sdk_call_customizations.md is the audit of every botocore handler against",
+    "this file and carries the bump-diff recipe."
+  ],
+
+  "provenance": {
+    "botocore_version": "1.44.19",
+    "botocore_commit": "a3d4e1c4629f3fd346987e522b6c0da3b0da1dc6",
+    "derived_from": "botocore/handlers.py BUILTIN_HANDLERS + botocore/utils.py PRIORITY_ORDERED_SUPPORTED_PROTOCOLS + botocore client-config defaults"
+  },
+
+  "global": {
+    "protocol_priority": ["json", "rest-json", "rest-xml", "smithy-rpc-v2-cbor", "query", "ec2"],
+    "builtin_defaults": {
+      "AWS::S3::UseArnRegion": true,
+      "AWS::S3Control::UseArnRegion": true,
+      "AWS::STS::UseGlobalEndpoint": false,
+      "AWS::S3::DisableMultiRegionAccessPoints": false,
+      "AWS::Auth::AccountIdEndpointMode": "preferred"
+    },
+    "service_aliases": {
+      "runtime.sagemaker": "sagemaker-runtime"
+    },
+    "default_regions_comment": "NOT botocore data: the default-enabled commercial regions cross-region sweeps walk (GetDefaultAwsRegions). partitions.json lists every aws-partition region but not opt-in status, so this stays a hand-kept list until live ec2 describe-regions enumeration exists; review it at each bump.",
+    "default_regions": [
+      "us-east-1", "us-east-2", "us-west-1", "us-west-2", "ca-central-1", "sa-east-1",
+      "eu-west-1", "eu-west-2", "eu-west-3", "eu-central-1", "eu-north-1", "ap-south-1",
+      "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-southeast-1", "ap-southeast-2"
+    ]
+  },
+
+  "signing": {
+    "single_encode_signature_versions": ["s3", "s3v4"]
+  },
+
+  "model_patches": {
+    "s3": [
+      {"kind": "strip_uri_label", "label": "Bucket", "when": "ruleset_present",
+       "handler": "remove_bucket_from_url_paths_from_model"}
+    ],
+    "s3control": [
+      {"kind": "strip_uri_label", "label": "Bucket", "when": "ruleset_present",
+       "handler": "remove_bucket_from_url_paths_from_model"},
+      {"kind": "strip_host_prefix", "prefix": "{AccountId}.", "when": "ruleset_present",
+       "handler": "remove_accid_host_prefix_from_model"}
+    ]
+  },
+
+  "services": {
+    "*": {
+      "request": [
+        {"kind": "recursion_detection_header", "scope": "*", "handler": "add_recursion_detection_header"}
+      ]
+    },
+    "glacier": {
+      "request": [
+        {"kind": "default_input", "scope": "*", "member": "accountId", "value": "-",
+         "handler": "inject_account_id"},
+        {"kind": "header", "scope": "*", "name": "x-amz-glacier-version", "value": "{apiVersion}",
+         "handler": "add_glacier_version"},
+        {"kind": "checksum_tree_hash", "scope": ["UploadArchive", "UploadMultipartPart"],
+         "header": "x-amz-sha256-tree-hash", "handler": "add_glacier_checksums"}
+      ]
+    },
+    "apigateway": {
+      "request": [
+        {"kind": "header", "scope": "*", "name": "accept", "value": "application/json",
+         "handler": "add_accept_header"}
+      ]
+    },
+    "cloudsearchdomain": {
+      "request": [
+        {"kind": "get_to_post", "scope": "Search", "content_type": "application/x-www-form-urlencoded",
+         "handler": "change_get_to_post"}
+      ]
+    },
+    "ec2": {
+      "request": [
+        {"kind": "encode_base64", "scope": "RunInstances", "member": "UserData",
+         "handler": "base64_encode_user_data"}
+      ],
+      "response": [
+        {"kind": "decode_base64", "scope": "GetConsoleOutput", "member": "Output",
+         "handler": "decode_console_output"}
+      ]
+    },
+    "autoscaling": {
+      "request": [
+        {"kind": "encode_base64", "scope": "CreateLaunchConfiguration", "member": "UserData",
+         "handler": "base64_encode_user_data"}
+      ]
+    },
+    "machinelearning": {
+      "request": [
+        {"kind": "switch_host", "scope": "Predict", "member": "PredictEndpoint",
+         "handler": "switch_host_machinelearning"}
+      ]
+    },
+    "route53": {
+      "request_comment": "botocore's fix_route53_ids filter also names a shape 'DelegationSetId', but no shape of that name exists in the route53 model (a dead entry in handlers.py; delegation-set ids resolve through ResourceId) - overlay validation is strict, so it is omitted here; re-add it if a bump reintroduces the shape.",
+      "request": [
+        {"kind": "strip_prefix", "scope": "*",
+         "member_shapes": ["ResourceId", "ChangeId"],
+         "handler": "fix_route53_ids"}
+      ]
+    },
+    "s3": {
+      "request": [
+        {"kind": "sse_md5", "member_prefix": "SSECustomer",
+         "scope": ["HeadObject", "GetObject", "PutObject", "CopyObject", "CreateMultipartUpload",
+                   "UploadPart", "UploadPartCopy", "CompleteMultipartUpload", "SelectObjectContent"],
+         "handler": "sse_md5"},
+        {"kind": "sse_md5", "member_prefix": "CopySourceSSECustomer",
+         "scope": ["CopyObject", "UploadPartCopy"],
+         "handler": "copy_source_sse_md5"},
+        {"kind": "quote_copy_source", "scope": ["CopyObject", "UploadPartCopy"], "member": "CopySource",
+         "handler": "handle_copy_source_param"},
+        {"kind": "validate", "scope": "*", "member": "Bucket", "check": "bucket_name",
+         "handler": "validate_bucket_name"},
+        {"kind": "validate", "scope": ["PutObject", "CopyObject", "CreateMultipartUpload"],
+         "member": "Metadata", "check": "ascii_metadata",
+         "handler": "validate_ascii_metadata"},
+        {"kind": "set_encoding_type_url", "scope": ["ListObjects", "ListObjectsV2", "ListObjectVersions"],
+         "member": "EncodingType", "handler": "set_list_objects_encoding_type_url"},
+        {"kind": "xml_escape_payload", "scope": ["DeleteObjects", "PutBucketLifecycleConfiguration"],
+         "handler": "escape_xml_payload"},
+        {"kind": "force_path_style", "scope": "GetBucketLocation",
+         "handler": "customize_endpoint_resolver_builtins"}
+      ],
+      "response": [
+        {"kind": "decode_url_listing", "scope": "ListObjects",
+         "top_level": ["Delimiter", "Marker", "NextMarker"],
+         "lists": {"Contents": "Key", "CommonPrefixes": "Prefix"},
+         "handler": "decode_list_object"},
+        {"kind": "decode_url_listing", "scope": "ListObjectsV2",
+         "top_level": ["Delimiter", "Prefix", "StartAfter"],
+         "lists": {"Contents": "Key", "CommonPrefixes": "Prefix"},
+         "handler": "decode_list_object_v2"},
+        {"kind": "decode_url_listing", "scope": "ListObjectVersions",
+         "top_level": ["KeyMarker", "NextKeyMarker", "Prefix", "Delimiter"],
+         "lists": {"Versions": "Key", "DeleteMarkers": "Key", "CommonPrefixes": "Prefix"},
+         "handler": "decode_list_object_versions"},
+        {"kind": "payload_root_scalar", "scope": "GetBucketLocation", "empty_maps_to": "us-east-1",
+         "handler": "parse_get_bucket_location"},
+        {"kind": "lenient_timestamp_header", "scope": "*", "location_name": "Expires",
+         "handler": "handle_expires_header"},
+        {"kind": "handle_200_error", "scope": "*", "handler": "_handle_200_error"}
+      ],
+      "behavior": {
+        "region_redirect": {"status": 301, "region_header": "x-amz-bucket-region",
+                            "handler": "S3RegionRedirectorv2"}
+      }
+    },
+    "iam": {
+      "response": [
+        {"kind": "decode_url_json", "scope": "*", "shape": "policyDocumentType",
+         "handler": "json_decode_policies"}
+      ]
+    },
+    "cloudformation": {
+      "response": [
+        {"kind": "decode_json", "scope": "GetTemplate", "member": "TemplateBody",
+         "handler": "json_decode_template_body"}
+      ]
+    },
+    "sso-oidc": {
+      "error": [
+        {"kind": "oauth2_error_fields", "scope": "*", "handler": "_map_oauth2_errors"}
+      ]
+    }
+  },
+
+  "skipped": [
+    {"handler": "inject_presigned_url_ec2 / inject_presigned_url_rds",
+     "reason": "the SourceRegion trigger exists only in botocore's service-2.sdk-extras.json, never in the service model, so the interpreter rejects it loudly as an unknown member and the broken path is unreachable; cross-region encrypted copies work by passing the modeled PreSignedUrl explicitly. The directive's presign_member rule kind stays unbaked for the same reason: its trigger member cannot pass overlay validation against the models"},
+    {"handler": "add_expect_header",
+     "reason": "Expect: 100-continue is transport negotiation, not a wire requirement; bodies here are buffered wholes and DuckDB's HTTP layer does not implement 100-continue; the conformance harness strips it on both sides"},
+    {"handler": "add_retry_headers",
+     "reason": "amz-sdk-invocation-id / amz-sdk-request are SDK retry telemetry with no service-visible semantics; nondeterministic per invocation"},
+    {"handler": "_set_auth_scheme_preference_signer",
+     "reason": "no auth-scheme-preference config surface and no bearer-token support; bearer-only services are a named exclusion"},
+    {"handler": "remove_arn_from_signing_path",
+     "reason": "feeds botocore's HmacV1 (SigV2) signer only; the interpreter signs SigV4 exclusively"},
+    {"handler": "_set_extra_headers_for_unsigned_request",
+     "reason": "aws-chunked trailer framing is deliberately not implemented (round 10); unsigned-payload operations send the whole body"},
+    {"handler": "remove_content_type_header_for_presigning",
+     "reason": "no presigned-URL surface"},
+    {"handler": "convert_body_to_file_like_object",
+     "reason": "python client plumbing, no wire effect"},
+    {"handler": "parameter aliases (_add_parameter_aliases)",
+     "reason": "SQL inputs use the model member names; the python-identifier aliases have no counterpart"},
+    {"handler": "sdk_user_agent_* / docs.* / creating-client-class.*",
+     "reason": "client metadata, docs rendering and python class surgery - no conformance effect"}
+  ]
+}

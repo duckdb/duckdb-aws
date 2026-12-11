@@ -3,6 +3,7 @@
 #include "aws_secret.hpp"
 #include "aws_extension.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call_functions.hpp"
 #include "cloudformation_functions.hpp"
 #include "s3_functions.hpp"
 #include "s3_resource.hpp"
@@ -87,6 +88,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	S3MetadataFunctions::Register(loader);
 	SystemTablesFunctions::Register(loader);
 	SystemTablesResource::Register(loader);
+
+	// aws_sdk_call: the model-driven interpreter for AWS API calls, and its companions.
+	// GLOBAL scope for the same reason as aws_network_calls_via_duckdb: table functions resolve
+	// settings through contexts the recipe framework may not share a session with.
+	DBConfig::GetConfig(loader.GetDatabaseInstance())
+	    .AddExtensionOption("aws_sdk_models_path",
+	                        "Path to a botocore-style 'data' directory with AWS service models "
+	                        "(<service>/<api-version>/service-2.json). Services found there become callable "
+	                        "through aws_sdk_call in addition to the built-in ones; a directory that contains "
+	                        "a built-in service overrides its baked model, and the override logs a warning "
+	                        "naming the directory.",
+	                        LogicalType::VARCHAR, Value(), nullptr, SetScope::GLOBAL);
+	AwsSdkCallFunctions::Register(loader);
+#ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
+	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build
+	// option is ON (test builds); release builds do not carry them.
+	RegisterAwsSdkCallApiTests(loader);
+	RegisterAwsXmlTests(loader);
+	RegisterAwsSdkCustomizationTests(loader);
+#endif
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

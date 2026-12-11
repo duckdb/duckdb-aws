@@ -1,0 +1,29 @@
+duckdb-aws
+==========
+
+Copyright 2018-2025 Stichting DuckDB Foundation (see LICENSE, MIT).
+
+Embedded third-party data: botocore service models
+--------------------------------------------------
+
+This repository embeds AWS service model data files from the botocore
+project (https://github.com/boto/botocore) - the service-2.json,
+paginators-1.json and endpoint-rule-set-1.json files of every AWS service,
+plus partitions.json - minified (documentation strings stripped, member
+order recorded) and zlib-compressed into the generated sources under
+src/aws_sdk_models/aws_models/ by scripts/pack_aws_models.py. The same data ships inside
+the built extension binaries.
+
+    Botocore
+    Copyright 2012-2022 Amazon.com, Inc. or its affiliates.
+    All Rights Reserved.
+
+Botocore is licensed under the Apache License, Version 2.0; a copy is
+available at http://www.apache.org/licenses/LICENSE-2.0. The exact
+botocore revision the models were generated from is recorded in each
+generated file's header and exposed at runtime by the
+aws_sdk_models_version() SQL function.
+
+(Only botocore's model data files are embedded - none of botocore's code,
+nor the libraries its own NOTICE covers: the vendored requests/urllib3
+code and the Mozilla CA certificate bundle.)
