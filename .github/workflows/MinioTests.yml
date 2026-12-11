@@ -141,8 +141,8 @@ jobs:
           source .venv/bin/activate
           python3 -m pip install mitmproxy==12.2.1
           mitmdump --mode regular@8080 --flow-detail 2 > mitmproxy.log 2>&1 &
-          # sleep otherwise proxy tests fail
-          sleep 30
+          # The tests connect immediately; wait until the proxy actually listens.
+          scripts/wait_for_port.sh 8080
 
       - name: Run proxy tests
         shell: bash
@@ -159,6 +159,10 @@ jobs:
           pkill -f "mitmdump" || true
           source .venv/bin/activate
           mitmdump --mode regular@8080 --proxyauth admin:password --flow-detail 2 > mitmproxy.log 2>&1 &
+          # pkill above leaves the port free for a moment; the restarted proxy needs a
+          # second or two before it accepts connections, otherwise the first request
+          # fails with "Could not connect to server".
+          scripts/wait_for_port.sh 8080
 
       - name: Run proxy tests with auth
         shell: bash
