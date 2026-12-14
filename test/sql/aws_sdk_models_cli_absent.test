@@ -1,0 +1,36 @@
+# name: test/sql/aws_sdk_models_cli_absent.test
+# description: aws_sdk_models_source = 'cli' without an installed AWS CLI: refused at SET.
+# group: [sql]
+
+# Driven by scripts/aws_models_cli_source_test.sh with PATH pointing at a directory holding
+# no `aws` at all: 'cli' promises the CLI's models, so the SET itself is refused, naming
+# what was probed - "if you set it, that's what you get".
+
+require-env AWS_SDK_CLI_MODELS_ABSENT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+statement error
+SET GLOBAL aws_sdk_models_source = 'cli';
+----
+<REGEX>:.*'cli' reads models the way the AWS CLI does.*no installed CLI was found.*no 'aws' executable on PATH.*
+
+# The failed SET leaves the setting untouched: the default still answers.
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+baked
+
+# The per-call form is refused the same way, at its first use.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'cli', dry_run: true});
+----
+<REGEX>:.*no installed CLI was found.*

@@ -38,8 +38,9 @@ struct AwsCallOptions {
 	string endpoint;
 	string secret;
 	//! Where service models come from: "" (the aws_sdk_models_source setting decides, default
-	//! 'baked'), 'baked' (the models compiled into the extension), or a botocore-layout folder
-	//! that is then the ONLY model source. 'cli' is reserved and refused.
+	//! 'baked'), 'baked' (the models compiled into the extension), 'cli' (the AWS CLI /
+	//! botocore model search path), or a botocore-layout folder; whatever is configured is
+	//! the ONLY model source.
 	string models_source;
 	//! Attempts beyond the first; -1 keeps the default (2, so 3 attempts - botocore standard
 	//! mode's max_attempts)

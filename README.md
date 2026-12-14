@@ -726,10 +726,19 @@ The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; s
   an api-version directory counts only when it carries the service model in one of the two
   forms. A `*.sdk-extras.json` overlay next to a model file is deep-merged over it at
   load, exactly as botocore's loader does; the same overlays are folded into the baked
-  models, so a service with extras behaves identically from `baked` and from a folder. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
-  spelled `./cli`) — the AWS CLI v2 keeps its model data under
-  `<install>/awscli/botocore/data`. A relative folder is resolved to an absolute path at
-  SET, and the folder must exist. The per-call form is `options.models_source`.
+  models, so a service with extras behaves identically from `baked` and from a folder.
+  `SET aws_sdk_models_source = 'cli'` reads models the way the AWS CLI does, searching in
+  botocore's order: `~/.aws/models` (`~` follows DuckDB's `home_directory` setting), each
+  `AWS_DATA_PATH` folder, then the installed CLI's own data directory — the first `aws` on
+  `PATH` (symlinks resolved) that has `awscli/botocore/data` next to the binary (the CLI
+  v2 layout; an `aws` without that directory, such as a v1 CLI, is skipped, and a
+  pip-installed botocore's package data is *not* part of `cli` — point a folder source at
+  it instead). The first folder carrying a service wins, per service. The whole
+  search path is resolved at SET: relative `AWS_DATA_PATH` entries bind to the working
+  directory then, and when no installed CLI is found the SET itself fails, naming the
+  probed locations. A folder literally named `cli` is spelled `./cli`. A relative folder
+  is resolved to an absolute path at SET, and the folder must exist. The per-call form is
+  `options.models_source`.
 - The baked set is selectable at build time with the CMake option `AWS_BAKED_SERVICES`
   (semicolon list of botocore service names, or `all`, the default). Wasm builds default
   to `cloudformation;rds;redshift;redshift-serverless;s3;s3tables` to keep the browser

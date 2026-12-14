@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <regex>
 #include <zlib.h>
+#ifndef _WIN32
+#include <climits>
+#include <cstdlib>
+#endif
 
 namespace duckdb {
 
@@ -1274,13 +1278,10 @@ string AwsServiceModel::SigningName() const {
 
 void CheckAwsModelsSourceSpelling(const string &value, const string &where) {
 	if (value.empty()) {
-		throw InvalidInputException("%s must be 'baked' (the models compiled into the extension), 'cli' (reserved, "
-		                            "not implemented yet), or a botocore-layout folder "
+		throw InvalidInputException("%s must be 'baked' (the models compiled into the extension), 'cli' (the AWS CLI / "
+		                            "botocore model search path: ~/.aws/models, the AWS_DATA_PATH folders, then the "
+		                            "installed CLI's own data directory), or a botocore-layout folder "
 		                            "(<folder>/<service>/<api-version>/service-2.json)",
-		                            where);
-	}
-	if (StringUtil::CIEquals(value, "cli")) {
-		throw InvalidInputException("%s = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder",
 		                            where);
 	}
 }
@@ -1289,6 +1290,11 @@ string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const strin
 	CheckAwsModelsSourceSpelling(value, where);
 	if (StringUtil::CIEquals(value, "baked")) {
 		return "baked";
+	}
+	if (StringUtil::CIEquals(value, "cli")) {
+		// The canonical keyword; the search path behind it is resolved where a database is
+		// at hand - at SET, or at a per-call 'cli' first use (AwsCliModelsSearchPath).
+		return "cli";
 	}
 	auto path = fs.ExpandPath(value);
 	// A URL-shaped path (s3://...) is already absolute; everything else resolves against the
@@ -1304,6 +1310,148 @@ string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const strin
 	return path;
 }
 
+//! The parent directory of a path, by the last separator; "" when there is none.
+static string ParentDirectory(const string &path) {
+	auto pos = path.find_last_of("/\\");
+	return pos == string::npos ? string() : path.substr(0, pos);
+}
+
+//! Resolve symlinks (the `aws` on PATH is usually a symlink into the CLI v2 install,
+//! whose data directory sits next to the real binary, not next to the link).
+static string ResolveSymlinks(const string &path) {
+#ifndef _WIN32
+	char resolved[PATH_MAX];
+	if (realpath(path.c_str(), resolved)) {
+		return string(resolved);
+	}
+#endif
+	return path;
+}
+
+//! Find the installed AWS CLI's model data: the first `aws` executable on PATH that has
+//! `awscli/botocore/data` next to it - the CLI v2 layout (<install>/dist/aws with
+//! <install>/dist/awscli/botocore/data), both for the official installers and the Windows
+//! MSI. An `aws` without that directory (a v1 CLI: a Python script using the pip botocore)
+//! does not end the scan - a later PATH entry may hold the v2 install. Every location
+//! probed lands in `probed` for the not-found error.
+static string FindAwsCliModelsDir(FileSystem &fs, vector<string> &probed) {
+#ifdef _WIN32
+	const char path_separator = ';';
+	const vector<string> exe_names {"aws.exe", "aws.cmd"};
+#else
+	const char path_separator = ':';
+	const vector<string> exe_names {"aws"};
+#endif
+	auto path_env = FileSystem::GetEnvVariable("PATH");
+	for (auto &dir : StringUtil::Split(path_env, path_separator)) {
+		if (dir.empty()) {
+			continue;
+		}
+		for (auto &exe_name : exe_names) {
+			auto exe = fs.JoinPath(dir, exe_name);
+			if (!fs.FileExists(exe)) {
+				continue;
+			}
+			for (auto &binary : {ResolveSymlinks(exe), exe}) {
+				auto parent = ParentDirectory(binary);
+				if (parent.empty()) {
+					continue;
+				}
+				auto data = fs.JoinPath(fs.JoinPath(fs.JoinPath(parent, "awscli"), "botocore"), "data");
+				if (std::find(probed.begin(), probed.end(), data) != probed.end()) {
+					continue;
+				}
+				probed.push_back(data);
+				if (fs.DirectoryExists(data)) {
+					return data;
+				}
+			}
+		}
+	}
+	return string();
+}
+
+vector<string> ResolveAwsCliModelsSearchPath(FileSystem &fs, const string &where) {
+	vector<string> entries;
+	// botocore's Loader search path, in its order: ~/.aws/models (CUSTOMER_DATA_PATH) ...
+	entries.push_back(fs.ExpandPath("~/.aws/models"));
+	// ... then each AWS_DATA_PATH entry; a relative entry binds to the working directory
+	// NOW, so the resolved path does not move with a later chdir.
+#ifdef _WIN32
+	const char path_separator = ';';
+#else
+	const char path_separator = ':';
+#endif
+	for (auto &entry : StringUtil::Split(FileSystem::GetEnvVariable("AWS_DATA_PATH"), path_separator)) {
+		if (entry.empty()) {
+			continue;
+		}
+		auto path = fs.ExpandPath(entry);
+		if (!fs.IsPathAbsolute(path)) {
+			path = fs.JoinPath(FileSystem::GetWorkingDirectory(), path);
+		}
+		entries.push_back(path);
+	}
+	// ... and where botocore's BUILTIN_DATA_PATH would be, the installed CLI's own data
+	// directory. 'cli' promises the CLI's models, so no installed CLI refuses the value
+	// outright - the pip botocore package's data directory is deliberately NOT probed
+	// (point a folder source at it instead).
+	vector<string> probed;
+	auto cli_data = FindAwsCliModelsDir(fs, probed);
+	if (cli_data.empty()) {
+		throw InvalidInputException(
+		    "%s = 'cli' reads models the way the AWS CLI does - ~/.aws/models, the AWS_DATA_PATH folders, then the "
+		    "installed CLI's own data directory - but no installed CLI was found (probed: %s). Install the AWS CLI "
+		    "v2, or use 'baked' or a botocore-layout folder",
+		    where, probed.empty() ? string("no 'aws' executable on PATH") : StringUtil::Join(probed, ", "));
+	}
+	entries.push_back(cli_data);
+	return entries;
+}
+
+namespace {
+
+//! The per-database snapshot of the 'cli' search path: taken when the setting is SET (so
+//! relative AWS_DATA_PATH entries bind to the cwd at SET, and a missing CLI fails the SET),
+//! or at a per-call 'cli' first use; every SET to 'cli' re-resolves it.
+struct AwsCliSearchPathCache : public ObjectCacheEntry {
+	mutex lock;
+	bool resolved = false;
+	vector<string> entries;
+
+	static string ObjectType() {
+		return "aws_cli_models_search_path";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx(); // a handful of paths; never evicted
+	}
+};
+
+} // namespace
+
+void StoreAwsCliModelsSearchPath(ClientContext &context, vector<string> entries) {
+	auto cache =
+	    ObjectCache::GetObjectCache(context).GetOrCreate<AwsCliSearchPathCache>(AwsCliSearchPathCache::ObjectType());
+	lock_guard<mutex> guard(cache->lock);
+	cache->entries = std::move(entries);
+	cache->resolved = true;
+}
+
+vector<string> AwsCliModelsSearchPath(ClientContext &context) {
+	auto cache =
+	    ObjectCache::GetObjectCache(context).GetOrCreate<AwsCliSearchPathCache>(AwsCliSearchPathCache::ObjectType());
+	lock_guard<mutex> guard(cache->lock);
+	if (!cache->resolved) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		cache->entries = ResolveAwsCliModelsSearchPath(fs, "models source");
+		cache->resolved = true;
+	}
+	return cache->entries;
+}
+
 string ResolveAwsModelsSource(ClientContext &context, const string &per_call_source) {
 	if (!per_call_source.empty()) {
 		return per_call_source;
@@ -1315,112 +1463,141 @@ string ResolveAwsModelsSource(ClientContext &context, const string &per_call_sou
 	return string();
 }
 
+//! Load `service` from ONE botocore-layout folder root, through the per-database cache: a
+//! cached model wins; otherwise the folder is read, parsed and patched, and the parse is
+//! inserted first-insert-wins - two threads that both missed parse the same model and the
+//! loser adopts the winner's instance, so a model, once handed out, is never replaced and
+//! anything derived from it (or keyed by it) stays valid for the cache's lifetime.
+//! Returns nullptr when the root does not carry the service.
+static shared_ptr<const AwsServiceModel> TryLoadAwsFolderModel(FileSystem &fs, AwsExternalModelCache &cache,
+                                                               const string &root, const string &service_lower) {
+	auto key = root + ":" + service_lower;
+	{
+		lock_guard<mutex> guard(cache.lock);
+		auto it = cache.models.find(key);
+		if (it != cache.models.end()) {
+			return it->second;
+		}
+	}
+	auto service_dir = fs.JoinPath(root, service_lower);
+	if (!fs.DirectoryExists(service_dir)) {
+		return nullptr;
+	}
+	// LatestApiVersionDir only reports a version that carries a service model, in one of
+	// the two accepted forms.
+	auto version = LatestApiVersionDir(fs, service_dir);
+	if (version.empty()) {
+		return nullptr;
+	}
+	auto version_dir = fs.JoinPath(service_dir, version);
+	string service_json;
+	auto service_json_path = ReadAwsModelFileWithExtras(fs, version_dir, "service-2", service_json);
+	string paginators_json;
+	ReadAwsModelFileWithExtras(fs, version_dir, "paginators-1", paginators_json);
+	auto parsed = ParseServiceModel(service_lower, service_json, paginators_json, service_json_path);
+	string ruleset_json;
+	if (!ReadAwsModelFileWithExtras(fs, version_dir, "endpoint-rule-set-1", ruleset_json).empty()) {
+		parsed->endpoint_ruleset_json = std::move(ruleset_json);
+	}
+	parsed->source_path = root;
+	// The overlay's model_patches: applied at load, before anything else reads the model,
+	// keyed by service name like everything else in the overlay.
+	ApplyAwsModelPatches(*parsed);
+	lock_guard<mutex> guard(cache.lock);
+	auto inserted = cache.models.emplace(key, std::move(parsed));
+	return inserted.first->second;
+}
+
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
                                                       const string &models_source) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	// "" is the C++ callers' "nothing configured" spelling; the SQL surfaces never pass it.
 	auto source =
 	    models_source.empty() ? string("baked") : NormalizeAwsModelsSource(fs, models_source, "models source");
-	auto baked = source == "baked";
+	auto service_lower = StringUtil::Lower(service);
 
-	auto baked_cache_key = string("\x01") + "baked:" + StringUtil::Lower(service);
-	shared_ptr<AwsExternalModelCache> external_cache;
-	if (baked) {
-		lock_guard<mutex> guard(model_cache_lock);
-		auto it = model_cache.find(baked_cache_key);
-		if (it != model_cache.end()) {
-			return it->second;
-		}
-	} else {
-		// External models are scoped to the DATABASE that supplied them: the folder is read
-		// through this database's filesystem, and its content is this database's business.
-		external_cache =
-		    ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>("aws_sdk_external_models");
-		auto external_key = source + ":" + StringUtil::Lower(service);
-		lock_guard<mutex> guard(external_cache->lock);
-		auto it = external_cache->models.find(external_key);
-		if (it != external_cache->models.end()) {
-			return it->second;
-		}
-	}
+	// Shared by every error below: candidates come from the configured source only; with
+	// ~445 baked services, listing every name would drown the message, so only near-misses
+	// print. The configured source is the whole model set - no source falls back to the
+	// baked models, so a service absent from it is unknown even when a baked model exists.
+	auto candidates_message = [&](const vector<string> &candidates) {
+		return StringUtil::CandidatesErrorMessage(candidates, service_lower, "Did you mean");
+	};
 
-	// The configured source is the whole model set: a folder never falls back to the baked
-	// models, so a service absent from it is unknown even when a baked model of it exists.
-	shared_ptr<AwsServiceModel> model;
-	if (!baked) {
-		auto service_dir = fs.JoinPath(source, StringUtil::Lower(service));
-		if (fs.DirectoryExists(service_dir)) {
-			// LatestApiVersionDir only reports a version that carries a service model, in
-			// one of the two accepted forms.
-			auto version = LatestApiVersionDir(fs, service_dir);
-			if (!version.empty()) {
-				auto version_dir = fs.JoinPath(service_dir, version);
-				string service_json;
-				auto service_json_path = ReadAwsModelFileWithExtras(fs, version_dir, "service-2", service_json);
-				string paginators_json;
-				ReadAwsModelFileWithExtras(fs, version_dir, "paginators-1", paginators_json);
-				auto parsed =
-				    ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json, service_json_path);
-				string ruleset_json;
-				if (!ReadAwsModelFileWithExtras(fs, version_dir, "endpoint-rule-set-1", ruleset_json).empty()) {
-					parsed->endpoint_ruleset_json = std::move(ruleset_json);
-				}
-				parsed->source_path = source;
-				model = std::move(parsed);
+	if (source == "baked") {
+		auto baked_cache_key = string("\x01") + "baked:" + service_lower;
+		{
+			lock_guard<mutex> guard(model_cache_lock);
+			auto it = model_cache.find(baked_cache_key);
+			if (it != model_cache.end()) {
+				return it->second;
 			}
 		}
-	} else {
 		auto baked_model = FindBakedModel(service);
-		if (baked_model) {
-			auto service_json = Inflate(baked_model->service_model);
-			string paginators_json;
-			if (baked_model->paginators.chunks) {
-				paginators_json = Inflate(baked_model->paginators);
-			}
-			auto parsed = ParseServiceModel(baked_model->service, service_json, paginators_json, "the baked models");
-			if (baked_model->ruleset.chunks) {
-				parsed->endpoint_ruleset_json = Inflate(baked_model->ruleset);
-			}
-			model = std::move(parsed);
-		}
-	}
-	if (model) {
-		// The overlay's model_patches (botocore's remove_bucket_from_url_paths_from_model /
-		// remove_accid_host_prefix_from_model): applied at load, before anything else reads
-		// the model, keyed by service name like everything else in the overlay.
-		ApplyAwsModelPatches(*model);
-	}
-	if (!model) {
-		// Candidates come from the configured source only; with ~445 baked services, listing
-		// every name would drown the message, so only near-misses print.
-		auto candidates = KnownServices(&fs, source);
-		auto candidates_message =
-		    StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean");
-		if (baked) {
+		if (!baked_model) {
 			throw InvalidInputException(
 			    "unknown AWS service '%s'%s.\n%llu services are built in; other services need a botocore 'data' "
 			    "folder, via options.models_source or SET aws_sdk_models_source",
-			    service, candidates_message, static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
+			    service, candidates_message(KnownServices(&fs, source)),
+			    static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
 		}
+		auto service_json = Inflate(baked_model->service_model);
+		string paginators_json;
+		if (baked_model->paginators.chunks) {
+			paginators_json = Inflate(baked_model->paginators);
+		}
+		auto parsed = ParseServiceModel(baked_model->service, service_json, paginators_json, "the baked models");
+		if (baked_model->ruleset.chunks) {
+			parsed->endpoint_ruleset_json = Inflate(baked_model->ruleset);
+		}
+		ApplyAwsModelPatches(*parsed);
+		// First insert wins, exactly like the folder cache (TryLoadAwsFolderModel).
+		lock_guard<mutex> guard(model_cache_lock);
+		auto inserted = model_cache.emplace(baked_cache_key, std::move(parsed));
+		return inserted.first->second;
+	}
+
+	// External models are scoped to the DATABASE that supplied them: folders are read
+	// through this database's filesystem, and their content is this database's business.
+	auto external_cache =
+	    ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>("aws_sdk_external_models");
+
+	if (source == "cli") {
+		// The first search-path folder that carries the service wins, in botocore's order;
+		// the per-root caches are the same ones a folder source uses, so 'cli' and a folder
+		// configured to one of its entries share models.
+		auto roots = AwsCliModelsSearchPath(context);
+		for (auto &root : roots) {
+			auto model = TryLoadAwsFolderModel(fs, *external_cache, root, service_lower);
+			if (model) {
+				return model;
+			}
+		}
+		set<string> seen;
+		vector<string> candidates;
+		for (auto &root : roots) {
+			for (auto &name : KnownServices(&fs, root)) {
+				if (seen.insert(name).second) {
+					candidates.push_back(name);
+				}
+			}
+		}
+		throw InvalidInputException(
+		    "unknown AWS service '%s'%s.\nThe configured 'cli' search path (%s) is the only model source: a service "
+		    "none of its folders contain is unknown, built-in services included (SET aws_sdk_models_source = 'baked' "
+		    "restores the built-in set)",
+		    service, candidates_message(candidates), StringUtil::Join(roots, ", "));
+	}
+
+	auto model = TryLoadAwsFolderModel(fs, *external_cache, source, service_lower);
+	if (!model) {
 		throw InvalidInputException(
 		    "unknown AWS service '%s'%s.\nThe models source '%s' is the only model source: a service it does not "
 		    "contain is unknown, built-in services included (SET aws_sdk_models_source = 'baked' restores the "
 		    "built-in set)",
-		    service, candidates_message, source);
+		    service, candidates_message(KnownServices(&fs, source)), source);
 	}
-
-	// First insert wins: two threads that both missed parse the same model, and the loser
-	// adopts the winner's instance - a model, once handed out, is never replaced, so
-	// anything derived from it (or keyed by it) stays valid for the cache's lifetime.
-	if (baked) {
-		lock_guard<mutex> guard(model_cache_lock);
-		auto inserted = model_cache.emplace(baked_cache_key, model);
-		return inserted.first->second;
-	}
-	auto external_key = source + ":" + StringUtil::Lower(service);
-	lock_guard<mutex> guard(external_cache->lock);
-	auto inserted = external_cache->models.emplace(external_key, model);
-	return inserted.first->second;
+	return model;
 }
 
 string AwsDnsSuffixForRegion(const string &region) {

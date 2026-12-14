@@ -38,17 +38,23 @@ static void InitAwsSdkOnce() {
 	});
 }
 
-//! SET-time validation of aws_sdk_models_source: the three accepted forms are 'baked', the
-//! reserved 'cli' (refused as not implemented) and an existing botocore-layout folder. A
-//! relative folder is resolved to an absolute path here, so the value - which is also the
-//! model cache key - does not depend on the working directory at lookup time.
+//! SET-time validation of aws_sdk_models_source: the three accepted forms are 'baked',
+//! 'cli' (the AWS CLI / botocore model search path) and an existing botocore-layout folder.
+//! A relative folder is resolved to an absolute path here, so the value - which is also the
+//! model cache key - does not depend on the working directory at lookup time; 'cli' resolves
+//! its whole search path here for the same reason (relative AWS_DATA_PATH entries bind to
+//! the cwd at SET), and a missing CLI fails the SET, not the first call.
 static void SetAwsSdkModelsSource(ClientContext &context, SetScope, Value &parameter) {
 	if (parameter.IsNull()) {
 		CheckAwsModelsSourceSpelling(string(), "aws_sdk_models_source");
 	}
 	auto value = StringValue::Get(parameter.DefaultCastAs(LogicalType::VARCHAR));
 	auto &fs = FileSystem::GetFileSystem(context);
-	parameter = Value(NormalizeAwsModelsSource(fs, value, "aws_sdk_models_source"));
+	auto normalized = NormalizeAwsModelsSource(fs, value, "aws_sdk_models_source");
+	if (normalized == "cli") {
+		StoreAwsCliModelsSearchPath(context, ResolveAwsCliModelsSearchPath(fs, "aws_sdk_models_source"));
+	}
+	parameter = Value(std::move(normalized));
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
@@ -111,9 +117,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    .AddExtensionOption("aws_sdk_models_source",
 	                        "Where aws_sdk_call reads AWS service models from: 'baked' (the default, the models "
 	                        "compiled into the extension), a botocore-layout folder "
-	                        "(<folder>/<service>/<api-version>/service-2.json) that then is the ONLY model "
-	                        "source - a service absent from it is unknown even when a baked model exists - or "
-	                        "'cli' (reserved, not implemented yet).",
+	                        "(<folder>/<service>/<api-version>/service-2.json), or 'cli' (the AWS CLI / botocore "
+	                        "search path: ~/.aws/models, the AWS_DATA_PATH folders, then the installed CLI's own "
+	                        "data directory, first folder carrying a service wins; refused at SET when no "
+	                        "installed CLI is found). Whatever is configured is the ONLY model source - a service "
+	                        "absent from it is unknown even when a baked model exists.",
 	                        LogicalType::VARCHAR, Value("baked"), SetAwsSdkModelsSource, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
 #ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS

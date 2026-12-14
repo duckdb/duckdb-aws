@@ -1788,8 +1788,8 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			result.secret = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
 		} else if (key == "models_source") {
 			result.models_source = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
-			// Spelling only ('' and the reserved 'cli' are refused here); a folder value is
-			// resolved and required to exist at op resolution, where a FileSystem is at hand.
+			// Spelling only (the empty string is refused here); a folder value is resolved
+			// and required to exist at op resolution, where a FileSystem is at hand.
 			CheckAwsModelsSourceSpelling(result.models_source, "options.models_source");
 		} else if (key == "retry") {
 			if (value.type().IsNumeric()) {

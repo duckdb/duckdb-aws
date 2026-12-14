@@ -284,12 +284,14 @@ string AwsXformName(const string &name, char separator = '-');
 AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation);
 
 //! Load (and cache) the model for `service` from `models_source`: 'baked' (or "", the C++
-//! default) resolves only baked services; anything else is a botocore-layout folder
-//! (<folder>/<service>/<api-version>/service-2.json, read through DuckDB's FileSystem) and is
-//! then the ONLY model source - a service the folder does not contain is unknown even when a
-//! baked model of it exists. Each model file may also be gzipped (service-2.json.gz, the
-//! form pip-installed botocore ships); the plain .json form is read first, like botocore.
-//! Throws with the configured source's candidates when the service is not found.
+//! default) resolves only baked services; 'cli' walks the database's cli search path
+//! (AwsCliModelsSearchPath), first folder carrying the service wins; anything else is one
+//! botocore-layout folder (<folder>/<service>/<api-version>/service-2.json, read through
+//! DuckDB's FileSystem). The configured source is then the ONLY model source - a service it
+//! does not contain is unknown even when a baked model of it exists. Each model file may
+//! also be gzipped (service-2.json.gz, the form pip-installed botocore ships); the plain
+//! .json form is read first, like botocore. Throws with the configured source's candidates
+//! when the service is not found.
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
                                                       const string &models_source);
 
@@ -320,21 +322,36 @@ string InflateBakedAwsBlob(const BakedAwsBlob &blob);
 class FileSystem;
 
 //! Validate the spelling of an aws_sdk_models_source value without touching the filesystem:
-//! the empty string is refused with a message listing the three accepted forms, and the
-//! reserved word 'cli' is refused as not implemented. `where` names the input in the message
-//! ("aws_sdk_models_source", "options.models_source", or "models_source" for the offline
-//! helpers' positional argument).
+//! the empty string is refused with a message listing the three accepted forms. `where`
+//! names the input in the message ("aws_sdk_models_source", "options.models_source", or
+//! "models_source" for the offline helpers' positional argument).
 void CheckAwsModelsSourceSpelling(const string &value, const string &where);
+
+//! Resolve the 'cli' search path from the environment, in botocore's Loader order:
+//! ~/.aws/models, each AWS_DATA_PATH folder (a relative entry binds to the working
+//! directory NOW), then the installed AWS CLI's own data directory - the first `aws` on
+//! PATH, symlinks resolved, with awscli/botocore/data next to the binary (the CLI v2
+//! layout; the pip botocore package's data directory is deliberately not part of 'cli').
+//! Throws InvalidInputException naming every probed location when no installed CLI is
+//! found: 'cli' promises the CLI's models, so without one the value is refused.
+vector<string> ResolveAwsCliModelsSearchPath(FileSystem &fs, const string &where);
+
+//! The database's snapshot of the 'cli' search path: SET stores one (so relative
+//! AWS_DATA_PATH entries and the CLI discovery bind to the SET moment), a per-call 'cli'
+//! that precedes any SET resolves and stores it on first use.
+vector<string> AwsCliModelsSearchPath(ClientContext &context);
+void StoreAwsCliModelsSearchPath(ClientContext &context, vector<string> entries);
 
 //! The per-call-then-setting resolution every SQL surface shares: a non-empty per-call value
 //! wins outright; absent, the aws_sdk_models_source setting decides. Returns "" only when
 //! neither is configured - LoadAwsServiceModel's baked default.
 string ResolveAwsModelsSource(ClientContext &context, const string &per_call_source);
 
-//! Normalize an aws_sdk_models_source value: 'baked' (case-insensitive) becomes the canonical
-//! 'baked'; 'cli' and the empty string throw (CheckAwsModelsSourceSpelling); anything else is
-//! a folder, resolved to an absolute path (the absolute path is also the model cache key) and
-//! required to exist. A folder named like a keyword is reachable as './cli' or './baked'.
+//! Normalize an aws_sdk_models_source value: 'baked' and 'cli' (case-insensitive) become
+//! their canonical keywords; the empty string throws (CheckAwsModelsSourceSpelling);
+//! anything else is a folder, resolved to an absolute path (the absolute path is also the
+//! model cache key) and required to exist. A folder named like a keyword is reachable as
+//! './cli' or './baked'.
 string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const string &where);
 
 //! The latest api-version directory under <models_source>/<service> that carries a service

@@ -89,6 +89,12 @@ jobs:
           # Offline: a local stub server plays the AWS endpoints, see scripts/aws_sdk_call_test/README.md
           scripts/aws_sdk_call_test/run_stub_tests.sh ./build/release/test/unittest
 
+      - name: Run aws_sdk_models_source cli tests
+        shell: bash
+        run: |
+          # Offline: a fake AWS CLI v2 install + search-path fixtures drive the 'cli' source
+          scripts/aws_models_cli_source_test.sh ./build/release/test/unittest
+
       - name: Run Env tests
         shell: bash
         env:

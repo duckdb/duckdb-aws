@@ -1,0 +1,122 @@
+# name: test/sql/aws_sdk_models_cli.test
+# description: aws_sdk_models_source = 'cli' - the AWS CLI / botocore model search path.
+# group: [sql]
+
+# Driven by scripts/aws_models_cli_source_test.sh, which builds the fixture environment the
+# search path reads: a fake HOME holding ~/.aws/models, AWS_DATA_PATH with an absolute and a
+# RELATIVE entry (the relative one proves resolution against the cwd at SET), and a fake AWS
+# CLI v2 install whose `aws` on PATH is a symlink - the model data sits next to the real
+# binary, not next to the link. Running it by hand against a machine's real environment
+# would assert nothing stable, hence the gate.
+
+require-env AWS_SDK_CLI_MODELS_FIXTURE
+
+# The aws_sdk_* functions are not in core's autoload function table, so they cannot be
+# autoload-resolved; `require aws` must load the freshly built extension itself.
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+# this test is offline by construction, an HTTP-looking failure is a real bug.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# ~ in ~/.aws/models follows DuckDB's home_directory setting (the unittest points it at a
+# per-test temp dir, so the fixture HOME must be set explicitly; the env var carries the
+# fixture root).
+statement ok
+SET home_directory='{AWS_SDK_CLI_MODELS_FIXTURE}/home';
+
+# The SET resolves the whole search path (and finds the fake CLI); the stored value is the
+# canonical keyword.
+statement ok
+SET GLOBAL aws_sdk_models_source = 'cli';
+
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+cli
+
+# A service only the CLI install carries resolves from its data directory - reached through
+# the symlinked `aws`, so symlink resolution is proven too.
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('clionly get-thing', inputs := {Name: 'x'},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://clionly.example.com'});
+----
+CliOnly.GetThing
+
+# ~/.aws/models (under the fixture HOME) is searched first ...
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('homesvc get-thing', inputs := {Name: 'x'},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://homesvc.example.com'});
+----
+HomeSvc.GetThing
+
+# ... and wins over the CLI's copy of the same service: first folder carrying a service
+# wins, per service, in botocore's order.
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('shadowed get-thing', inputs := {Name: 'x'},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://shadowed.example.com'});
+----
+FromHome.GetThing
+
+# The AWS_DATA_PATH entries sit between the two: an absolute entry ...
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('datasvc get-thing', inputs := {Name: 'x'},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://datasvc.example.com'});
+----
+DataSvc.GetThing
+
+# ... and a RELATIVE entry, resolved against the working directory at SET.
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('relsvc get-thing', inputs := {Name: 'x'},
+                  options := {dry_run: true, region: 'us-east-1', endpoint: 'https://relsvc.example.com'});
+----
+RelSvc.GetThing
+
+# 'cli' is the only model source: a baked-only service is unknown, and the message names
+# the search path.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
+----
+<REGEX>:.*unknown AWS service 'sts'.*configured 'cli' search path.*
+
+# The per-call form works the same way while another source is configured.
+statement ok
+RESET GLOBAL aws_sdk_models_source;
+
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('clionly get-thing', inputs := {Name: 'x'},
+                  options := {models_source: 'cli', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://clionly.example.com'});
+----
+CliOnly.GetThing
+
+# ... and back to the default: the baked models answer again (the caches are never evicted).
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true, region: 'us-east-1'});
+----
+true
