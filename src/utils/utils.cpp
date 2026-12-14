@@ -212,6 +212,7 @@ string GetSecretString(const KeyValueSecret &secret, const string &key) {
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CredentialsProviderFromSecret(const KeyValueSecret &secret,
                                                                                  const string &service) {
+	EnsureAwsSdkInitialized();
 	auto key_id = GetSecretString(secret, "key_id");
 	auto secret_key = GetSecretString(secret, "secret");
 	auto session_token = GetSecretString(secret, "session_token");

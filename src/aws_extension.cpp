@@ -21,13 +21,9 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
-#include <aws/core/Aws.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <mutex>
-#include <aws/core/auth/AWSCredentialsProviderChain.h>
-#include <aws/core/client/ClientConfiguration.h>
 
 namespace duckdb {
 
@@ -66,16 +62,6 @@ struct InitProfiler {
 
 } // namespace
 
-//! LOAD can run for several databases of one process at the same time (duckdb/duckdb#28518). The SDK's initialization
-//! is process state and is not thread safe, so it happens exactly once per process; the extension never shuts it down.
-static void InitAwsSdkOnce() {
-	static std::once_flag initialized;
-	std::call_once(initialized, [] {
-		Aws::SDKOptions options;
-		Aws::InitAPI(options);
-	});
-}
-
 //! SET-time validation of aws_sdk_models_source: the three accepted forms are 'baked', the
 //! reserved 'cli' (refused as not implemented) and an existing botocore-layout folder. A
 //! relative folder is resolved to an absolute path here, so the value - which is also the
@@ -91,8 +77,10 @@ static void SetAwsSdkModelsSource(ClientContext &context, SetScope, Value &param
 
 static void LoadInternal(ExtensionLoader &loader) {
 	InitProfiler profile("TOTAL LoadInternal");
-	InitAwsSdkOnce();
-	profile.Stage("Aws::InitAPI (once)");
+	// Aws::InitAPI is NOT called here: it is deferred to the first code path that needs the
+	// SDK (EnsureAwsSdkInitialized in aws_client.hpp), which keeps LOAD at a few ms. Nothing
+	// below may construct SDK clients, providers or configurations.
+	profile.Stage("sdk init (deferred, no-op)");
 
 	// Opt-in on native, where the default keeps the AWS SDK's own HTTP client; defaults to true
 	// under wasm, where the bridge is the only path and the setting is otherwise ignored.

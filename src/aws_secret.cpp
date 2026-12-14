@@ -71,6 +71,7 @@ static string DuckDBAwsUserAgentAppId() {
 
 //! See aws_client.hpp for rationale.
 Aws::Client::ClientConfiguration BuildClientConfigWithCa() {
+	EnsureAwsSdkInitialized();
 	// With no region in the environment or a profile, the default constructor asks the EC2 metadata
 	// service for one. A browser cannot reach 169.254.169.254, and the request is a synchronous XHR
 	// without a timeout, so every client construction would block for minutes. Callers set the region.
@@ -161,6 +162,7 @@ static bool TryLoadProfileFromFile(const Aws::String &file_path, const bool use_
 }
 
 Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool require_profile) {
+	EnsureAwsSdkInitialized(); // the SDK config loader needs its runtime
 	// A profile can live in the config file (AWS_CONFIG_FILE, default ~/.aws/config), the shared
 	// credentials file (AWS_SHARED_CREDENTIALS_FILE, default ~/.aws/credentials), or both — the
 	// credentials-file-only layout is what the CLI/boto3 write by default. The SDK's own providers
@@ -228,6 +230,7 @@ public:
 	                                                 const string &assume_role_arn = "", const string &external_id = "",
 	                                                 const string &web_identity_token_file = "",
 	                                                 const string &session_name = "") {
+		EnsureAwsSdkInitialized();
 		auto chain_list = StringUtil::Split(credential_chain, ';');
 
 		for (const auto &item : chain_list) {
@@ -361,6 +364,7 @@ public:
 };
 
 static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredentialsProvider(DatabaseInstance &db) {
+	EnsureAwsSdkInitialized();
 	if constexpr (AWS_DISABLE_IMDS) {
 		return Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("DuckDBAwsDefault", db, "env;config", false);
 	} else {
@@ -534,6 +538,7 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		credentials = provider.GetAWSCredentials();
 	} else {
 		if (input.options.find("profile") != input.options.end()) {
+			EnsureAwsSdkInitialized();
 			Aws::Auth::ProfileConfigFileAWSCredentialsProvider provider(profile.c_str());
 			credentials = provider.GetAWSCredentials();
 		} else {
@@ -715,6 +720,7 @@ BuildAwsCredentialsProvider(DatabaseInstance &db, const std::string &chain, bool
                             const std::string &session_name) {
 	if (chain.empty()) {
 		if (!profile.empty()) {
+			EnsureAwsSdkInitialized();
 			return Aws::MakeShared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>("DuckDBAwsProfile",
 			                                                                           profile.c_str());
 		}
