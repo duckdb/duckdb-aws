@@ -52,6 +52,8 @@ apigateway	*	request	header	add_accept_header
 autoscaling	CreateLaunchConfiguration	input	encode_base64	base64_encode_user_data
 cloudformation	GetTemplate	response	decode_json	json_decode_template_body
 cloudsearchdomain	Search	request	get_to_post	change_get_to_post
+docdb	CopyDBClusterSnapshotMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+docdb	CreateDBClusterMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
 ec2	RunInstances	input	encode_base64	base64_encode_user_data
 ec2	GetConsoleOutput	response	decode_base64	decode_console_output
 glacier	*	input	default_input	inject_account_id
@@ -60,6 +62,13 @@ glacier	UploadMultipartPart	request	checksum_tree_hash	add_glacier_checksums
 glacier	*	request	header	add_glacier_version
 iam	*	response	decode_url_json	json_decode_policies
 machinelearning	Predict	request	switch_host	switch_host_machinelearning
+neptune	CopyDBClusterSnapshotMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+neptune	CreateDBClusterMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+rds	CopyDBClusterSnapshotMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+rds	CopyDBSnapshotMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+rds	CreateDBClusterMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+rds	CreateDBInstanceReadReplicaMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
+rds	StartDBInstanceAutomatedBackupsReplicationMessage.SourceRegion	model	drop_member	inject_presigned_url_rds
 route53	*	input	strip_prefix	fix_route53_ids
 runtime.sagemaker	*	resolve	service_alias	handle_service_name_alias
 s3	GetBucketLocation	endpoint	force_path_style	customize_endpoint_resolver_builtins
@@ -369,16 +378,55 @@ v 1
 # handle_expires_header: S3's unvalidated Expires header must never fail the call
 #===----------------------------------------------------------------------===#
 
-# The CURRENT S3 model already types Expires as a plain string (AWS's own fix for the
-# same problem botocore's handler solves), so any value passes through raw. The lenient
-# rule stays for older models (aws_sdk_models_source) where Expires is a timestamp: there
-# an unparseable value becomes NULL instead of failing the typed conversion.
+# The raw S3 model types Expires as a plain string (AWS's own fix for the same problem
+# botocore's handler solves), but botocore's service-2.sdk-extras.json overrides it back
+# to timestamp - and the extras are folded into the models, so Expires IS a timestamp
+# here, like under botocore. An unparseable value becomes NULL instead of failing the
+# typed conversion (botocore moves it aside into ExpiresString; the typed schema is the
+# model's, so there is no synthetic string column here).
 query II
 SELECT (r->'output'->>'Expires'), (r->'output'->>'ContentLength') FROM (
   SELECT aws_sdk_parse_response('s3 head-object', 200,
     '{"Content-Length": "4", "Expires": "not a timestamp"}', '', false)::JSON AS r);
 ----
-not a timestamp	4
+NULL	4
+
+# A well-formed value parses as the timestamp the extras-typed member promises (the
+# canonical tree carries timestamps as epoch seconds).
+query I
+SELECT (r->'output'->>'Expires') FROM (
+  SELECT aws_sdk_parse_response('s3 head-object', 200,
+    '{"Expires": "Thu, 02 Dec 2026 15:30:00 GMT"}', '', false)::JSON AS r);
+----
+1796225400
+
+#===----------------------------------------------------------------------===#
+# inject_presigned_url_rds stays skipped: the sdk-extras SourceRegion member is
+# dropped again at model load (drop_member model patches), because botocore pops
+# it client-side and presigns - it never goes on the wire, and serializing it
+# would put a silently non-conformant request there.
+#===----------------------------------------------------------------------===#
+
+statement error
+FROM aws_sdk_call('rds copy-db-cluster-snapshot',
+                  inputs := {SourceDBClusterSnapshotIdentifier: 'src',
+                             TargetDBClusterSnapshotIdentifier: 'dst',
+                             SourceRegion: 'eu-west-1'},
+                  options := {dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://rds.us-east-1.amazonaws.com'});
+----
+<REGEX>:.*unknown input member 'SourceRegion'.*
+
+# ec2 CopySnapshot's SourceRegion is a real modeled member (required, and sent on the
+# wire by botocore too): it stays accepted and serializes into the query form body.
+query I
+SELECT contains(call_request.body, 'SourceRegion=eu-west-1')
+FROM aws_sdk_call('ec2 copy-snapshot',
+                  inputs := {SourceRegion: 'eu-west-1', SourceSnapshotId: 'snap-1'},
+                  options := {dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://ec2.us-east-1.amazonaws.com'});
+----
+true
 
 #===----------------------------------------------------------------------===#
 # _map_oauth2_errors: sso-oidc's OAuth2 error_description becomes the message

@@ -724,7 +724,9 @@ The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; s
   exists. Each model file may also be gzipped (`service-2.json.gz` — the form a
   pip-installed botocore ships); the plain `.json` form is read first, like botocore, and
   an api-version directory counts only when it carries the service model in one of the two
-  forms. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
+  forms. A `*.sdk-extras.json` overlay next to a model file is deep-merged over it at
+  load, exactly as botocore's loader does; the same overlays are folded into the baked
+  models, so a service with extras behaves identically from `baked` and from a folder. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
   spelled `./cli`) — the AWS CLI v2 keeps its model data under
   `<install>/awscli/botocore/data`. A relative folder is resolved to an absolute path at
   SET, and the folder must exist. The per-call form is `options.models_source`.

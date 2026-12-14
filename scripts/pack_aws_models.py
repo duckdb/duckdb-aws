@@ -12,7 +12,10 @@ Usage:
 
 The botocore repository is https://github.com/boto/botocore (Apache-2.0); a
 sparse checkout of botocore/data is enough. Documentation strings are stripped:
-they are the bulk of a model file and take no part in wire serialization.
+they are the bulk of a model file and take no part in wire serialization. The
+*.sdk-extras.json overlays are folded in first, exactly as botocore's loader
+merges them at load time, so a baked service matches the same service read from
+a botocore folder.
 
 Outputs (all checked in, deterministic for a given botocore checkout):
     src/aws_sdk_models/aws_models/<service>.cpp      one per service: zlib blobs as chunked
@@ -95,9 +98,37 @@ def inject_member_order(data):
     return data
 
 
+def deep_merge(base, extra):
+    """botocore's utils.py deep_merge: dict-on-dict merges recursively, every other
+    key takes the extra's value."""
+    for key in extra:
+        if key in base and isinstance(base[key], dict) and isinstance(extra[key], dict):
+            deep_merge(base[key], extra[key])
+            continue
+        base[key] = extra[key]
+
+
+def merge_sdk_extras(path, data):
+    """Fold the sibling '<type>.sdk-extras.json' into `data`, exactly as botocore's loader
+    does at load time (loaders.py: _find_extras + ExtrasProcessor process the file's
+    "merge" object). Folding it into the bake keeps a baked service identical to the same
+    service read from a botocore folder, where the C++ loader applies the same merge."""
+    assert path.endswith(".json")
+    extras_path = path[: -len(".json")] + ".sdk-extras.json"
+    if not os.path.exists(extras_path):
+        return data
+    with open(extras_path) as f:
+        extras = json.load(f)
+    merge = extras.get("merge")
+    if isinstance(merge, dict):
+        deep_merge(data, merge)
+    return data
+
+
 def minify(path, is_service_model=False):
     with open(path) as f:
         data = json.load(f)
+    data = merge_sdk_extras(path, data)
     data = strip_documentation(data)
     if is_service_model:
         data = inject_member_order(data)
@@ -274,15 +305,18 @@ def emit_support(data_dir, out_dir, provenance, service_count):
 
 
 def load_service_model(data_dir, service):
-    """The minified-parse of a service's newest service-2.json, or None."""
+    """The extras-merged parse of a service's newest service-2.json, or None. Extras-merged
+    because that is the model the bake carries and the C++ loader parses: an overlay rule
+    may legitimately name a member the sdk-extras contribute (the drop_member patches do)."""
     service_dir = os.path.join(data_dir, service)
     if not os.path.isdir(service_dir):
         return None
     version = latest_api_version(service_dir)
     if version is None:
         return None
-    with open(os.path.join(service_dir, version, "service-2.json")) as f:
-        return json.load(f)
+    path = os.path.join(service_dir, version, "service-2.json")
+    with open(path) as f:
+        return merge_sdk_extras(path, json.load(f))
 
 
 class OverlayValidator:
@@ -362,8 +396,20 @@ class OverlayValidator:
 
     def validate(self, overlay):
         for service, patches in overlay.get("model_patches", {}).items():
+            if service == "comment" or service.endswith("_comment"):
+                continue
             if self.model(service) is None:
                 self.error(f"model_patches.{service}", "unknown service")
+                continue
+            for patch in patches:
+                # drop_member names a shape member the merged model must carry, or the
+                # patch has rotted (an extras overlay rename would otherwise no-op it).
+                if patch.get("kind") != "drop_member":
+                    continue
+                where = f"model_patches.{service}.drop_member"
+                members = self.shape_members(self.model(service), patch.get("shape", ""))
+                if patch.get("member") not in members:
+                    self.error(where, f"shape '{patch.get('shape')}' has no member '{patch.get('member')}'")
         for service, sections in overlay.get("services", {}).items():
             if service == "*":
                 continue

@@ -1,0 +1,13 @@
+{
+ "version": 1.0,
+ "merge": {
+  "pagination": {
+   "ListItems": {
+    "input_token": "PageToken",
+    "output_token": "NextPageToken",
+    "limit_key": "PageMax",
+    "result_key": "Items"
+   }
+  }
+ }
+}

@@ -298,9 +298,11 @@ string AwsDnsSuffixForRegion(const string &region);
 
 //! The raw model files of a loaded service, for the SQL contract surface
 //! (aws_sdk_model_files and friends). Read from the baked blobs when the model is baked
-//! (minified, documentation stripped, memberOrder injected - the bake's form), else from
-//! the models_source folder the model was loaded from (verbatim file bytes). A file the
-//! source does not carry is an empty string.
+//! (minified, documentation stripped, memberOrder injected, sdk-extras folded - the bake's
+//! form), else from the models_source folder the model was loaded from: verbatim file
+//! bytes, except that a file with an sdk-extras overlay comes back extras-merged (and so
+//! reserialized compact), the shape botocore's loader hands out. A file the source does
+//! not carry is an empty string.
 struct AwsRawModelFiles {
 	//! The api-version DIRECTORY name (what AWS_DATA_PATH layouts key by); for a baked
 	//! model this equals the model's metadata apiVersion.

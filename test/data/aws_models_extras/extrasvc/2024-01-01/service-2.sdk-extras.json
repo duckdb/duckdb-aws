@@ -1,0 +1,17 @@
+{
+ "version": 1.0,
+ "merge": {
+  "shapes": {
+   "GetItemRequest": {
+    "members": {
+     "Tag": {
+      "shape": "GenericString"
+     }
+    }
+   },
+   "When": {
+    "type": "timestamp"
+   }
+  }
+ }
+}

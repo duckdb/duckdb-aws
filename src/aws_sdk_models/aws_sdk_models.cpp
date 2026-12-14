@@ -860,6 +860,35 @@ static string TryReadAwsModelFile(FileSystem &fs, const string &version_dir, con
 	return string();
 }
 
+//! Read a model file and apply its '<type>.sdk-extras.json[.gz]' overlay when the version
+//! directory carries one, exactly as botocore's loader does (loaders.py: load_service_model
+//! runs every '<type>.<extras_type>-extras' file - the built-in extras type is 'sdk' -
+//! through ExtrasProcessor._process, which deep-merges the file's "merge" object over the
+//! model). pack_aws_models.py folds the same overlays into the baked blobs, so a service
+//! reads identically baked and from a folder. Returns the model file's path, "" when absent.
+static string ReadAwsModelFileWithExtras(FileSystem &fs, const string &version_dir, const string &type_name,
+                                         string &out) {
+	auto path = TryReadAwsModelFile(fs, version_dir, type_name, out);
+	if (path.empty()) {
+		return path;
+	}
+	string extras_text;
+	auto extras_path = TryReadAwsModelFile(fs, version_dir, type_name + ".sdk-extras", extras_text);
+	if (extras_path.empty()) {
+		return path;
+	}
+	auto extras = ParseJson(extras_text, extras_path.c_str());
+	auto merge = extras.View();
+	if (!merge.KeyExists("merge") || !merge.GetObject("merge").IsObject()) {
+		// botocore processes only the "merge" key; an extras file without one changes nothing.
+		return path;
+	}
+	auto model_doc = ParseJson(out, path.c_str());
+	model_doc.DeepMerge(merge.GetObject("merge"));
+	out = FromAws(model_doc.View().WriteCompact());
+	return path;
+}
+
 string InflateBakedAwsBlob(const BakedAwsBlob &blob) {
 	// A blob is split into string-literal chunks (aws_baked_models.hpp explains why), so
 	// stream them through one z_stream rather than reassembling a contiguous buffer.
@@ -1082,10 +1111,10 @@ AwsRawModelFiles ReadAwsRawModelFiles(ClientContext &context, const AwsServiceMo
 	}
 	result.api_version = version;
 	auto version_dir = fs.JoinPath(service_dir, version);
-	TryReadAwsModelFile(fs, version_dir, "service-2", result.service_json);
-	TryReadAwsModelFile(fs, version_dir, "paginators-1", result.paginators_json);
-	TryReadAwsModelFile(fs, version_dir, "waiters-2", result.waiters_json);
-	TryReadAwsModelFile(fs, version_dir, "endpoint-rule-set-1", result.ruleset_json);
+	ReadAwsModelFileWithExtras(fs, version_dir, "service-2", result.service_json);
+	ReadAwsModelFileWithExtras(fs, version_dir, "paginators-1", result.paginators_json);
+	ReadAwsModelFileWithExtras(fs, version_dir, "waiters-2", result.waiters_json);
+	ReadAwsModelFileWithExtras(fs, version_dir, "endpoint-rule-set-1", result.ruleset_json);
 	return result;
 }
 
@@ -1327,13 +1356,13 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 			if (!version.empty()) {
 				auto version_dir = fs.JoinPath(service_dir, version);
 				string service_json;
-				auto service_json_path = TryReadAwsModelFile(fs, version_dir, "service-2", service_json);
+				auto service_json_path = ReadAwsModelFileWithExtras(fs, version_dir, "service-2", service_json);
 				string paginators_json;
-				TryReadAwsModelFile(fs, version_dir, "paginators-1", paginators_json);
+				ReadAwsModelFileWithExtras(fs, version_dir, "paginators-1", paginators_json);
 				auto parsed =
 				    ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json, service_json_path);
 				string ruleset_json;
-				if (!TryReadAwsModelFile(fs, version_dir, "endpoint-rule-set-1", ruleset_json).empty()) {
+				if (!ReadAwsModelFileWithExtras(fs, version_dir, "endpoint-rule-set-1", ruleset_json).empty()) {
 					parsed->endpoint_ruleset_json = std::move(ruleset_json);
 				}
 				parsed->source_path = source;

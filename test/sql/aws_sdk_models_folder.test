@@ -1,11 +1,13 @@
 # name: test/sql/aws_sdk_models_folder.test
-# description: The file forms of a models-source folder: service-2.json vs service-2.json.gz.
+# description: The file forms of a models-source folder: service-2.json[.gz] and sdk-extras.
 # group: [sql]
 
 #              A botocore-layout folder may carry each model file plain or gzipped
 #              (pip-installed botocore ships only the .json.gz form; a git checkout and the
-#              AWS CLI v2 keep plain JSON). Everything here is offline: dry_run requests and
-#              bind-time schemas against the fixtures in test/data/aws_models_gz.
+#              AWS CLI v2 keep plain JSON), plus *.sdk-extras.json overlays that botocore's
+#              loader deep-merges over the model. Everything here is offline: dry_run
+#              requests and bind-time schemas against the fixtures in
+#              test/data/aws_models_gz and test/data/aws_models_extras.
 
 # The aws_sdk_* functions are not in core's autoload function table, so they cannot be
 # autoload-resolved; `require aws` must load the freshly built extension itself.
@@ -93,3 +95,39 @@ statement error
 FROM aws_sdk_call('gzsv list-widgets', options := {models_source: 'test/data/aws_models_gz', dry_run: true});
 ----
 <REGEX>:.*unknown AWS service 'gzsv'.*gzsvc.*
+
+#===----------------------------------------------------------------------===#
+# *.sdk-extras.json overlays merge over the model at load, exactly as botocore's
+# loader does (loaders.py ExtrasProcessor / utils.py deep_merge). The fixture's
+# service-2 extras ADD a member (the rds-family SourceRegion shape of change) and
+# OVERRIDE a shape's type (the s3 Expires string -> timestamp shape of change);
+# the paginators-1 extras contribute the whole pagination entry.
+#===----------------------------------------------------------------------===#
+
+# The extras-added input member serializes like any modeled member ...
+query I
+SELECT call_request.body
+FROM aws_sdk_call('extrasvc get-item', inputs := {Id: 'i-1', Tag: 'blue'},
+                  options := {models_source: 'test/data/aws_models_extras', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://extrasvc.example.com'});
+----
+{"Id":"i-1","Tag":"blue"}
+
+# ... and the overridden shape type reaches the bind-time schema: the base model types
+# ValidUntil a plain string, the extras make it a timestamp.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('extrasvc get-item',
+    inputs := {Id: 'i-1'}, options := {models_source: 'test/data/aws_models_extras'}))
+WHERE column_name = 'ValidUntil';
+----
+ValidUntil	TIMESTAMP WITH TIME ZONE
+
+# The paginator exists only in paginators-1.sdk-extras.json (the base pagination map is
+# empty, and PageToken/NextPageToken is not a convention token pair): the unnested
+# per-item schema proves the overlay was merged.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('extrasvc list-items',
+    options := {models_source: 'test/data/aws_models_extras'}));
+----
+call_status
+Id

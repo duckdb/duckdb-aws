@@ -78,6 +78,11 @@ public:
 	JsonValue &WithObject(const std::string &key, const JsonValue &value);
 	JsonValue &WithNull(const std::string &key);
 
+	//! botocore's deep_merge (utils.py): a key that is an object on both sides merges
+	//! recursively, every other key takes `extra`'s value; existing keys keep their
+	//! position, new keys append. A non-object `extra` (or an empty one) is a no-op.
+	void DeepMerge(const JsonView &extra);
+
 	JsonValue &AsString(const std::string &value);
 	JsonValue &AsBool(bool value);
 	JsonValue &AsInteger(int value);

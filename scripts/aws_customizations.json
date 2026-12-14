@@ -46,6 +46,14 @@
   },
 
   "model_patches": {
+    "model_patches_comment": [
+      "drop_member: the rds-family SourceRegion members exist only through botocore's",
+      "service-2.sdk-extras.json overlays (folded into models at load and into the bake),",
+      "and feed the inject_presigned_url_rds handler - a skipped customization: botocore",
+      "POPS the member and presigns, it never goes on the wire. Dropping the member at",
+      "load keeps the loud unknown-member refusal both baked and from a folder source.",
+      "ec2 CopySnapshot's SourceRegion is a real modeled member and is NOT dropped."
+    ],
     "s3": [
       {"kind": "strip_uri_label", "label": "Bucket", "when": "ruleset_present",
        "handler": "remove_bucket_from_url_paths_from_model"}
@@ -55,6 +63,30 @@
        "handler": "remove_bucket_from_url_paths_from_model"},
       {"kind": "strip_host_prefix", "prefix": "{AccountId}.", "when": "ruleset_present",
        "handler": "remove_accid_host_prefix_from_model"}
+    ],
+    "rds": [
+      {"kind": "drop_member", "shape": "CopyDBClusterSnapshotMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "CreateDBClusterMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "CopyDBSnapshotMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "CreateDBInstanceReadReplicaMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "StartDBInstanceAutomatedBackupsReplicationMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"}
+    ],
+    "docdb": [
+      {"kind": "drop_member", "shape": "CopyDBClusterSnapshotMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "CreateDBClusterMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"}
+    ],
+    "neptune": [
+      {"kind": "drop_member", "shape": "CopyDBClusterSnapshotMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"},
+      {"kind": "drop_member", "shape": "CreateDBClusterMessage", "member": "SourceRegion",
+       "handler": "inject_presigned_url_rds"}
     ]
   },
 
@@ -184,7 +216,7 @@
 
   "skipped": [
     {"handler": "inject_presigned_url_ec2 / inject_presigned_url_rds",
-     "reason": "the SourceRegion trigger exists only in botocore's service-2.sdk-extras.json, never in the service model, so the interpreter rejects it loudly as an unknown member and the broken path is unreachable; cross-region encrypted copies work by passing the modeled PreSignedUrl explicitly. The directive's presign_member rule kind stays unbaked for the same reason: its trigger member cannot pass overlay validation against the models"},
+     "reason": "the rds-family SourceRegion trigger exists only through botocore's service-2.sdk-extras.json overlays, and botocore pops it client-side (it never goes on the wire); since the extras are folded into the models, the drop_member model patches above remove the member again at load, so the interpreter keeps rejecting it loudly as an unknown member and the broken path stays unreachable - for the baked models and folder sources alike. Cross-region encrypted copies work by passing the modeled PreSignedUrl explicitly; ec2 CopySnapshot's modeled SourceRegion stays accepted and on the wire, exactly as botocore serializes it"},
     {"handler": "add_expect_header",
      "reason": "Expect: 100-continue is transport negotiation, not a wire requirement; bodies here are buffered wholes and DuckDB's HTTP layer does not implement 100-continue; the conformance harness strips it on both sides"},
     {"handler": "add_retry_headers",
