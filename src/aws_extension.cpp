@@ -17,26 +17,59 @@
 #include "system_tables_resource.hpp"
 #include "create_aws_legacy_function_stubs.hpp"
 #include "aws_sdk_models.hpp"
+#include "aws_sdk_models_seams.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/logging/log_manager.hpp"
+#include "duckdb/logging/log_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
-#include <aws/core/Aws.h>
-#include <mutex>
-#include <aws/core/auth/AWSCredentialsProviderChain.h>
-#include <aws/core/client/ClientConfiguration.h>
+#include <chrono>
 
 namespace duckdb {
 
-//! LOAD can run for several databases of one process at the same time (duckdb/duckdb#28518). The SDK's initialization
-//! is process state and is not thread safe, so it happens exactly once per process; the extension never shuts it down.
-static void InitAwsSdkOnce() {
-	static std::once_flag initialized;
-	std::call_once(initialized, [] {
-		Aws::SDKOptions options;
-		Aws::InitAPI(options);
-	});
-}
+namespace {
+
+//! Stage timer for LoadInternal, reporting through DuckDB's logger as log type "aws" at INFO
+//! level: `CALL enable_logging(level = 'info')` before `LOAD aws` and the per-stage times land in
+//! duckdb_logs as type "aws" (scripts/init_profile/measure_load.sh; the LOAD registers the type,
+//! so it cannot be named in enable_logging before it). When logging is off - the default - the
+//! only cost is the ShouldLog check in the constructor.
+struct InitProfiler {
+	static constexpr const char *LOG_TYPE = "aws";
+	InitProfiler(DatabaseInstance &db, const char *total_label)
+	    : logger(Logger::Get(db)), enabled(logger.ShouldLog(LOG_TYPE, LogLevel::LOG_INFO)), label(total_label),
+	      start(std::chrono::steady_clock::now()), last(start) {
+	}
+	void Stage(const char *name) {
+		if (!enabled) {
+			return;
+		}
+		auto now = std::chrono::steady_clock::now();
+		Write(name, now - last);
+		last = now;
+	}
+	~InitProfiler() {
+		if (!enabled) {
+			return;
+		}
+		Write(label, std::chrono::steady_clock::now() - start);
+	}
+	void Write(const char *name, std::chrono::steady_clock::duration elapsed) {
+		logger.WriteLog(LOG_TYPE, LogLevel::LOG_INFO,
+		                StringUtil::Format("LoadInternal stage %s: %.3f ms", name,
+		                                   std::chrono::duration<double, std::milli>(elapsed).count()));
+	}
+	Logger &logger;
+	bool enabled;
+	const char *label;
+	std::chrono::steady_clock::time_point start;
+	std::chrono::steady_clock::time_point last;
+};
+
+} // namespace
 
 //! SET-time validation of aws_sdk_models_source: the three accepted forms are 'baked', the
 //! reserved 'cli' (refused as not implemented) and an existing botocore-layout folder. A
@@ -51,8 +84,21 @@ static void SetAwsSdkModelsSource(ClientContext &context, SetScope, Value &param
 	parameter = Value(NormalizeAwsModelsSource(fs, value, "aws_sdk_models_source"));
 }
 
+//! aws_sdk_initialized(): test support for the lazy SDK init (docs/init_cost.md).
+static void AwsSdkInitializedFunction(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<bool>(result)[0] = IsAwsSdkInitialized();
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
-	InitAwsSdkOnce();
+	// The "aws" log type: `CALL enable_logging('aws')` must know it before anything logs under it.
+	loader.GetDatabaseInstance().GetLogManager().RegisterLogType(
+	    make_uniq<LogType>(InitProfiler::LOG_TYPE, LogLevel::LOG_INFO));
+	InitProfiler profile(loader.GetDatabaseInstance(), "TOTAL");
+	// Aws::InitAPI is NOT called here: it is deferred to the first code path that needs the
+	// SDK (EnsureAwsSdkInitialized in aws_client.hpp), which keeps LOAD at a few ms. Nothing
+	// below may construct SDK clients, providers or configurations.
+	profile.Stage("sdk init (deferred, no-op)");
 
 	// Opt-in on native, where the default keeps the AWS SDK's own HTTP client; defaults to true
 	// under wasm, where the bridge is the only path and the setting is otherwise ignored.
@@ -73,9 +119,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterDuckDBAwsHttpClientFactory(loader.GetDatabaseInstance());
 
 	CreateAwsSecretFunctions::InitializeCurlCertificates(loader.GetDatabaseInstance());
+	profile.Stage("http factory + network fns");
 	CreateAwsLegacyFunctionStubs::Register(loader);
 	CreateAwsSecretFunctions::Register(loader);
 	AwsDefaultSecretStorage::Register(loader);
+	profile.Stage("secret functions + storage");
 
 	// `TYPE redshift_postgres`: this extension's Redshift-over-Postgres attach, by cluster id or ARN.
 	Redshift::RegisterStorageExtension(loader);
@@ -86,12 +134,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// `ATTACH 'arn:aws:...'` dispatches to the type serving the ARN's service; `TYPE redshift` is the redshift
 	// extension from aws.amazon.com, loaded on first use.
 	ArnStorage::RegisterStorageExtension(loader);
+	profile.Stage("storage extensions");
 
 	CloudFormationFunctions::Register(loader);
 	S3Functions::Register(loader);
 	// The aws.s3.bucket external-resource type, built on those functions.
 	S3Resource::Register(loader);
 	CloudFormationStackResource::Register(loader);
+	profile.Stage("cf + s3 functions/resources");
 
 	// Listing + lifecycle over the S3 Tables control plane.
 	S3TablesFunctions::Register(loader);
@@ -103,6 +153,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	S3MetadataFunctions::Register(loader);
 	SystemTablesFunctions::Register(loader);
 	SystemTablesResource::Register(loader);
+	profile.Stage("s3tables + system tables");
 
 	// aws_sdk_call: the model-driven interpreter for AWS API calls, and its companions.
 	// GLOBAL scope for the same reason as aws_network_calls_via_duckdb: table functions resolve
@@ -116,6 +167,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "'cli' (reserved, not implemented yet).",
 	                        LogicalType::VARCHAR, Value("baked"), SetAwsSdkModelsSource, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
+	ScalarFunction initialized_fn("aws_sdk_initialized", {}, LogicalType::BOOLEAN, AwsSdkInitializedFunction);
+	initialized_fn.SetVolatile();
+	loader.RegisterFunction(
+	    Documented(std::move(initialized_fn),
+	               "Test support: whether aws-sdk-cpp has been initialized in this process. LOAD defers "
+	               "Aws::InitAPI to the first code path that needs the SDK (docs/init_cost.md); the "
+	               "model-driven interpreter path must never trip it. Not part of the stable surface.",
+	               "SELECT aws_sdk_initialized()", "aws_sdk-test"));
+	profile.Stage("aws_sdk_call functions");
 #ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
 	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build
 	// option is ON (test builds); release builds do not carry them.
@@ -123,6 +183,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterAwsXmlTests(loader);
 	RegisterAwsSdkCustomizationTests(loader);
 #endif
+	profile.Stage("test functions");
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

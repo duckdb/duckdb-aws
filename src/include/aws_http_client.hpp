@@ -26,6 +26,10 @@ static constexpr bool AWS_NETWORK_VIA_DUCKDB_DEFAULT = false;
 //! extension load, BEFORE any AWS client is constructed.
 void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db);
 
+//! Whether EnsureAwsSdkInitialized has run in this process. Test support: the lazy-init
+//! guard asserts the interpreter path never trips it (aws_sdk_initialized()).
+bool IsAwsSdkInitialized();
+
 //! Binds AWS SDK client construction on the current thread to a DatabaseInstance.
 //!
 //! Aws::Http::SetHttpClientFactory is process-global and CreateHttpClient() is handed

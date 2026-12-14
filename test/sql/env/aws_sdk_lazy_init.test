@@ -1,0 +1,62 @@
+# name: test/sql/env/aws_sdk_lazy_init.test
+# description: LOAD aws and the interpreter path must not initialize aws-sdk-cpp
+# group: [env]
+
+#              Aws::InitAPI is deferred to the first code path that needs the SDK
+#              (docs/init_cost.md). A real interpreted call (bind, sign, send, parse
+#              against the local stub) runs end to end with the SDK untouched; a
+#              credential_chain secret is what finally trips it. Run via
+#              scripts/aws_sdk_call_test/run_stub_tests.sh.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# LOAD alone must leave the SDK uninitialized.
+query I
+SELECT aws_sdk_initialized();
+----
+false
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# A full interpreted round trip: model lookup, config-secret credentials, SigV4 signing,
+# HTTP via DuckDB's transport, response parsing - none of it may touch the SDK.
+query II
+SELECT call_status.ok, name
+FROM aws_sdk_call('s3tables list-table-buckets', inputs := {maxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
+LIMIT 1;
+----
+true	b0
+
+query I
+SELECT aws_sdk_initialized();
+----
+false
+
+# The credential_chain provider is SDK machinery: creating one initializes the SDK.
+# VALIDATION 'none': the chain CONSTRUCTION is the point, not whether this environment
+# can resolve credentials through it.
+statement ok
+CREATE SECRET chain_secret (TYPE aws, PROVIDER credential_chain, CHAIN 'env', VALIDATION 'none');
+
+query I
+SELECT aws_sdk_initialized();
+----
+true
