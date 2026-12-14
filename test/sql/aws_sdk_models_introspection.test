@@ -1,0 +1,170 @@
+# name: test/sql/aws_sdk_models_introspection.test
+# description: aws_sdk_models_sources() and aws_sdk_models() - the configured source as rows.
+# group: [sql]
+
+# The aws_sdk_* functions are not in core's autoload function table, so they cannot be
+# autoload-resolved; `require aws` must load the freshly built extension itself.
+require no_extension_autoloading "EXPECTED: aws_sdk_models is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+# this test is offline by construction, an HTTP-looking failure is a real bug.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+#===----------------------------------------------------------------------===#
+# The default source: one 'baked' row whose counts and provenance are exactly
+# aws_sdk_models_version()'s.
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT position, source, location, "exists",
+       service_count = (aws_sdk_models_version()).service_count
+   AND botocore_version = (aws_sdk_models_version()).botocore_version
+FROM aws_sdk_models_sources();
+----
+1	baked	NULL	true	true
+
+# One row per baked service, locations NULL; the model cache is process-wide, so `loaded`
+# is asserted only through its monotone side: a call loads its service's model.
+query I
+SELECT count(*) = (aws_sdk_models_version()).service_count
+   AND count(*) FILTER (source != 'baked' OR location IS NOT NULL) = 0
+FROM aws_sdk_models();
+----
+true
+
+# The false leg of the flip below relies on nothing else in this unittest process ever
+# touching workmail: the baked cache is process-wide and never evicted, so workmail is
+# reserved to this file - no other test may call it.
+query I
+SELECT loaded FROM aws_sdk_models() WHERE service = 'workmail';
+----
+false
+
+query I
+SELECT call_status.ok FROM aws_sdk_call('workmail list-groups',
+    inputs := {OrganizationId: 'm-0123456789abcdef0123456789abcdef'},
+    options := {dry_run: true, region: 'us-east-1', endpoint: 'https://workmail.us-east-1.amazonaws.com'});
+----
+true
+
+query III
+SELECT api_version, source, loaded FROM aws_sdk_models() WHERE service = 'workmail';
+----
+2017-10-01	baked	true
+
+#===----------------------------------------------------------------------===#
+# A folder source: one 'path' row; the listing walks the folder (gz forms count,
+# version dirs without a service model do not), and `loaded` tracks its cache.
+#===----------------------------------------------------------------------===#
+
+statement ok
+SET GLOBAL aws_sdk_models_source = 'test/data/aws_models_gz';
+
+# No botocore package or checkout wraps the fixture folder: botocore_version is NULL.
+query IIIII
+SELECT position, source, location LIKE '%aws_models_gz', "exists", service_count
+FROM aws_sdk_models_sources();
+----
+1	path	true	true	2
+
+# gzsvc resolves 2024-01-01: the newer 2025-06-01 directory carries no service model.
+query IIII
+SELECT service, api_version, source, location LIKE '%aws_models_gz'
+FROM aws_sdk_models() ORDER BY service;
+----
+bothsvc	2024-01-01	path	true
+gzsvc	2024-01-01	path	true
+
+query I
+SELECT loaded FROM aws_sdk_models() WHERE service = 'gzsvc';
+----
+false
+
+query I
+SELECT call_status.ok FROM aws_sdk_call('gzsvc list-widgets', inputs := {Prefix: 'a'},
+    options := {dry_run: true, region: 'us-east-1', endpoint: 'https://gzsvc.example.com'});
+----
+true
+
+query I
+SELECT loaded FROM aws_sdk_models() WHERE service = 'gzsvc';
+----
+true
+
+#===----------------------------------------------------------------------===#
+# all_sources := true appends what is still cached under OTHER sources: a SET
+# never evicts, and the loader records where each model came from.
+#===----------------------------------------------------------------------===#
+
+# Still configured on the gz folder: workmail (baked, loaded above) is not in the plain
+# listing but rides along under all_sources, loaded by definition.
+query I
+SELECT count(*) FROM aws_sdk_models() WHERE service = 'workmail';
+----
+0
+
+query IIII
+SELECT service, api_version, source, loaded
+FROM aws_sdk_models(all_sources := true) WHERE service = 'workmail';
+----
+workmail	2017-10-01	baked	true
+
+# The gz folder's own cached entry stays the configured row, not a duplicate.
+query I
+SELECT count(*) FROM aws_sdk_models(all_sources := true) WHERE service = 'gzsvc';
+----
+1
+
+#===----------------------------------------------------------------------===#
+# The botocore_version probe: a pip-installed botocore names its package version
+# (data/ sits inside the botocore package, whose __init__.py carries __version__).
+# The git-checkout probe (HEAD's commit) is exercised by the cli harness,
+# scripts/aws_models_cli_source_test.sh.
+#===----------------------------------------------------------------------===#
+
+statement ok
+SET GLOBAL aws_sdk_models_source = 'test/data/aws_models_pip/botocore/data';
+
+query III
+SELECT source, service_count, botocore_version FROM aws_sdk_models_sources();
+----
+path	1	1.99.0-fixture
+
+query II
+SELECT service, api_version FROM aws_sdk_models();
+----
+pipsvc	2024-01-01
+
+statement ok
+SET GLOBAL aws_sdk_models_source = 'baked';
+
+# Back on the default: the one 'baked' row again, and the folder models stay reachable
+# only through all_sources.
+query I
+SELECT count(*) FROM aws_sdk_models_sources();
+----
+1
+
+query I
+SELECT count(*) >= 1 FROM aws_sdk_models(all_sources := true)
+WHERE service = 'gzsvc' AND source = 'path' AND loaded;
+----
+true

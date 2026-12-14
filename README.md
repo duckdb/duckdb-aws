@@ -791,6 +791,19 @@ The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; s
   generated_service_count)` - `service_count` is what this build compiled in,
   `generated_service_count` what the generator emitted (they differ only when
   `AWS_BAKED_SERVICES` restricts the set).
+- `aws_sdk_models_sources()` lists the places the configured source reads, one row per
+  place in precedence order: `position`, `source` (`baked`/`cli`/`path`), `location` (the
+  folder; NULL for the baked models), `exists`, `service_count`, and `botocore_version`
+  when something readable names the revision — the baked models answer their generator's
+  version, a git checkout HEAD's commit, a pip-installed botocore its package version, the
+  AWS CLI v2 bundle nothing (NULL). `baked` and a folder are one row; `cli` is one row per
+  search-path folder.
+- `aws_sdk_models()` lists the services the configured source offers, one row per service:
+  `service`, its latest `api_version`, `source`, `location` (the folder the service
+  resolves from — under `cli`, the first search-path folder carrying it) and `loaded`
+  (whether the model is already parsed into the cache). `aws_sdk_models(all_sources :=
+  true)` appends every model still cached under a source that is *not* the configured one:
+  switching sources never evicts a cache, and this shows what the other caches hold.
 - `aws_sdk_models_source` picks where the models come from. The default, `baked`, is the
   set compiled into the extension. `SET aws_sdk_models_source = '/path/to/botocore/data'`
   switches to a local folder in botocore layout
