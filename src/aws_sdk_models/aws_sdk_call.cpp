@@ -87,7 +87,7 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 	auto op_string = StringValue::Get(input.inputs[0]);
 
 	result->options = ParseAwsSdkCallOptions(NamedParam(input, "options"));
-	result->op = ResolveAwsSdkOp(context, op_string, result->options.models_path);
+	result->op = ResolveAwsSdkOp(context, op_string, result->options.models_source);
 	auto &model = *result->op.model;
 	auto &operation = *result->op.operation;
 
@@ -203,7 +203,7 @@ unique_ptr<FunctionData> AwsSdkCallBind(ClientContext &context, TableFunctionBin
 		// Exactly one member of a union is ever set, so one column per member would be a row of
 		// NULLs with a single value - there is no faithful columns shape for it. No real AWS
 		// service models a union OUTPUT today (unions appear nested, which STRUCT columns carry
-		// fine); reachable only through a models_path service, and variant mode handles it.
+		// fine); reachable only through a models_source service, and variant mode handles it.
 		throw InvalidInputException(
 		    "aws_sdk_call: the output of '%s' is a union shape, which columns mode cannot represent; "
 		    "use output_format := 'variant'",
@@ -825,7 +825,7 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 		// Its tree is built from the raw page JSON; the typed form would go unread.
 		job.options.typed_pages = false;
 		job.options.json_pages = true;
-		job.op = AwsSdkCall::Resolve(context, StringValue::Get(op_value), job.options.models_path);
+		job.op = AwsSdkCall::Resolve(context, StringValue::Get(op_value), job.options.models_source);
 		// The auth class is part of the key: resolution skips credentials for an auth-none op
 		// with no named secret but THROWS for a signed op, so an auth-none row's null
 		// resolution must never be reused by a signed row. The modeled target is part of the
@@ -882,7 +882,7 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 	for (idx_t i = 0; i < count; i++) {
 		auto service = args.data[0].GetValue(i);
 		auto params = args.data[1].GetValue(i);
-		auto models_path = args.ColumnCount() > 2 ? args.data[2].GetValue(i) : Value();
+		auto models_source = args.ColumnCount() > 2 ? args.data[2].GetValue(i) : Value();
 		if (service.IsNull()) {
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
@@ -890,7 +890,7 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 		JsonValue reply;
 		try {
 			auto model = LoadAwsServiceModel(context, StringValue::Get(service),
-			                                 models_path.IsNull() ? string() : StringValue::Get(models_path));
+			                                 models_source.IsNull() ? string() : StringValue::Get(models_source));
 			auto resolved =
 			    ResolveAwsEndpointRulesRaw(*model, params.IsNull() ? string("{}") : StringValue::Get(params));
 			reply.WithString("url", ToAws(resolved.url));
@@ -957,7 +957,7 @@ void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) 
 		auto headers_json = args.data[2].GetValue(i);
 		auto body = args.data[3].GetValue(i);
 		auto body_is_base64 = args.data[4].GetValue(i);
-		auto models_path = args.ColumnCount() > 5 ? args.data[5].GetValue(i) : Value();
+		auto models_source = args.ColumnCount() > 5 ? args.data[5].GetValue(i) : Value();
 		if (op.IsNull() || status.IsNull()) {
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
@@ -979,9 +979,9 @@ void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) 
 				body_text = Blob::FromBase64(string_t(body_text));
 			}
 		}
-		auto reply = AwsSdkParseResponse(context, StringValue::Get(op),
-		                                 status.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>(), headers,
-		                                 body_text, models_path.IsNull() ? string() : StringValue::Get(models_path));
+		auto reply = AwsSdkParseResponse(
+		    context, StringValue::Get(op), status.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>(), headers,
+		    body_text, models_source.IsNull() ? string() : StringValue::Get(models_source));
 		result.SetValue(i, Value(FromAws(reply.View().WriteCompact())));
 	}
 }
@@ -1106,7 +1106,7 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "`options` "
 	    "how the call is made (region, endpoint, secret, retry, timeout, paginate, max_items, page_size, "
 	    "empty_status, on_error, dry_run, "
-	    "models_path). The synthetic "
+	    "models_source). The synthetic "
 	    "call_status column always comes first. "
 	    "There are two error channels: a SERVICE error becomes a row whose call_status tells the story "
 	    "(on_error := 'raise' turns it into an exception), while bind-time refusals - an unknown "
@@ -1180,7 +1180,7 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	loader.RegisterFunction(Documented(
 	    std::move(parse_set),
 	    "Parses a raw AWS HTTP response offline, exactly as aws_sdk_call would: "
-	    "aws_sdk_parse_response(op, status, headers_json, body, body_is_base64 [, models_path]) returns the parsed "
+	    "aws_sdk_parse_response(op, status, headers_json, body, body_is_base64 [, models_source]) returns the parsed "
 	    "output or error tree as a JSON document. No network; built for response-parity harnesses and debugging. "
 	    "This entry has no request context, so request-dependent response customizations model the AUTOMATIC case: "
 	    "an S3 listing is URL-decoded as if aws_sdk_call had injected EncodingType=url itself (a live call where "
@@ -1204,7 +1204,7 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	loader.RegisterFunction(Documented(
 	    std::move(resolve_set),
 	    "Runs the service's endpoint-rules engine offline, exactly as aws_sdk_call would: "
-	    "aws_sdk_resolve_endpoint(service, params_json [, models_path]) takes the raw ruleset parameters "
+	    "aws_sdk_resolve_endpoint(service, params_json [, models_source]) takes the raw ruleset parameters "
 	    "(Region, UseFIPS, UseDualStack, Endpoint, ...) as a JSON object and returns the resolved endpoint - "
 	    "url, signing name/region and auth-scheme notes - as a JSON document. No call is made.",
 	    "SELECT aws_sdk_resolve_endpoint('s3tables', '{\"Region\": \"eu-central-1\"}')", "aws_sdk"));

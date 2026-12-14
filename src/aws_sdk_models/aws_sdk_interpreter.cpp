@@ -870,7 +870,7 @@ JsonValue AwsJsonResponseBodyToCanonical(const AwsServiceModel &model, const Aws
 			}
 			return result;
 		}
-		// Model defect, and models are user input (models_path): an input error, never INTERNAL.
+		// Model defect, and models are user input (models_source): an input error, never INTERNAL.
 		throw InvalidInputException("output shape '%s' names payload member '%s' that does not exist",
 		                            output_shape.name, output_shape.payload);
 	}
@@ -1034,7 +1034,7 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 		}
 		auto end = uri_template.find('}', i);
 		if (end == string::npos) {
-			// Model defect, and models are user input (models_path): an input error.
+			// Model defect, and models are user input (models_source): an input error.
 			throw InvalidInputException("malformed requestUri template '%s' (unclosed '{')", uri_template);
 		}
 		auto label = uri_template.substr(i + 1, end - i - 1);
@@ -1051,7 +1051,7 @@ void AwsExpandRequestUri(const string &uri_template, const AwsShape &input_shape
 			}
 		}
 		if (!member) {
-			// Model defect, and models are user input (models_path): an input error.
+			// Model defect, and models are user input (models_source): an input error.
 			throw InvalidInputException("requestUri label '%s' has no matching uri member", label);
 		}
 		if (!inputs.KeyExists(ToAws(member->name)) || inputs.GetObject(ToAws(member->name)).IsNull()) {
@@ -1786,8 +1786,11 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 			result.endpoint = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
 		} else if (key == "secret") {
 			result.secret = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
-		} else if (key == "models_path") {
-			result.models_path = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		} else if (key == "models_source") {
+			result.models_source = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+			// Spelling only ('' and the reserved 'cli' are refused here); a folder value is
+			// resolved and required to exist at op resolution, where a FileSystem is at hand.
+			CheckAwsModelsSourceSpelling(result.models_source, "options.models_source");
 		} else if (key == "retry") {
 			if (value.type().IsNumeric()) {
 				result.retries = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
@@ -1879,7 +1882,7 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 		} else {
 			throw InvalidInputException("aws_sdk_call: unknown option '%s'. Known options: region, endpoint, secret, "
 			                            "retry, timeout, paginate, max_items, page_size, empty_status, on_error, "
-			                            "dry_run, models_path, max_body_size, "
+			                            "dry_run, models_source, max_body_size, "
 			                            "fips, dualstack, force_path_style, accelerate, disable_request_compression, "
 			                            "request_min_compression_size_bytes",
 			                            entry.first);
@@ -1892,7 +1895,7 @@ AwsCallOptions ParseAwsSdkCallOptions(const Value &options) {
 // Public: op resolution, input normalization
 //===--------------------------------------------------------------------===//
 
-AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string &models_path_option) {
+AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string &models_source_option) {
 	auto trimmed = StringUtil::Replace(op, "\t", " ");
 	StringUtil::Trim(trimmed);
 	auto space = trimmed.find(' ');
@@ -1906,16 +1909,18 @@ AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string 
 	auto op_name = trimmed.substr(space + 1);
 	StringUtil::Trim(op_name);
 
-	auto models_path = models_path_option;
-	if (models_path.empty()) {
+	// The per-call option wins outright; absent, the aws_sdk_models_source setting decides
+	// (default 'baked'). Whatever is configured is the ONLY model source.
+	auto models_source = models_source_option;
+	if (models_source.empty()) {
 		Value setting;
-		if (context.TryGetCurrentSetting("aws_sdk_models_path", setting) && !setting.IsNull()) {
-			models_path = StringValue::Get(setting);
+		if (context.TryGetCurrentSetting("aws_sdk_models_source", setting) && !setting.IsNull()) {
+			models_source = StringValue::Get(setting);
 		}
 	}
 
 	AwsSdkOp result;
-	result.model = LoadAwsServiceModel(context, service, models_path);
+	result.model = LoadAwsServiceModel(context, service, models_source);
 	result.operation = &result.model->RequireOperation(op_name);
 	// The trait gate's unconditional part: refuse an operation whose op-level or OUTPUT
 	// traits the interpreter does not implement - at resolve time, before anything could
@@ -2857,8 +2862,8 @@ AwsSdkCallResult ExecuteAwsSdkCall(DatabaseInstance &db, const AwsServiceModel &
 
 JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t status,
                               const case_insensitive_map_t<string> &headers, const string &body,
-                              const string &models_path) {
-	auto resolved_op = ResolveAwsSdkOp(context, op, models_path); // the trait gate applies here too
+                              const string &models_source) {
+	auto resolved_op = ResolveAwsSdkOp(context, op, models_source); // the trait gate applies here too
 	auto &model = *resolved_op.model;
 	auto &operation = *resolved_op.operation;
 	JsonValue reply;

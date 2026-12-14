@@ -37,7 +37,10 @@ struct AwsCallOptions {
 	//! endpoint for the region - see ResolveAwsSdkEndpoint.
 	string endpoint;
 	string secret;
-	string models_path;
+	//! Where service models come from: "" (the aws_sdk_models_source setting decides, default
+	//! 'baked'), 'baked' (the models compiled into the extension), or a botocore-layout folder
+	//! that is then the ONLY model source. 'cli' is reserved and refused.
+	string models_source;
 	//! Attempts beyond the first; -1 keeps the default (2, so 3 attempts - botocore standard
 	//! mode's max_attempts)
 	int64_t retries = -1;
@@ -289,9 +292,10 @@ struct AwsCallResult {
 class AwsSdkCall {
 public:
 	//! Resolve '<service> <kebab-case-operation>' (CLI vocabulary; the model's PascalCase also
-	//! accepted). With an empty models_path the aws_sdk_models_path setting, then the baked
-	//! models, decide what resolves. Throws InvalidInputException with candidates.
-	static AwsSdkOp Resolve(ClientContext &context, const string &op, const string &models_path = string());
+	//! accepted). With an empty models_source the aws_sdk_models_source setting decides
+	//! (default 'baked'); the configured source is the only one consulted. Throws
+	//! InvalidInputException with candidates.
+	static AwsSdkOp Resolve(ClientContext &context, const string &op, const string &models_source = string());
 
 	//! Execute one operation: validate `inputs` (a STRUCT/MAP Value or a --cli-input-json
 	//! VARCHAR; NULL for operations without required members) against the model, resolve

@@ -46,7 +46,7 @@ struct AwsCallAttemptBudget {
 AwsCallOptions ParseAwsSdkCallOptions(const Value &options);
 
 //! Resolve '<service> <kebab-case-operation>' (CLI vocabulary; the model's PascalCase also accepted).
-AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string &models_path);
+AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string &models_source);
 
 //! Validate `inputs` (a STRUCT/MAP value, or a VARCHAR holding --cli-input-json JSON) against the
 //! operation's input shape and return the canonical JSON tree, keyed by exact model member names.
@@ -116,7 +116,7 @@ string ResolveAwsSdkEndpointOverride(const AwsServiceModel &model, const AwsCall
 //! returns {"error_code", "error_message"} the way call_status would report them.
 aws_json::JsonValue AwsSdkParseResponse(ClientContext &context, const string &op, int32_t status,
                                         const case_insensitive_map_t<string> &headers, const string &body,
-                                        const string &models_path);
+                                        const string &models_source);
 
 //! One finished HTTP exchange: the status fields plus the parsed body and response headers.
 struct AwsSdkCallResult {

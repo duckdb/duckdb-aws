@@ -419,7 +419,7 @@ JsonValue XmlToJsonByShape(const AwsServiceModel &model, const string &shape_nam
 		// entries repeat under the PARENT element, so this node-scoped parser would see a single
 		// entry and no 'entry' children - an empty map, silently. No baked service models a
 		// flattened XML map; refuse loudly (the request serializer does the same for XML maps)
-		// rather than drop data for a user-supplied aws_sdk_models_path service.
+		// rather than drop data for a user-supplied aws_sdk_models_source service.
 		if (shape.flattened) {
 			throw NotImplementedException("XML response parsing of a flattened XML map ('%s') is not supported",
 			                              shape.name);
@@ -512,7 +512,7 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 	}
 
 	// S3 virtual-host addressing FALLBACK, live only for a model WITHOUT the endpoint
-	// ruleset (an old models_path checkout): /{Bucket}... becomes
+	// ruleset (an old models_source checkout): /{Bucket}... becomes
 	// https://<bucket>.s3.<region>... when the endpoint is the model's default (an override
 	// - stub, custom gateway - stays path-style, which every S3-compatible endpoint accepts)
 	// and the name is DNS-compatible. When a ruleset ships (every baked s3 does), the
@@ -710,7 +710,7 @@ aws_json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, const Aws
 			result.WithObject(ToAws(member.name), XmlToJsonByShape(model, member.shape, *root));
 			return result;
 		}
-		// Model defect, and models are user input (models_path): an input error, never INTERNAL.
+		// Model defect, and models are user input (models_source): an input error, never INTERNAL.
 		throw InvalidInputException("output shape '%s' names payload member '%s' that does not exist",
 		                            output_shape.name, output_shape.payload);
 	}

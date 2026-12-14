@@ -95,8 +95,8 @@ struct AwsShape {
 	//! NOT model order — columns-mode output columns come out alphabetically too
 	vector<AwsMember> members;
 	//! structure (baked models only): indices into `members` in MODEL-file order, which is what
-	//! rest-xml request bodies must follow (xs:sequence). Empty for a raw botocore directory
-	//! (aws_sdk_models_path), where the alphabetical `members` order stands in.
+	//! rest-xml request bodies must follow (xs:sequence). Empty for a raw botocore folder
+	//! (aws_sdk_models_source), where the alphabetical `members` order stands in.
 	vector<idx_t> xml_order;
 	//! structure: the member that is the HTTP payload ("" when the body is the whole structure)
 	string payload;
@@ -228,7 +228,7 @@ public:
 	//! metadata awsQueryCompatible: a query-origin service now speaking json/cbor; requests
 	//! carry x-amzn-query-mode: true so errors keep the legacy query error codes
 	bool query_compatible = false;
-	//! The models_path directory this model was read from; empty for a baked-in model.
+	//! The models_source folder this model was read from; empty for a baked-in model.
 	string source_path;
 	//! endpoint-rule-set-1.json ("" when the service ships none): drives endpoint resolution
 	//! through the rules engine; without it the endpointPrefix template applies.
@@ -283,11 +283,14 @@ string AwsXformName(const string &name, char separator = '-');
 //! with options.paginate := false.
 AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOperation &operation);
 
-//! Load (and cache) the model for `service`. When models_path is empty, only baked services resolve;
-//! otherwise <models_path>/<service>/<api-version>/service-2.json is read through DuckDB's FileSystem.
-//! Throws with the known candidates when the service is not found.
+//! Load (and cache) the model for `service` from `models_source`: 'baked' (or "", the C++
+//! default) resolves only baked services; anything else is a botocore-layout folder
+//! (<folder>/<service>/<api-version>/service-2.json, read through DuckDB's FileSystem) and is
+//! then the ONLY model source - a service the folder does not contain is unknown even when a
+//! baked model of it exists. Throws with the configured source's candidates when the service
+//! is not found.
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
-                                                      const string &models_path);
+                                                      const string &models_source);
 
 //! The DNS suffix for a region, from the baked partitions.json ("amazonaws.com", "amazonaws.com.cn", ...).
 string AwsDnsSuffixForRegion(const string &region);
@@ -295,7 +298,7 @@ string AwsDnsSuffixForRegion(const string &region);
 //! The raw model files of a loaded service, for the SQL contract surface
 //! (aws_sdk_model_files and friends). Read from the baked blobs when the model is baked
 //! (minified, documentation stripped, memberOrder injected - the bake's form), else from
-//! the models_path directory the model was loaded from (verbatim file bytes). A file the
+//! the models_source folder the model was loaded from (verbatim file bytes). A file the
 //! source does not carry is an empty string.
 struct AwsRawModelFiles {
 	//! The api-version DIRECTORY name (what AWS_DATA_PATH layouts key by); for a baked
@@ -313,7 +316,19 @@ string InflateBakedAwsBlob(const BakedAwsBlob &blob);
 
 class FileSystem;
 
-//! The latest api-version directory under <models_path>/<service>, "" when the service has
+//! Validate the spelling of an aws_sdk_models_source value without touching the filesystem:
+//! the empty string is refused with a message listing the three accepted forms, and the
+//! reserved word 'cli' is refused as not implemented. `where` names the input in the message
+//! ("aws_sdk_models_source" or "options.models_source").
+void CheckAwsModelsSourceSpelling(const string &value, const string &where);
+
+//! Normalize an aws_sdk_models_source value: 'baked' (case-insensitive) becomes the canonical
+//! 'baked'; 'cli' and the empty string throw (CheckAwsModelsSourceSpelling); anything else is
+//! a folder, resolved to an absolute path (the absolute path is also the model cache key) and
+//! required to exist. A folder named like a keyword is reachable as './cli' or './baked'.
+string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const string &where);
+
+//! The latest api-version directory under <models_source>/<service>, "" when the service has
 //! none — the resolution order every model-taking function (and the services lister) uses.
 string LatestApiVersionDir(FileSystem &fs, const string &service_dir);
 

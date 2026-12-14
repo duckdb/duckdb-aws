@@ -258,7 +258,7 @@ AwsShape ParseShape(const string &name, JsonView def, const string &service, con
 			// here. JSON bodies and query form bodies are order-insensitive on the wire; rest-xml
 			// bodies are not (xs:sequence), which is why the BAKED models carry an explicit
 			// "memberOrder" (pack_aws_models.py) that the block below restores. A raw botocore
-			// directory read via aws_sdk_models_path stays alphabetical.
+			// folder read via aws_sdk_models_source stays alphabetical.
 			for (const auto &entry : def.GetObject("members").GetAllObjects()) {
 				AwsMember member;
 				member.name = FromAws(entry.first);
@@ -707,13 +707,15 @@ shared_ptr<AwsServiceModel> ParseServiceModel(const string &service, const strin
 //===--------------------------------------------------------------------===//
 
 //! Baked models only: immutable for the process lifetime, so one process-wide cache is
-//! correct. External (models_path) models live in a PER-DATABASE cache instead - see
-//! AwsExternalModelCache - because the path's content is whatever THAT database's
+//! correct. External (models_source folder) models live in a PER-DATABASE cache instead -
+//! see AwsExternalModelCache - because the folder's content is whatever THAT database's
 //! filesystem serves; a process-global hit could hand one database another's model.
+//! Neither cache is evicted when the setting changes: a model, once handed out, may still
+//! be held by a running query, and a later switch back finds it again.
 mutex model_cache_lock;
 unordered_map<string, shared_ptr<const AwsServiceModel>> model_cache;
 
-//! The per-database cache of external (models_path) models, in the database's ObjectCache.
+//! The per-database cache of external (models_source folder) models, in the database's ObjectCache.
 struct AwsExternalModelCache : public ObjectCacheEntry {
 	mutex lock;
 	unordered_map<string, shared_ptr<const AwsServiceModel>> models;
@@ -738,17 +740,23 @@ optional_ptr<const BakedAwsModel> FindBakedModel(const string &service) {
 	return nullptr;
 }
 
-vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_path) {
+//! The services of the CONFIGURED source only: the baked set for 'baked', the folder's
+//! service directories for a folder source - never a union, because the source is the
+//! whole model set.
+vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_source) {
 	vector<string> result;
+	if (!models_source.empty() && models_source != "baked") {
+		if (fs && fs->DirectoryExists(models_source)) {
+			fs->ListFiles(models_source, [&](const string &name, bool is_dir) {
+				if (is_dir) {
+					result.push_back(name);
+				}
+			});
+		}
+		return result;
+	}
 	for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
 		result.push_back(BAKED_AWS_MODELS[i]->service);
-	}
-	if (fs && !models_path.empty() && fs->DirectoryExists(models_path)) {
-		fs->ListFiles(models_path, [&](const string &name, bool is_dir) {
-			if (is_dir) {
-				result.push_back(name);
-			}
-		});
 	}
 	return result;
 }
@@ -1034,7 +1042,7 @@ const AwsOperation &AwsServiceModel::RequireOperation(const string &op_name) con
 const AwsShape &AwsServiceModel::RequireShape(const string &shape_name) const {
 	auto it = shapes.find(shape_name);
 	if (it == shapes.end()) {
-		// An input error, not an internal one: models are user input via models_path, so a
+		// An input error, not an internal one: models are user input via models_source, so a
 		// dangling reference must not invalidate the instance. For a baked model this is a
 		// build bug, and a loud input error surfaces it just as well.
 		throw InvalidInputException("AWS service model '%s' references undefined shape '%s'", service_name, shape_name);
@@ -1162,22 +1170,60 @@ string AwsServiceModel::SigningName() const {
 // Loading
 //===--------------------------------------------------------------------===//
 
+void CheckAwsModelsSourceSpelling(const string &value, const string &where) {
+	if (value.empty()) {
+		throw InvalidInputException("%s must be 'baked' (the models compiled into the extension), 'cli' (reserved, "
+		                            "not implemented yet), or a botocore-layout folder "
+		                            "(<folder>/<service>/<api-version>/service-2.json)",
+		                            where);
+	}
+	if (StringUtil::CIEquals(value, "cli")) {
+		throw InvalidInputException("%s = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder",
+		                            where);
+	}
+}
+
+string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const string &where) {
+	CheckAwsModelsSourceSpelling(value, where);
+	if (StringUtil::CIEquals(value, "baked")) {
+		return "baked";
+	}
+	auto path = fs.ExpandPath(value);
+	// A URL-shaped path (s3://...) is already absolute; everything else resolves against the
+	// process working directory, so the cache key does not move with a later chdir.
+	if (!fs.IsPathAbsolute(path) && path.find("://") == string::npos) {
+		path = fs.JoinPath(FileSystem::GetWorkingDirectory(), path);
+	}
+	if (!fs.DirectoryExists(path)) {
+		throw InvalidInputException("%s: '%s' is not an existing folder; expected 'baked', 'cli' or a botocore-layout "
+		                            "folder (<folder>/<service>/<api-version>/service-2.json)",
+		                            where, value);
+	}
+	return path;
+}
+
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
-                                                      const string &models_path) {
+                                                      const string &models_source) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	// "" is the C++ callers' "nothing configured" spelling; the SQL surfaces never pass it.
+	auto source =
+	    models_source.empty() ? string("baked") : NormalizeAwsModelsSource(fs, models_source, "models source");
+	auto baked = source == "baked";
+
 	auto baked_cache_key = string("\x01") + "baked:" + StringUtil::Lower(service);
 	shared_ptr<AwsExternalModelCache> external_cache;
-	if (models_path.empty()) {
+	if (baked) {
 		lock_guard<mutex> guard(model_cache_lock);
 		auto it = model_cache.find(baked_cache_key);
 		if (it != model_cache.end()) {
 			return it->second;
 		}
 	} else {
-		// External models are scoped to the DATABASE that supplied them: the path is read
+		// External models are scoped to the DATABASE that supplied them: the folder is read
 		// through this database's filesystem, and its content is this database's business.
 		external_cache =
 		    ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>("aws_sdk_external_models");
-		auto external_key = models_path + ":" + StringUtil::Lower(service);
+		auto external_key = source + ":" + StringUtil::Lower(service);
 		lock_guard<mutex> guard(external_cache->lock);
 		auto it = external_cache->models.find(external_key);
 		if (it != external_cache->models.end()) {
@@ -1185,12 +1231,11 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		}
 	}
 
+	// The configured source is the whole model set: a folder never falls back to the baked
+	// models, so a service absent from it is unknown even when a baked model of it exists.
 	shared_ptr<AwsServiceModel> model;
-	auto &fs = FileSystem::GetFileSystem(context);
-
-	// A models_path takes precedence, so a newer model of a baked service can be tried out.
-	if (!models_path.empty()) {
-		auto service_dir = fs.JoinPath(models_path, StringUtil::Lower(service));
+	if (!baked) {
+		auto service_dir = fs.JoinPath(source, StringUtil::Lower(service));
 		if (fs.DirectoryExists(service_dir)) {
 			auto version = LatestApiVersionDir(fs, service_dir);
 			if (!version.empty()) {
@@ -1208,24 +1253,21 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 				if (fs.FileExists(ruleset_path)) {
 					parsed->endpoint_ruleset_json = ReadWholeFile(fs, ruleset_path);
 				}
-				// Record where the model came from, so callers can tell (and log) that a
-				// models_path overrode a baked model of the same service.
-				parsed->source_path = models_path;
+				parsed->source_path = source;
 				model = std::move(parsed);
 			}
 		}
-	}
-	if (!model) {
-		auto baked = FindBakedModel(service);
-		if (baked) {
-			auto service_json = Inflate(baked->service_model);
+	} else {
+		auto baked_model = FindBakedModel(service);
+		if (baked_model) {
+			auto service_json = Inflate(baked_model->service_model);
 			string paginators_json;
-			if (baked->paginators.chunks) {
-				paginators_json = Inflate(baked->paginators);
+			if (baked_model->paginators.chunks) {
+				paginators_json = Inflate(baked_model->paginators);
 			}
-			auto parsed = ParseServiceModel(baked->service, service_json, paginators_json, "the baked models");
-			if (baked->ruleset.chunks) {
-				parsed->endpoint_ruleset_json = Inflate(baked->ruleset);
+			auto parsed = ParseServiceModel(baked_model->service, service_json, paginators_json, "the baked models");
+			if (baked_model->ruleset.chunks) {
+				parsed->endpoint_ruleset_json = Inflate(baked_model->ruleset);
 			}
 			model = std::move(parsed);
 		}
@@ -1237,28 +1279,33 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 		ApplyAwsModelPatches(*model);
 	}
 	if (!model) {
-		// Candidates cover the baked set and the models_path directories; with ~445 baked
-		// services, listing every name would drown the message, so only near-misses print.
-		auto candidates = KnownServices(&fs, models_path);
+		// Candidates come from the configured source only; with ~445 baked services, listing
+		// every name would drown the message, so only near-misses print.
+		auto candidates = KnownServices(&fs, source);
+		auto candidates_message =
+		    StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean");
+		if (baked) {
+			throw InvalidInputException(
+			    "unknown AWS service '%s'%s.\n%llu services are built in; other services need a botocore 'data' "
+			    "folder, via options.models_source or SET aws_sdk_models_source",
+			    service, candidates_message, static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
+		}
 		throw InvalidInputException(
-		    "unknown AWS service '%s'%s.\n%llu services are built in; other services need a botocore 'data' "
-		    "directory, via options.models_path or SET aws_sdk_models_path",
-		    service, StringUtil::CandidatesErrorMessage(candidates, StringUtil::Lower(service), "Did you mean"),
-		    static_cast<unsigned long long>(BAKED_AWS_MODEL_COUNT));
+		    "unknown AWS service '%s'%s.\nThe models source '%s' is the only model source: a service it does not "
+		    "contain is unknown, built-in services included (SET aws_sdk_models_source = 'baked' restores the "
+		    "built-in set)",
+		    service, candidates_message, source);
 	}
 
 	// First insert wins: two threads that both missed parse the same model, and the loser
 	// adopts the winner's instance - a model, once handed out, is never replaced, so
 	// anything derived from it (or keyed by it) stays valid for the cache's lifetime.
-	// A models_path lookup that FELL BACK to the baked model is cached under the BAKED key
-	// only: a service file added to the directory later is then seen on the next load, and
-	// the fallback never masquerades as an external model.
-	if (model->source_path.empty()) {
+	if (baked) {
 		lock_guard<mutex> guard(model_cache_lock);
 		auto inserted = model_cache.emplace(baked_cache_key, model);
 		return inserted.first->second;
 	}
-	auto external_key = models_path + ":" + StringUtil::Lower(service);
+	auto external_key = source + ":" + StringUtil::Lower(service);
 	lock_guard<mutex> guard(external_cache->lock);
 	auto inserted = external_cache->models.emplace(external_key, model);
 	return inserted.first->second;

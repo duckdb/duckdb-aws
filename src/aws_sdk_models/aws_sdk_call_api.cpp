@@ -156,13 +156,13 @@ const string &AwsPayload::Bytes() const {
 	return bytes ? *bytes : empty;
 }
 
-AwsSdkOp AwsSdkCall::Resolve(ClientContext &context, const string &op, const string &models_path) {
-	return ResolveAwsSdkOp(context, op, models_path);
+AwsSdkOp AwsSdkCall::Resolve(ClientContext &context, const string &op, const string &models_source) {
+	return ResolveAwsSdkOp(context, op, models_source);
 }
 
 AwsCallResult AwsSdkCall::Execute(ClientContext &context, const string &op, const Value &inputs,
                                   const AwsCallOptions &options) {
-	return Execute(context, Resolve(context, op, options.models_path), inputs, options);
+	return Execute(context, Resolve(context, op, options.models_source), inputs, options);
 }
 
 AwsCallResult AwsSdkCall::Execute(ClientContext &context, const AwsSdkOp &op, const Value &inputs,
