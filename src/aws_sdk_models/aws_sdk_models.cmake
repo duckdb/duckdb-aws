@@ -39,8 +39,8 @@ if(NOT TARGET duckdb_aws_sdk_models)
     list(APPEND _aws_sdk_models_core_sources ${_AWS_SDK_MODELS_DIR}/${src})
   endforeach()
   add_library(duckdb_aws_sdk_models STATIC ${_aws_sdk_models_core_sources})
-  target_include_directories(duckdb_aws_sdk_models
-                             PUBLIC ${_AWS_SDK_MODELS_DIR}/../include)
+  target_include_directories(
+    duckdb_aws_sdk_models PUBLIC $<BUILD_INTERFACE:${_AWS_SDK_MODELS_DIR}/../include>)
   set_property(GLOBAL PROPERTY AWS_SDK_MODELS_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR})
   set_property(GLOBAL PROPERTY AWS_SDK_MODELS_SOURCE_DIR ${_AWS_SDK_MODELS_DIR})
 
