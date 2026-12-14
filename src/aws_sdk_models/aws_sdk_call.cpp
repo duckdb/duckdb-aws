@@ -890,8 +890,9 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
 		}
-		// An explicit models_source argument is validated like the other surfaces ('' and
-		// 'cli' are refused); NULL/absent falls through to the aws_sdk_models_source setting.
+		// An explicit models_source argument is validated like the other surfaces (the
+		// empty string is refused); NULL/absent falls through to the aws_sdk_models_source
+		// setting.
 		string per_call_source;
 		if (!models_source.IsNull()) {
 			per_call_source = StringValue::Get(models_source);
@@ -972,9 +973,9 @@ void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) 
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
 		}
-		// An explicit models_source argument is validated like the other surfaces ('' and
-		// 'cli' are refused); NULL/absent falls through to the aws_sdk_models_source setting
-		// (inside ResolveAwsSdkOp, which AwsSdkParseResponse routes through).
+		// An explicit models_source argument is validated like the other surfaces (the
+		// empty string is refused); NULL/absent falls through to the aws_sdk_models_source
+		// setting (inside ResolveAwsSdkOp, which AwsSdkParseResponse routes through).
 		string per_call_source;
 		if (!models_source.IsNull()) {
 			per_call_source = StringValue::Get(models_source);

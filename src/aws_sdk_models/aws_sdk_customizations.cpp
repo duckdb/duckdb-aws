@@ -325,6 +325,8 @@ AwsCustomizationOverlay ParseOverlayText(const string &json_text) {
 				patch.kind = get("kind");
 				patch.label = get("label");
 				patch.prefix = get("prefix");
+				patch.shape = get("shape");
+				patch.member = get("member");
 				patch.when = get("when");
 				patch.handler = get("handler");
 				patches.push_back(std::move(patch));
@@ -980,6 +982,32 @@ void ApplyAwsModelPatches(AwsServiceModel &model) {
 					entry.second.host_prefix.clear();
 				}
 			}
+		} else if (patch.kind == "drop_member") {
+			// A member botocore's loader adds (sdk-extras) but only botocore's HANDLERS
+			// consume - never the wire (rds-family SourceRegion feeds the unimplemented
+			// inject_presigned_url customizations). Dropping it at load keeps the loud
+			// unknown-member refusal, for the baked models and folder sources alike; a
+			// model that does not carry the member is left alone.
+			auto shape_it = model.shapes.find(patch.shape);
+			if (shape_it == model.shapes.end()) {
+				continue;
+			}
+			auto &shape = shape_it->second;
+			for (idx_t member_idx = 0; member_idx < shape.members.size(); member_idx++) {
+				if (shape.members[member_idx].name != patch.member) {
+					continue;
+				}
+				// xml_order holds indices into members: drop the entry, shift the rest.
+				vector<idx_t> xml_order;
+				for (auto order_idx : shape.xml_order) {
+					if (order_idx != member_idx) {
+						xml_order.push_back(order_idx > member_idx ? order_idx - 1 : order_idx);
+					}
+				}
+				shape.xml_order = std::move(xml_order);
+				shape.members.erase(shape.members.begin() + NumericCast<int64_t>(member_idx));
+				break;
+			}
 		} else {
 			throw NotImplementedException("customization model-patch kind '%s' is not implemented", patch.kind);
 		}
@@ -1145,7 +1173,9 @@ vector<AwsCustomizationListEntry> AwsSdkCustomizationList() {
 	}
 	for (auto &entry : overlay.model_patches) {
 		for (auto &patch : entry.second) {
-			add(entry.first, "*", "model", patch.kind, patch.handler);
+			// drop_member targets one shape member; naming it keeps the listing one row per rule.
+			auto target = patch.kind == "drop_member" ? patch.shape + "." + patch.member : string("*");
+			add(entry.first, target, "model", patch.kind, patch.handler);
 		}
 	}
 	for (auto &entry : overlay.services) {

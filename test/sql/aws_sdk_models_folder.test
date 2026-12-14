@@ -1,0 +1,133 @@
+# name: test/sql/aws_sdk_models_folder.test
+# description: The file forms of a models-source folder: service-2.json[.gz] and sdk-extras.
+# group: [sql]
+
+#              A botocore-layout folder may carry each model file plain or gzipped
+#              (pip-installed botocore ships only the .json.gz form; a git checkout and the
+#              AWS CLI v2 keep plain JSON), plus *.sdk-extras.json overlays that botocore's
+#              loader deep-merges over the model. Everything here is offline: dry_run
+#              requests and bind-time schemas against the fixtures in
+#              test/data/aws_models_gz and test/data/aws_models_extras.
+
+# The aws_sdk_* functions are not in core's autoload function table, so they cannot be
+# autoload-resolved; `require aws` must load the freshly built extension itself.
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+# this test is offline by construction, an HTTP-looking failure is a real bug.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+#===----------------------------------------------------------------------===#
+# A gz-only service (the pip-botocore shape): service-2.json.gz is read like
+# the plain form, paginators-1.json.gz included.
+#===----------------------------------------------------------------------===#
+
+query III
+SELECT call_request.method, call_request.headers['x-amz-target'], call_request.body
+FROM aws_sdk_call('gzsvc list-widgets', inputs := {Prefix: 'a'},
+                  options := {models_source: 'test/data/aws_models_gz', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://gzsvc.example.com'});
+----
+POST	GzSvc.ListWidgets	{"Prefix":"a"}
+
+# The paginator came from paginators-1.json.gz: its PageToken/NextPageToken pair is NOT a
+# convention token pair, so the unnested per-widget schema can only mean the file was read.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('gzsvc list-widgets',
+    options := {models_source: 'test/data/aws_models_gz'}));
+----
+call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL, continuation_token VARCHAR, page_offset BIGINT)
+Name	VARCHAR
+Size	INTEGER
+
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('gzsvc list-widgets',
+    options := {models_source: 'test/data/aws_models_gz', paginate: false}));
+----
+call_status
+NextPageToken
+Widgets
+
+# The service resolves 2024-01-01, not the newer 2025-06-01 directory that carries only a
+# paginators file: an api-version directory without a service model does not count
+# (botocore's determine_latest_version).
+query I
+SELECT call_request.url
+FROM aws_sdk_call('gzsvc list-widgets', inputs := {Prefix: 'a'},
+                  options := {models_source: 'test/data/aws_models_gz', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://gzsvc.example.com'});
+----
+https://gzsvc.example.com
+
+#===----------------------------------------------------------------------===#
+# Both forms side by side: the plain .json is read first, exactly botocore's
+# probe order - the fixture twins differ in targetPrefix to tell them apart.
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT call_request.headers['x-amz-target']
+FROM aws_sdk_call('bothsvc ping', inputs := {Name: 'x'},
+                  options := {models_source: 'test/data/aws_models_gz', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://bothsvc.example.com'});
+----
+BothPlain.Ping
+
+# The candidates of an unknown service come from the folder, gz-only services included.
+statement error
+FROM aws_sdk_call('gzsv list-widgets', options := {models_source: 'test/data/aws_models_gz', dry_run: true});
+----
+<REGEX>:.*unknown AWS service 'gzsv'.*gzsvc.*
+
+#===----------------------------------------------------------------------===#
+# *.sdk-extras.json overlays merge over the model at load, exactly as botocore's
+# loader does (loaders.py ExtrasProcessor / utils.py deep_merge). The fixture's
+# service-2 extras ADD a member (the rds-family SourceRegion shape of change) and
+# OVERRIDE a shape's type (the s3 Expires string -> timestamp shape of change);
+# the paginators-1 extras contribute the whole pagination entry.
+#===----------------------------------------------------------------------===#
+
+# The extras-added input member serializes like any modeled member ...
+query I
+SELECT call_request.body
+FROM aws_sdk_call('extrasvc get-item', inputs := {Id: 'i-1', Tag: 'blue'},
+                  options := {models_source: 'test/data/aws_models_extras', dry_run: true,
+                              region: 'us-east-1', endpoint: 'https://extrasvc.example.com'});
+----
+{"Id":"i-1","Tag":"blue"}
+
+# ... and the overridden shape type reaches the bind-time schema: the base model types
+# ValidUntil a plain string, the extras make it a timestamp.
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('extrasvc get-item',
+    inputs := {Id: 'i-1'}, options := {models_source: 'test/data/aws_models_extras'}))
+WHERE column_name = 'ValidUntil';
+----
+ValidUntil	TIMESTAMP WITH TIME ZONE
+
+# The paginator exists only in paginators-1.sdk-extras.json (the base pagination map is
+# empty, and PageToken/NextPageToken is not a convention token pair): the unnested
+# per-item schema proves the overlay was merged.
+query I
+SELECT column_name FROM (DESCRIBE FROM aws_sdk_call('extrasvc list-items',
+    options := {models_source: 'test/data/aws_models_extras'}));
+----
+call_status
+Id

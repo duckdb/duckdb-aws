@@ -51,9 +51,12 @@ struct AwsCustomizationRule {
 //! A model mutation applied at load time, before anything else reads the model
 //! (botocore's remove_*_from_model handlers).
 struct AwsCustomizationModelPatch {
-	string kind; //! strip_uri_label | strip_host_prefix
+	string kind; //! strip_uri_label | strip_host_prefix | drop_member
 	string label;
 	string prefix;
+	//! drop_member: the structure shape and the member removed from it at load
+	string shape;
+	string member;
 	string when; //! ruleset_present (the only condition so far)
 	string handler;
 };

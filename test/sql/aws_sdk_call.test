@@ -676,8 +676,9 @@ versionToken	VARCHAR
 warehouseLocation	VARCHAR
 
 #===----------------------------------------------------------------------===#
-# aws_sdk_models_source: 'baked' (the default), a botocore-layout folder — which is
-# then the ONLY model source — or the reserved word 'cli'.
+# aws_sdk_models_source: 'baked' (the default), a botocore-layout folder, or 'cli'
+# (the AWS CLI / botocore search path) — whatever is configured is the ONLY model
+# source. The 'cli' cases are machine-dependent and live in aws_sdk_models_cli*.test.
 # glue GetSystemTable's output has a 'Status' member — the collision the call_ prefix
 # exists for: call_status and Status are distinct columns.
 #===----------------------------------------------------------------------===#
@@ -743,11 +744,10 @@ SET GLOBAL aws_sdk_models_source = '';
 ----
 <REGEX>:.*aws_sdk_models_source must be 'baked'.*'cli'.*botocore-layout folder.*
 
-# ... 'cli' is reserved (a folder of that name is reachable as './cli'), ...
-statement error
-SET GLOBAL aws_sdk_models_source = 'cli';
-----
-aws_sdk_models_source = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder
+# ... 'cli' resolves the AWS CLI / botocore search path at SET - whether it succeeds
+# depends on the machine (an installed CLI v2), so its cases live in the fixture-driven
+# test/sql/aws_sdk_models_cli*.test files (scripts/aws_models_cli_source_test.sh runs them
+# against a fake CLI install; a folder literally named 'cli' is reachable as './cli') ...
 
 # ... and a folder must exist.
 statement error
@@ -769,11 +769,6 @@ statement error
 FROM aws_sdk_call('sts get-caller-identity', options := {models_source: '', dry_run: true});
 ----
 <REGEX>:.*options.models_source must be 'baked'.*
-
-statement error
-FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'cli', dry_run: true});
-----
-options.models_source = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder
 
 # The per-call candidates list comes from the folder, not the baked set.
 statement error

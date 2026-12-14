@@ -1,0 +1,70 @@
+# name: test/sql/aws_sdk_models_folder_parity.test
+# description: Baked vs botocore-folder parity for services with sdk-extras overlays.
+# group: [sql]
+
+# Gated on AWS_SDK_BOTOCORE_DATA: the botocore/data directory of the checkout the baked
+# models were generated from (aws_sdk_models_version() names its commit). A mid-file
+# require-env would skip sibling cases, so the parity cases live in their own file.
+
+require-env AWS_SDK_BOTOCORE_DATA
+
+# The aws_sdk_* functions are not in core's autoload function table, so they cannot be
+# autoload-resolved; `require aws` must load the freshly built extension itself.
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+# sqllogictest skips a whole file on unexpected errors containing "HTTP" - never do that here:
+# this test is offline by construction, an HTTP-looking failure is a real bug.
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Signing needs credentials; these are the SigV4 test-vector ones, nothing is sent.
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+#===----------------------------------------------------------------------===#
+# Baked / folder parity: pack_aws_models.py folds the same sdk-extras overlays
+# into the baked blobs, so a service with extras behaves identically from the
+# baked models and from the botocore checkout they were generated from. Gated:
+# AWS_SDK_BOTOCORE_DATA must point at that checkout's botocore/data.
+#===----------------------------------------------------------------------===#
+
+
+# rds carries a service-2.sdk-extras.json; the signed request must come out the same from
+# both sources (the auth headers are excluded: the two calls may straddle a clock second).
+query I
+SELECT (SELECT struct_extract(call_request, 'url') || ' ' || struct_extract(call_request, 'body')
+        FROM aws_sdk_call('rds copy-db-cluster-snapshot',
+             inputs := {SourceDBClusterSnapshotIdentifier: 'src', TargetDBClusterSnapshotIdentifier: 'dst'},
+             options := {models_source: 'baked', dry_run: true, region: 'eu-central-1'}))
+     = (SELECT struct_extract(call_request, 'url') || ' ' || struct_extract(call_request, 'body')
+        FROM aws_sdk_call('rds copy-db-cluster-snapshot',
+             inputs := {SourceDBClusterSnapshotIdentifier: 'src', TargetDBClusterSnapshotIdentifier: 'dst'},
+             options := {models_source: '{AWS_SDK_BOTOCORE_DATA}', dry_run: true, region: 'eu-central-1'}));
+----
+true
+
+# The baked s3 model carries the folded Expires extras: the folder model's response schema
+# must agree (Expires is a timestamp in both, see the handle_expires_header cases in
+# aws_sdk_customizations.test).
+query I
+SELECT (SELECT column_type FROM (DESCRIBE FROM aws_sdk_call('s3 head-object',
+            inputs := {Bucket: 'b', Key: 'k'}, options := {models_source: 'baked'}))
+        WHERE column_name = 'Expires')
+     = (SELECT column_type FROM (DESCRIBE FROM aws_sdk_call('s3 head-object',
+            inputs := {Bucket: 'b', Key: 'k'}, options := {models_source: '{AWS_SDK_BOTOCORE_DATA}'}))
+        WHERE column_name = 'Expires');
+----
+true

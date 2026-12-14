@@ -581,6 +581,37 @@ void JsonValue::Set(const std::string &key, std::unique_ptr<JsonNode> value) {
 	object.children.emplace_back(key, std::move(value));
 }
 
+//! botocore's deep_merge (utils.py), node for node: a key that is an object on BOTH sides
+//! recurses; every other key takes the extra's value - replaced in place when it exists
+//! (keeping the base's key order), appended when it does not (keeping the extra's).
+static void DeepMergeNodes(JsonNode &base, const JsonNode &extra) {
+	for (const auto &entry : extra.children) {
+		bool found = false;
+		for (auto &child : base.children) {
+			if (child.first != entry.first) {
+				continue;
+			}
+			found = true;
+			if (child.second->type == JsonNode::Type::OBJECT && entry.second->type == JsonNode::Type::OBJECT) {
+				DeepMergeNodes(*child.second, *entry.second);
+			} else {
+				child.second = entry.second->Clone();
+			}
+			break;
+		}
+		if (!found) {
+			base.children.emplace_back(entry.first, entry.second->Clone());
+		}
+	}
+}
+
+void JsonValue::DeepMerge(const JsonView &extra) {
+	if (!extra.node || extra.node->type != JsonNode::Type::OBJECT) {
+		return;
+	}
+	DeepMergeNodes(EnsureObject(), *extra.node);
+}
+
 JsonValue &JsonValue::WithString(const std::string &key, const std::string &value) {
 	Set(key, StringNode(value));
 	return *this;
