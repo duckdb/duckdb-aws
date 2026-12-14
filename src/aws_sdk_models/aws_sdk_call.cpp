@@ -1103,6 +1103,236 @@ LogicalType ModelsVersionType() {
 	                            {"customizations_source", LogicalType::VARCHAR}});
 }
 
+//===--------------------------------------------------------------------===//
+// aws_sdk_models_sources: the places the configured models source reads, in
+// precedence order
+//===--------------------------------------------------------------------===//
+
+//! The configured aws_sdk_models_source, canonical ('baked' when unset).
+string ConfiguredModelsSource(ClientContext &context) {
+	auto source = ResolveAwsModelsSource(context, string());
+	return source.empty() ? string("baked") : source;
+}
+
+struct ModelsSourceRow {
+	//! 'baked' | 'cli' | 'path'
+	string source;
+	//! "" renders NULL (the baked models have no location)
+	string location;
+	bool exists = false;
+	//! The services the place offers; meaningful only when it exists
+	idx_t service_count = 0;
+	//! "" renders NULL (nothing readable names the botocore revision)
+	string botocore_version;
+};
+
+struct ModelsSourcesState : public GlobalTableFunctionState {
+	vector<ModelsSourceRow> rows;
+	idx_t cursor = 0;
+};
+
+unique_ptr<FunctionData> ModelsSourcesBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                           vector<Identifier> &names) {
+	names.emplace_back("position");
+	return_types.push_back(LogicalType::UINTEGER);
+	names.emplace_back("source");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("location");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("exists");
+	return_types.push_back(LogicalType::BOOLEAN);
+	names.emplace_back("service_count");
+	return_types.push_back(LogicalType::UINTEGER);
+	names.emplace_back("botocore_version");
+	return_types.push_back(LogicalType::VARCHAR);
+	return nullptr;
+}
+
+ModelsSourceRow DescribeFolderSource(FileSystem &fs, const string &source_name, const string &folder) {
+	ModelsSourceRow row;
+	row.source = source_name;
+	row.location = folder;
+	row.exists = fs.DirectoryExists(folder);
+	if (row.exists) {
+		row.service_count = ListAwsSourceServices(fs, folder).size();
+		row.botocore_version = AwsBotocoreVersionOfDataDir(fs, folder);
+	}
+	return row;
+}
+
+unique_ptr<GlobalTableFunctionState> ModelsSourcesInit(ClientContext &context, TableFunctionInitInput &) {
+	auto state = make_uniq<ModelsSourcesState>();
+	auto &fs = FileSystem::GetFileSystem(context);
+	auto source = ConfiguredModelsSource(context);
+	if (source == "baked") {
+		ModelsSourceRow row;
+		row.source = "baked";
+		row.exists = true;
+		row.service_count = BAKED_AWS_MODEL_COUNT;
+		row.botocore_version = BAKED_AWS_BOTOCORE_VERSION;
+		state->rows.push_back(std::move(row));
+	} else if (source == "cli") {
+		// One row per search-path folder, in the precedence order loading walks; the
+		// snapshot the SET took (or the first per-call use resolved).
+		for (auto &entry : AwsCliModelsSearchPath(context)) {
+			state->rows.push_back(DescribeFolderSource(fs, "cli", entry));
+		}
+	} else {
+		state->rows.push_back(DescribeFolderSource(fs, "path", source));
+	}
+	return std::move(state);
+}
+
+void ModelsSourcesExec(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ModelsSourcesState>();
+	idx_t to_emit = MinValue<idx_t>(state.rows.size() - state.cursor, STANDARD_VECTOR_SIZE);
+	for (idx_t i = 0; i < to_emit; i++) {
+		auto &row = state.rows[state.cursor + i];
+		output.data[0].Append(Value::UINTEGER(NumericCast<uint32_t>(state.cursor + i + 1)));
+		output.data[1].Append(Value(row.source));
+		output.data[2].Append(row.location.empty() ? Value(LogicalType::VARCHAR) : Value(row.location));
+		output.data[3].Append(Value::BOOLEAN(row.exists));
+		output.data[4].Append(row.exists ? Value::UINTEGER(NumericCast<uint32_t>(row.service_count))
+		                                 : Value(LogicalType::UINTEGER));
+		output.data[5].Append(row.botocore_version.empty() ? Value(LogicalType::VARCHAR) : Value(row.botocore_version));
+	}
+	output.CheckCardinality(to_emit);
+	state.cursor += to_emit;
+}
+
+//===--------------------------------------------------------------------===//
+// aws_sdk_models: the services the configured source offers, and what is cached
+//===--------------------------------------------------------------------===//
+
+struct ModelsListRow {
+	string service;
+	string api_version;
+	//! 'baked' | 'cli' | 'path'
+	string source;
+	//! The folder the service resolves from ("" renders NULL: baked)
+	string location;
+	bool loaded = false;
+};
+
+struct ModelsListBindData : public TableFunctionData {
+	bool all_sources = false;
+};
+
+struct ModelsListState : public GlobalTableFunctionState {
+	vector<ModelsListRow> rows;
+	idx_t cursor = 0;
+};
+
+unique_ptr<FunctionData> ModelsListBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto bind_data = make_uniq<ModelsListBindData>();
+	auto all_sources = input.named_parameters.find("all_sources");
+	if (all_sources != input.named_parameters.end() && !all_sources->second.IsNull()) {
+		bind_data->all_sources = BooleanValue::Get(all_sources->second);
+	}
+	names.emplace_back("service");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("api_version");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("source");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("location");
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("loaded");
+	return_types.push_back(LogicalType::BOOLEAN);
+	return std::move(bind_data);
+}
+
+unique_ptr<GlobalTableFunctionState> ModelsListInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind_data = input.bind_data->Cast<ModelsListBindData>();
+	auto state = make_uniq<ModelsListState>();
+	auto &fs = FileSystem::GetFileSystem(context);
+	auto source = ConfiguredModelsSource(context);
+
+	// What is cached right now, keyed the way the caches are: service + the folder it was
+	// read from ("" for baked). Loading never evicts, so `loaded` only ever turns true.
+	auto cached = ListAwsCachedModels(context);
+	auto cache_key = [](const string &service, const string &location) {
+		return service + "\n" + location;
+	};
+	set<string> cached_keys;
+	for (auto &entry : cached) {
+		cached_keys.insert(cache_key(entry.service, entry.source_path));
+	}
+
+	set<string> listed;
+	auto add_root = [&](const string &source_name, const string &root, const string &location) {
+		for (auto &entry : ListAwsSourceServices(fs, root)) {
+			// Under 'cli' the first folder carrying a service wins; later folders' copies
+			// are not reachable and are not listed.
+			if (!listed.insert(entry.service).second) {
+				continue;
+			}
+			ModelsListRow row;
+			row.service = entry.service;
+			row.api_version = entry.api_version;
+			row.source = source_name;
+			row.location = location;
+			row.loaded = cached_keys.count(cache_key(entry.service, location)) > 0;
+			state->rows.push_back(std::move(row));
+		}
+	};
+	if (source == "baked") {
+		add_root("baked", "baked", string());
+	} else if (source == "cli") {
+		for (auto &entry : AwsCliModelsSearchPath(context)) {
+			add_root("cli", entry, entry);
+		}
+	} else {
+		add_root("path", source, source);
+	}
+
+	if (bind_data.all_sources) {
+		// Models still cached under a source that is not the configured one (the loader
+		// records where each came from; a SET never evicts the other caches). Every one of
+		// them is loaded by definition.
+		set<string> listed_locations;
+		for (auto &row : state->rows) {
+			listed_locations.insert(cache_key(row.service, row.location));
+		}
+		vector<ModelsListRow> extras;
+		for (auto &entry : cached) {
+			if (listed_locations.count(cache_key(entry.service, entry.source_path))) {
+				continue;
+			}
+			ModelsListRow row;
+			row.service = entry.service;
+			row.api_version = entry.api_version;
+			row.source = entry.source_path.empty() ? "baked" : "path";
+			row.location = entry.source_path;
+			row.loaded = true;
+			extras.push_back(std::move(row));
+		}
+		std::sort(extras.begin(), extras.end(), [](const ModelsListRow &a, const ModelsListRow &b) {
+			return a.service == b.service ? a.location < b.location : a.service < b.service;
+		});
+		for (auto &row : extras) {
+			state->rows.push_back(std::move(row));
+		}
+	}
+	return std::move(state);
+}
+
+void ModelsListExec(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ModelsListState>();
+	idx_t to_emit = MinValue<idx_t>(state.rows.size() - state.cursor, STANDARD_VECTOR_SIZE);
+	for (idx_t i = 0; i < to_emit; i++) {
+		auto &row = state.rows[state.cursor + i];
+		output.data[0].Append(Value(row.service));
+		output.data[1].Append(Value(row.api_version));
+		output.data[2].Append(Value(row.source));
+		output.data[3].Append(row.location.empty() ? Value(LogicalType::VARCHAR) : Value(row.location));
+		output.data[4].Append(Value::BOOLEAN(row.loaded));
+	}
+	output.CheckCardinality(to_emit);
+	state.cursor += to_emit;
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -1245,6 +1475,33 @@ void AwsSdkCallFunctions::Register(ExtensionLoader &loader) {
 	    "src/aws_sdk_trait_gate.cpp). An operation whose model carries any trait outside this set is refused at "
 	    "bind time instead of serializing a best-effort, non-conformant request.",
 	    "FROM aws_sdk_implemented_traits()", "aws_sdk"));
+
+	TableFunction models_sources_fn("aws_sdk_models_sources", {}, ModelsSourcesExec, ModelsSourcesBind,
+	                                ModelsSourcesInit);
+	loader.RegisterFunction(Documented(
+	    std::move(models_sources_fn),
+	    "Lists the places the configured aws_sdk_models_source reads service models from, one row per place in "
+	    "precedence order: position, source ('baked', 'cli' or 'path'), location (the folder; NULL for the baked "
+	    "models), whether it exists, how many services it offers, and the botocore revision when something readable "
+	    "names one - the baked models answer their generator's version, a git checkout answers HEAD's commit, a "
+	    "pip-installed botocore its package version, and the AWS CLI v2 bundle ships neither (NULL). 'baked' and a "
+	    "folder are one row; 'cli' is one row per search-path folder (~/.aws/models, each AWS_DATA_PATH entry, the "
+	    "installed CLI's data directory), as resolved when 'cli' was configured.",
+	    "FROM aws_sdk_models_sources()", "aws_sdk"));
+
+	FunctionSignature models_list_signature;
+	models_list_signature.AddKeywordOnly("all_sources", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	TableFunction models_list_fn("aws_sdk_models", std::move(models_list_signature), ModelsListExec, ModelsListBind,
+	                             ModelsListInit);
+	loader.RegisterFunction(Documented(
+	    std::move(models_list_fn),
+	    "Lists the services the configured aws_sdk_models_source offers, one row per service: service, its (latest) "
+	    "api_version, source ('baked', 'cli' or 'path'), location (the folder the service resolves from; NULL for "
+	    "the baked models - under 'cli' the first search-path folder carrying the service, the one a call would "
+	    "read) and loaded (whether the model is already parsed into the cache; loading never evicts, so it only "
+	    "ever turns true). all_sources := true appends every model still cached under a source that is NOT the "
+	    "configured one - a SET to another source keeps the other caches intact, and this shows them.",
+	    "FROM aws_sdk_models(all_sources := true)", "aws_sdk"));
 
 	TableFunction customizations_fn("aws_sdk_customizations", {}, CustomizationsExec, CustomizationsBind,
 	                                CustomizationsInit);

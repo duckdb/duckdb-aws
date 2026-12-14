@@ -102,6 +102,42 @@ FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
 ----
 <REGEX>:.*unknown AWS service 'sts'.*configured 'cli' search path.*
 
+#===----------------------------------------------------------------------===#
+# The introspection functions under 'cli': one sources() row per search-path
+# folder, in precedence order; models() lists each service once, at the folder
+# a call would read it from.
+#===----------------------------------------------------------------------===#
+
+# Row 1 is the fixture HOME's ~/.aws/models; row 2 the absolute AWS_DATA_PATH entry - a
+# git-checkout shape whose HEAD commit the botocore_version probe resolves through its ref
+# file; row 3 the relative entry; row 4 the fake CLI install's data directory (no package,
+# no checkout: NULL).
+query IIIII
+SELECT position, source, "exists", service_count, botocore_version
+FROM aws_sdk_models_sources();
+----
+1	cli	true	2	NULL
+2	cli	true	1	0123456789abcdef0123456789abcdef01234567
+3	cli	true	1	NULL
+4	cli	true	2	NULL
+
+query I
+SELECT location LIKE '%/.aws/models' FROM aws_sdk_models_sources() WHERE position = 1;
+----
+true
+
+# 'shadowed' appears ONCE, resolved from the first folder carrying it (the fixture HOME).
+query III
+SELECT service, source, location LIKE '%/.aws/models'
+FROM aws_sdk_models() WHERE service = 'shadowed';
+----
+shadowed	cli	true
+
+query I
+SELECT count(*) FROM aws_sdk_models();
+----
+5
+
 # The per-call form works the same way while another source is configured.
 statement ok
 RESET GLOBAL aws_sdk_models_source;

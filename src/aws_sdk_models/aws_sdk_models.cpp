@@ -1600,6 +1600,118 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 	return model;
 }
 
+//===--------------------------------------------------------------------===//
+// Model-source introspection (aws_sdk_models_sources() / aws_sdk_models())
+//===--------------------------------------------------------------------===//
+
+vector<AwsCachedModelEntry> ListAwsCachedModels(ClientContext &context) {
+	vector<AwsCachedModelEntry> result;
+	{
+		lock_guard<mutex> guard(model_cache_lock);
+		for (auto &entry : model_cache) {
+			result.push_back({entry.second->service_name, entry.second->api_version, entry.second->source_path});
+		}
+	}
+	auto external_cache =
+	    ObjectCache::GetObjectCache(context).GetOrCreate<AwsExternalModelCache>("aws_sdk_external_models");
+	lock_guard<mutex> guard(external_cache->lock);
+	for (auto &entry : external_cache->models) {
+		result.push_back({entry.second->service_name, entry.second->api_version, entry.second->source_path});
+	}
+	return result;
+}
+
+vector<AwsSourceServiceEntry> ListAwsSourceServices(FileSystem &fs, const string &root) {
+	vector<AwsSourceServiceEntry> result;
+	if (root == "baked") {
+		// The manifest is sorted, so the baked array already lists services alphabetically.
+		for (idx_t i = 0; i < BAKED_AWS_MODEL_COUNT; i++) {
+			result.push_back({BAKED_AWS_MODELS[i]->service, BAKED_AWS_MODELS[i]->api_version});
+		}
+		return result;
+	}
+	if (!fs.DirectoryExists(root)) {
+		return result;
+	}
+	fs.ListFiles(root, [&](const string &name, bool is_dir) {
+		if (!is_dir) {
+			return;
+		}
+		// Only directories some api version of which carries the service model count
+		// (the same rule loading applies).
+		auto version = LatestApiVersionDir(fs, fs.JoinPath(root, name));
+		if (!version.empty()) {
+			result.push_back({name, version});
+		}
+	});
+	// ListFiles order is whatever the OS serves; sort for a deterministic listing.
+	std::sort(result.begin(), result.end(),
+	          [](const AwsSourceServiceEntry &a, const AwsSourceServiceEntry &b) { return a.service < b.service; });
+	return result;
+}
+
+string AwsBotocoreVersionOfDataDir(FileSystem &fs, const string &data_dir) {
+	auto package_dir = ParentDirectory(data_dir);
+	if (package_dir.empty()) {
+		return string();
+	}
+	// Only a botocore-shaped layout (<...>/botocore/data) carries a botocore identity;
+	// probing further for an arbitrary folder would pick up whatever unrelated git
+	// repository happens to enclose it.
+	if (fs.ExtractName(package_dir) != "botocore") {
+		return string();
+	}
+	// A git checkout: HEAD's commit. <checkout>/botocore/data -> <checkout>/.git.
+	auto root = ParentDirectory(package_dir);
+	auto git_dir = root.empty() ? string() : fs.JoinPath(root, ".git");
+	if (!git_dir.empty() && fs.DirectoryExists(git_dir)) {
+		auto head_path = fs.JoinPath(git_dir, "HEAD");
+		if (fs.FileExists(head_path)) {
+			auto head = ReadWholeFile(fs, head_path);
+			StringUtil::Trim(head);
+			if (!StringUtil::StartsWith(head, "ref: ")) {
+				return head; // detached HEAD: the commit itself
+			}
+			auto ref = head.substr(5);
+			StringUtil::Trim(ref);
+			// A loose ref file, else the ref's line in packed-refs.
+			auto loose_path = fs.JoinPath(git_dir, ref);
+			if (fs.FileExists(loose_path)) {
+				auto sha = ReadWholeFile(fs, loose_path);
+				StringUtil::Trim(sha);
+				return sha;
+			}
+			auto packed_path = fs.JoinPath(git_dir, "packed-refs");
+			if (fs.FileExists(packed_path)) {
+				for (auto &line : StringUtil::Split(ReadWholeFile(fs, packed_path), '\n')) {
+					if (StringUtil::EndsWith(line, " " + ref)) {
+						return line.substr(0, line.find(' '));
+					}
+				}
+			}
+		}
+	}
+	// A pip-installed botocore: __version__ in the package's __init__.py next to data/.
+	auto init_path = fs.JoinPath(package_dir, "__init__.py");
+	if (fs.FileExists(init_path)) {
+		for (auto &line : StringUtil::Split(ReadWholeFile(fs, init_path), '\n')) {
+			auto pos = line.find("__version__");
+			if (pos == string::npos) {
+				continue;
+			}
+			auto open_quote = line.find_first_of("'\"", pos);
+			if (open_quote == string::npos) {
+				continue;
+			}
+			auto close_quote = line.find(line[open_quote], open_quote + 1);
+			if (close_quote != string::npos) {
+				return line.substr(open_quote + 1, close_quote - open_quote - 1);
+			}
+		}
+	}
+	return string();
+}
+
 string AwsDnsSuffixForRegion(const string &region) {
 	// Parsed once; partitions.json is a few KB.
 	static mutex partitions_lock;

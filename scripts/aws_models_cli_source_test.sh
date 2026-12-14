@@ -61,8 +61,13 @@ EOF
 write_service "$fixture/home/.aws/models" homesvc HomeSvc
 write_service "$fixture/home/.aws/models" shadowed FromHome
 
-# AWS_DATA_PATH: one absolute entry, one relative entry.
-write_service "$fixture/data" datasvc DataSvc
+# AWS_DATA_PATH: one absolute entry - shaped like a git CHECKOUT of botocore, so the
+# aws_sdk_models_sources() botocore_version probe has a HEAD to read - and one relative
+# entry.
+write_service "$fixture/checkout/botocore/data" datasvc DataSvc
+mkdir -p "$fixture/checkout/.git/refs/heads"
+printf 'ref: refs/heads/main\n' > "$fixture/checkout/.git/HEAD"
+printf '0123456789abcdef0123456789abcdef01234567\n' > "$fixture/checkout/.git/refs/heads/main"
 write_service "$rel_entry" relsvc RelSvc
 
 # The fake CLI v2 install: the binary and its data directory live in dist/, and the `aws`
@@ -95,7 +100,7 @@ echo "== cli source against the fixture environment"
 run_required test/sql/aws_sdk_models_cli.test \
     AWS_SDK_CLI_MODELS_FIXTURE="$fixture" \
     HOME="$fixture/home" \
-    AWS_DATA_PATH="$fixture/data:$rel_entry" \
+    AWS_DATA_PATH="$fixture/checkout/botocore/data:$rel_entry" \
     PATH="$fixture/cli/bin:$PATH"
 
 echo "== cli source with no CLI on PATH"

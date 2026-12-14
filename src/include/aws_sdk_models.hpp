@@ -298,6 +298,34 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 //! The DNS suffix for a region, from the baked partitions.json ("amazonaws.com", "amazonaws.com.cn", ...).
 string AwsDnsSuffixForRegion(const string &region);
 
+//===--------------------------------------------------------------------===//
+// Model-source introspection (aws_sdk_models_sources() / aws_sdk_models())
+//===--------------------------------------------------------------------===//
+
+//! A model currently cached: the process-wide baked cache plus this database's external
+//! (folder) cache. source_path is "" for a baked model, else the folder it was read from.
+struct AwsCachedModelEntry {
+	string service;
+	string api_version;
+	string source_path;
+};
+vector<AwsCachedModelEntry> ListAwsCachedModels(ClientContext &context);
+
+//! The services one source root offers, WITHOUT loading them: the baked list for 'baked',
+//! else each of the folder's service directories carrying a model, with its latest
+//! api-version directory. Folder listings come back sorted by service.
+struct AwsSourceServiceEntry {
+	string service;
+	string api_version;
+};
+vector<AwsSourceServiceEntry> ListAwsSourceServices(FileSystem &fs, const string &root);
+
+//! The botocore identity of a data folder, when readable: a git checkout answers HEAD's
+//! commit (<root>/.git two levels up), a pip-installed botocore its package __version__
+//! (botocore/__init__.py next to data/); the AWS CLI v2 bundle ships neither, so "" - the
+//! caller renders it NULL.
+string AwsBotocoreVersionOfDataDir(FileSystem &fs, const string &data_dir);
+
 //! The raw model files of a loaded service, for the SQL contract surface
 //! (aws_sdk_model_files and friends). Read from the baked blobs when the model is baked
 //! (minified, documentation stripped, memberOrder injected, sdk-extras folded - the bake's
