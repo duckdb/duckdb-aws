@@ -1,9 +1,12 @@
 # Extension init cost: where LOAD aws spends its time
 
-`LOAD aws` used to cost ~120-150 ms wall per process; a CLI linking the extension
-statically paid the same at database open. This page is the stage-timed profile, the
-fixes, and how to re-measure. The regression guard is
-`scripts/init_profile/check_load_budget.sh` (see "Regression guard" below).
+`LOAD aws` used to run `Aws::InitAPI` before registering anything, so every process that
+loaded the extension paid the SDK's process-wide setup even when it never used an SDK
+client - the model-driven `aws_sdk_call` path has its own signer and rides DuckDB's
+transport. This page is the stage-timed profile, the two fixes, and how to re-measure.
+The regression guards are `test/sql/env/aws_sdk_lazy_init.test` (structural: LOAD and the
+interpreter path never initialize the SDK) and `scripts/init_profile/check_load_budget.sh`
+(a wall-time budget).
 
 ## How to measure
 
@@ -14,81 +17,76 @@ scripts/init_profile/measure_load.sh [build/release] [samples]
 One fresh process per sample - a startup cost amortized over an in-process loop
 disappears from the numbers. Three blocks: the LOAD statement's wall/user time
 (CLI `.timer`), the `LoadInternal` stage profile (`DUCKDB_AWS_INIT_PROFILE=1`, one
-stderr line per stage), and a bare `dlopen()` of the loadable (dynamic loader +
-static initializers, without DuckDB's LOAD machinery).
+stderr line per stage, in any host), and a bare `dlopen()` of the loadable (dynamic
+loader + static initializers, without DuckDB's LOAD machinery).
 
-Caveats, per the shared measuring discipline: this is a shared box, so absolute
-milliseconds drift with load; wall vs CPU (user) is the signal that matters here,
-because most of the baseline cost was *blocked* time (thread handshakes), not CPU.
+Absolute milliseconds drift with the machine and its load; wall vs CPU (user) is the
+signal that matters here, because most of the baseline cost was *blocked* time (thread
+spawns and handshakes), not computation.
 
-## Baseline profile (2026-12-07, 64-core aarch64 AL2023, idle box, release build @ 33a17ef)
+## Where the time went
 
-LOAD statement over 15 fresh processes: **median 156 ms wall, mean 23 ms user CPU**.
-Bare `dlopen` of the 66 MB loadable: **~2 ms** (so the dynamic loader, relocations
-and static initializers are NOT where the time goes). DuckDB-side LOAD machinery
-(file open, metadata/footer read, entry lookup): ~1-2 ms. Everything else is
-`LoadInternal`:
-
-| stage                        | median ms |
-|------------------------------|----------:|
-| Aws::InitAPI (once)          |   115.1   |
-| http factory + network fns   |     0.13  |
-| secret functions + storage   |     0.10  |
-| storage extensions           |     0.03  |
-| cf + s3 functions/resources  |     0.25  |
-| s3tables + system tables     |     0.15  |
-| access grants                |     0.12  |
-| aws_sdk_call functions       |     0.09  |
-| contract + test functions    |     0.10  |
-| aws-s3:// filesystem         |     0.03  |
-| **TOTAL LoadInternal**       | **116.1** |
-
-The baked-model registry and function registration were already lazy: all
-registration together is ~1 ms. **`Aws::InitAPI` was 99% of the cost.**
-
-Decomposition of the 115-121 ms inside `Aws::InitAPI` (A/B with
-`SDKOptions::ioOptions` overrides, same build, same box):
+Measured before the fixes on a 64-core aarch64 Linux box (release build, 15 fresh
+processes): LOAD **median 156 ms wall, 23 ms user CPU**; bare `dlopen` of the loadable
+~2 ms; DuckDB's LOAD machinery ~1-2 ms; all function and setting registration together
+~1 ms. **`Aws::InitAPI` was 99% of `LoadInternal`** (115 ms median), decomposed by A/B
+with `SDKOptions::ioOptions` overrides on the same build:
 
 | InitAPI component                                                         | ~ms |
 |---------------------------------------------------------------------------|----:|
-| default ClientBootstrap: EventLoopGroup (one epoll thread per core, 32 threads observed) + 8-thread DefaultHostResolver, each with a ready handshake | ~101 |
-| default TlsContext (s2n/TLS client context build)                          | ~12 |
+| default ClientBootstrap: EventLoopGroup (one event-loop thread per core) + 8-thread DefaultHostResolver, each with a ready handshake | ~101 |
+| default TlsContext (s2n client context build)                              | ~12 |
 | the rest: InitializeCrt, config/credentials cache manager, crypto factories, error mappers | ~7.6 |
 
-That is why user CPU was only ~25 ms while wall was ~150 ms: the cost is serial
-thread-spawn+handshake latency, not computation. None of those IO objects can ever
-carry traffic in this build - aws-sdk-cpp is compiled with NO_HTTP_CLIENT and every
-request runs over DuckDB's transport - so the default bootstrap and TLS context are
-pure dead weight.
+The cost scales with the core count (one thread per core), which is why a laptop sees a
+fraction of it and a large box sees all of it. None of those CRT io objects carry traffic
+in this build: the SDK's own HTTP client is curl, the interpreter uses DuckDB's transport,
+and no CRT-based client is ever constructed.
 
-## Fixes (one commit each, re-measured after each)
+## The two fixes
 
-| change | LOAD median wall | LoadInternal | first SDK use |
-|---|---:|---:|---:|
-| baseline | ~156 ms | ~116 ms | - |
-| minimal SDK io: 1-thread event loop group, 1-thread resolver, no default TLS context | ~15 ms | ~9 ms | unchanged |
-| defer Aws::InitAPI to first SDK use | ~7 ms | ~1 ms | +~8 ms once |
+1. **Defer `Aws::InitAPI` to first SDK use.** `EnsureAwsSdkInitialized()` (aws_client.hpp,
+   once per process, never shut down) runs on the first code path that constructs SDK
+   objects: `BuildClientConfigWithCa` (every control-plane client), `GetAwsProfile` (the
+   SDK config loader), the `credential_chain` provider chain and the default provider, the
+   direct profile providers. `LoadInternal` never calls it. The static-key path
+   (`CredentialsProviderFromSecret`, a `SimpleAWSCredentialsProvider` value holder) stays
+   SDK-free on purpose, so an `aws_sdk_call` session with config-style secrets never
+   initializes the SDK at all. The HTTP client factory keeps being installed at LOAD;
+   InitAPI finds it and only calls its `InitStaticState`.
+2. **Shrink InitAPI when it does run.** The `SDKOptions` it receives size the CRT io stack
+   to a one-thread event loop group and a one-thread resolver and skip the default TLS
+   context (`EnsureAwsSdkInitialized` in aws_http_client.cpp).
 
-(Numbers from this box; re-run `measure_load.sh` for current ones. The per-stage
-profile prints with `DUCKDB_AWS_INIT_PROFILE=1` in any host, CLI or test runner.)
+After both, on an 18-core Apple M-series laptop (this branch, 15 fresh processes):
 
-## Static-link note
+| measure | value |
+|---|---:|
+| LOAD statement, median wall | 4.0 ms |
+| `LoadInternal` total (every stage is registration) | 0.47 ms |
+| bare `dlopen` of the loadable | 3.5-6.8 ms |
+| first SDK use (first `credential_chain` `CREATE SECRET`): deferred InitAPI + chain construction | 7 ms |
+| second `credential_chain` `CREATE SECRET` | <1 ms |
 
-This duckdb (2.0.1 layout) does not link the extension into the shell; the
-`build/release/duckdb` binary autoloads the loadable, so the loadable profile above
-is the measurable surface in this repo. A CLI that links the extension statically
-pays the same `LoadInternal` cost at `DatabaseInstance` open minus the ~2 ms
-dlopen + ~1-2 ms LOAD machinery; the fixes move it identically, since every
-millisecond that mattered was inside `LoadInternal`.
+The LOAD statement is now the dynamic loader plus DuckDB's own LOAD work; the 7 ms moved
+to the first SDK-needing statement, paid once per process and only by sessions that use
+SDK providers or clients. `aws_sdk_initialized()` (test support, VOLATILE) reports whether
+the deferred init has run.
 
-## Regression guard
+## Regression guards
+
+`test/sql/env/aws_sdk_lazy_init.test` (run by `scripts/aws_sdk_call_test/run_stub_tests.sh`)
+pins that LOAD leaves the SDK uninitialized, that a full interpreted `aws_sdk_call` round
+trip against the local stub - model lookup, config-secret credentials, SigV4, DuckDB
+transport, response parsing - still leaves it uninitialized, and that a `credential_chain`
+secret is what finally initializes it.
 
 ```sh
 scripts/init_profile/check_load_budget.sh [build/release] [budget_ms]
 ```
 
-Fails (exit 1) when the median LOAD statement wall time over 9 fresh processes
-exceeds the budget. Default budget: **50 ms** - generous against the ~7 ms
-measured after the fixes (headroom for slower/loaded machines), tight against the
+fails (exit 1) when the median LOAD statement wall time over 9 fresh processes exceeds
+the budget. Default budget: **50 ms** - generous against the single-digit milliseconds
+measured after the fixes (headroom for slower or loaded machines), tight against the
 ~156 ms failure mode this page is about. CI wiring is a follow-up; the script is
 self-contained so any leg that has a release build can run it.
