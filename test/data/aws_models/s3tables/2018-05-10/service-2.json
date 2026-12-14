@@ -1,0 +1,53 @@
+{
+  "version": "2.0",
+  "metadata": {
+    "apiVersion": "2018-05-10",
+    "endpointPrefix": "s3tables",
+    "protocol": "rest-json",
+    "serviceFullName": "Amazon S3 Tables (trimmed test copy)",
+    "serviceId": "S3Tables",
+    "signatureVersion": "v4",
+    "signingName": "s3tables",
+    "uid": "s3tables-2018-05-10"
+  },
+  "operations": {
+    "ListTableBuckets": {
+      "name": "ListTableBuckets",
+      "http": {"method": "GET", "requestUri": "/buckets", "responseCode": 200},
+      "input": {"shape": "ListTableBucketsRequest"},
+      "output": {"shape": "ListTableBucketsResponse"}
+    }
+  },
+  "shapes": {
+    "ListTableBucketsRequest": {
+      "type": "structure",
+      "members": {
+        "prefix": {"shape": "String", "location": "querystring", "locationName": "prefix"},
+        "continuationToken": {"shape": "String", "location": "querystring", "locationName": "continuationToken"},
+        "maxBuckets": {"shape": "Integer", "location": "querystring", "locationName": "maxBuckets"}
+      }
+    },
+    "ListTableBucketsResponse": {
+      "type": "structure",
+      "members": {
+        "tableBuckets": {"shape": "TableBucketSummaryList"},
+        "continuationToken": {"shape": "String"}
+      }
+    },
+    "TableBucketSummaryList": {"type": "list", "member": {"shape": "TableBucketSummary"}},
+    "TableBucketSummary": {
+      "type": "structure",
+      "members": {
+        "arn": {"shape": "String"},
+        "name": {"shape": "String"},
+        "ownerAccountId": {"shape": "String"},
+        "createdAt": {"shape": "SyntheticTimestamp"},
+        "tableBucketId": {"shape": "String"},
+        "type": {"shape": "String"}
+      }
+    },
+    "String": {"type": "string"},
+    "Integer": {"type": "integer"},
+    "SyntheticTimestamp": {"type": "timestamp", "timestampFormat": "iso8601"}
+  }
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "aws_sdk_models_seams.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/storage_extension.hpp"
@@ -9,18 +10,6 @@
 #include <memory>
 
 namespace duckdb {
-
-//! Resolve the AWS region to use, taking the first of these that yields a value:
-//!
-//!   1. `explicit_region`, i.e. whatever the statement itself specified
-//!   2. DuckDB's `s3_region` setting (SET s3_region='us-east-1')
-//!   3. the AWS_REGION / AWS_DEFAULT_REGION environment variables
-//!   4. the region configured on the AWS profile (the 'default' profile when unnamed)
-//!
-//! Returns "" when no source supplies one. The SDK requires a region for every client, so
-//! callers must either supply a default or fail; see
-//! https://docs.aws.amazon.com/sdkref/latest/guide/feature-region.html
-string ResolveAwsRegion(ClientContext &context, const string &explicit_region, const string &profile_name);
 
 //! The default-enabled commercial AWS regions, used as the sweep set for multi-region listing functions
 //! (e.g. the no-argument cloudformation_describe_stacks). Hardcoded for now — see the FIXME in utils.cpp.
@@ -50,11 +39,9 @@ string GetSecretString(const KeyValueSecret &secret, const string &key);
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CredentialsProviderFromSecret(const KeyValueSecret &secret,
                                                                                  const string &service);
 
-//! Empty description parameter types apply the metadata to every overload.
-CreateTableFunctionInfo Documented(TableFunctionSet set, const string &description, const string &example,
-                                   const string &category);
-CreateTableFunctionInfo Documented(TableFunction function, const string &description, const string &example,
-                                   const string &category);
+//! Wraps an SDK credentials provider as the interpreter's credentials source (the provider
+//! keeps its own refresh behaviour; every signing call re-asks it).
+AwsCredentialsSource AwsCredentialsFromProvider(std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider);
 
 //! Quote a value for a libpq connection string. Backslashes and single quotes must be escaped
 //! with a backslash; quoting the whole value keeps empty values and embedded spaces valid.

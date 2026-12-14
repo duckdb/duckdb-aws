@@ -1,0 +1,85 @@
+[
+  {
+    "description": "Sparse containers keep their nulls, dense maps drop them (smithy-rpc-v2-cbor)",
+    "metadata": {
+      "protocol": "smithy-rpc-v2-cbor",
+      "protocols": ["smithy-rpc-v2-cbor"],
+      "targetPrefix": "SparseSvc",
+      "apiVersion": "2024-01-01"
+    },
+    "shapes": {
+      "SparseResponse": {
+        "type": "structure",
+        "members": {
+          "items": {"shape": "SparseStringList"},
+          "labels": {"shape": "SparseStringMap"},
+          "dense": {"shape": "DenseStringMap"}
+        }
+      },
+      "SparseStringList": {
+        "type": "list",
+        "member": {"shape": "String"},
+        "sparse": true
+      },
+      "SparseStringMap": {
+        "type": "map",
+        "key": {"shape": "String"},
+        "value": {"shape": "String"},
+        "sparse": true
+      },
+      "DenseStringMap": {
+        "type": "map",
+        "key": {"shape": "String"},
+        "value": {"shape": "String"}
+      },
+      "String": {"type": "string"}
+    },
+    "cases": [
+      {
+        "id": "RpcV2CborSparseListDeserializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "POST", "requestUri": "/"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "A sparse list's CBOR nulls survive into the parsed output",
+        "result": {"items": ["a", null, "b"]},
+        "response": {
+          "status_code": 200,
+          "headers": {"Content-Type": "application/cbor"},
+          "body": "oWVpdGVtc4NhYfZhYg=="
+        }
+      },
+      {
+        "id": "RpcV2CborSparseMapDeserializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "POST", "requestUri": "/"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "A sparse map's CBOR nulls survive into the parsed output",
+        "result": {"labels": {"x": null, "y": "v"}},
+        "response": {
+          "status_code": 200,
+          "headers": {"Content-Type": "application/cbor"},
+          "body": "oWZsYWJlbHOiYXj2YXlhdg=="
+        }
+      },
+      {
+        "id": "RpcV2CborDenseMapDropsNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "POST", "requestUri": "/"},
+          "output": {"shape": "SparseResponse"}
+        },
+        "description": "Clients skip a null value in a dense map",
+        "result": {"dense": {"y": "v"}},
+        "response": {
+          "status_code": 200,
+          "headers": {"Content-Type": "application/cbor"},
+          "body": "oWVkZW5zZaJhePZheWF2"
+        }
+      }
+    ]
+  }
+]

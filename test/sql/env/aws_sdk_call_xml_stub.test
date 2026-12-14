@@ -1,0 +1,304 @@
+# name: test/sql/env/aws_sdk_call_xml_stub.test
+# description: the interpreter's query and rest-xml RESPONSE paths against the local stub
+# group: [env]
+
+#              (scripts/aws_sdk_call_test/): XML parsing into typed pages, result-wrapper
+#              unwrapping, flattened lists, header-located output members, XML error shapes,
+#              query-protocol pagination. Deterministic; no AWS account. Start the stub and
+#              set the endpoint: see scripts/aws_sdk_call_test/README.md.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# --- query protocol: cloudformation ---
+
+# DescribeStacks paginates through NextToken (2 stacks over 2 pages) and unnests to one row
+# per stack; the result wrapper is unwrapped, timestamps become TIMESTAMPTZ, nested
+# Tags/Outputs lists are typed.
+query IIIII
+SELECT StackName, StackStatus, CreationTime, Tags[1].Value, Outputs[1].OutputValue
+FROM aws_sdk_call('cloudformation describe-stacks',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stack-a	CREATE_COMPLETE	2023-11-14 22:13:20+00	duckdb-aws	ws://stack-a
+stack-b	ROLLBACK_COMPLETE	2023-11-14 22:13:21+00	NULL	NULL
+
+# The ValidationError shape callers match on ("stack does not exist") lands in call_status.
+query III
+SELECT call_status.ok, call_status.code, call_status.message
+FROM aws_sdk_call('cloudformation describe-stacks', inputs := {StackName: 'missing-stack'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ValidationError	Stack with id missing-stack does not exist
+
+# ListStacks: absent optional members (StackStatusReason, LastUpdatedTime) are NULL.
+query III
+SELECT StackName, TemplateDescription, StackStatusReason
+FROM aws_sdk_call('cloudformation list-stacks',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stack-a	first stub stack	NULL
+stack-b	NULL	NULL
+
+# --- query protocol: rds / redshift ---
+
+query IIIII
+SELECT DBInstanceIdentifier, Engine, Endpoint.Address, Endpoint.Port, IAMDatabaseAuthenticationEnabled
+FROM aws_sdk_call('rds describe-db-instances', inputs := {DBInstanceIdentifier: 'stub-db'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stub-db	postgres	stub-db.stub.local	5432	true
+
+query IIII
+SELECT ClusterIdentifier, ClusterNamespaceArn, Endpoint.Address, Endpoint.Port
+FROM aws_sdk_call('redshift describe-clusters', inputs := {ClusterIdentifier: 'stub-cluster'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stub-cluster	arn:aws:redshift:us-east-1:123456789012:namespace:ns-uuid	stub-cluster.stub.local	5439
+
+# GetClusterCredentialsWithIAM: the minted credentials, Expiration as a real timestamp.
+query III
+SELECT DbUser, DbPassword, Expiration
+FROM aws_sdk_call('redshift get-cluster-credentials-with-iam',
+                  inputs := {ClusterIdentifier: 'stub-cluster'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+IAM:stub	secret	2023-11-15 00:15:00+00
+
+# --- rest-xml: s3 ---
+
+# HeadBucket's output members are all header-located; x-amz-bucket-region comes back typed.
+query II
+SELECT call_status.http_status, BucketRegion
+FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'stub-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+200	eu-central-1
+
+# A HEAD error arrives body-less: no modelled code, just the status - reported the way
+# botocore does, the status as the code and its reason phrase as the message.
+query IIII
+SELECT call_status.ok, call_status.http_status, call_status.code, call_status.message
+FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'no-such-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	404	404	Not Found
+
+# GetBucketTagging: the response root element IS the output structure.
+query II
+SELECT t.Key, t.Value
+FROM (SELECT unnest(TagSet) AS t
+      FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'stub-bucket'},
+                        options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'}) AS tags);
+----
+created-by	duckdb
+team	data
+
+# S3's bare <Error> shape: the modelled "no tags" answer callers swallow. (The request id
+# comes from the response header when one is present - the stub sends x-amzn-requestid
+# req-xml on every response - and from the error body's <RequestId> only as a fallback.)
+query II
+SELECT call_status.code, call_status.request_id
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'untagged-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+NoSuchTagSet	req-xml
+
+# The S3 301 region redirect (botocore's S3RegionRedirector): the stub 301s with
+# x-amz-bucket-region until the request is SIGNED for eu-central-1 - the one retry must
+# re-resolve and re-sign for that region, then the call succeeds transparently.
+query III
+SELECT call_status.ok, call_status.http_status, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	200	2
+
+# A bucket that 301s WHATEVER region signs (the stub's relocated-opaque): exactly one
+# retry, then the row keeps the 301 and the message surfaces the region instead of the
+# former bare HTTP301 with no message.
+query III
+SELECT call_status.ok, call_status.code, call_status.message LIKE '%ap-south-1%'
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'relocated-opaque'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+false	301	true
+
+# A plain Location redirect must SURFACE as its status, never be followed: the stub's
+# redirect-away bucket 307s to redirected-target, whose sentinel TagSet would show up here
+# if the transport replayed the signed request against the redirect target.
+query III
+SELECT call_status.ok, call_status.http_status, call_status.code
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-away'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+false	307	307
+
+# ListObjectVersions: botocore models a DUAL-marker paginator (KeyMarker +
+# VersionIdMarker) this interpreter cannot drive - auto-pagination refuses it up front
+# instead of silently returning one page as the whole listing.
+statement error
+FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+paginator is not supported yet
+
+# paginate := false stays available: one explicit page, FLATTENED Version/DeleteMarker
+# lists, markers and IsTruncated exposed for the caller's own loop.
+query IIII
+SELECT IsTruncated, NextKeyMarker, Versions[1].Key, DeleteMarkers[1].Key
+FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+true	k-page2	a.parquet	gone.parquet
+
+query III
+SELECT IsTruncated, Versions[1].Key, Versions[1].Size
+FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'stub-bucket', KeyMarker: 'k-page2'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', paginate: false});
+----
+false	b.parquet	22
+
+# DeleteObjects: an XML request body (flattened Object list + Content-MD5-class checksum) the
+# stub accepts; per-key failures come back as the flattened Errors list, not a failed call.
+query III
+SELECT call_status.ok, Errors[1].Key, Errors[1].Code
+FROM aws_sdk_call('s3 delete-objects',
+                  inputs := {Bucket: 'stub-bucket',
+                             Delete: {Objects: [{Key: 'locked.parquet', VersionId: 'v1'}], Quiet: true}},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	locked.parquet	AccessDenied
+
+query II
+SELECT call_status.ok, Errors IS NULL
+FROM aws_sdk_call('s3 delete-objects',
+                  inputs := {Bucket: 'stub-bucket',
+                             Delete: {Objects: [{Key: 'a.parquet'}], Quiet: true}},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	true
+
+# ListBuckets paginates through ContinuationToken (2 buckets over 2 pages), unnested.
+query II
+SELECT Name, BucketRegion
+FROM aws_sdk_call('s3 list-buckets', inputs := {MaxBuckets: 1},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stub-bucket-a	us-east-1
+stub-bucket-b	eu-central-1
+
+# VARIANT mode on an XML protocol is built from the model-driven conversion (XML has no
+# faithful model-free JSON rendering), so pagination + per-item unnesting work as usual.
+query II
+SELECT output.StackName::VARCHAR, output.StackStatus::VARCHAR
+FROM aws_sdk_call('cloudformation describe-stacks',
+                  output_format := 'variant',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+stack-a	CREATE_COMPLETE
+stack-b	ROLLBACK_COMPLETE
+
+#===----------------------------------------------------------------------===#
+# s3 get-object as a bounded blob: the Body BLOB column next to the modeled
+# header members, Range reads, and response checksum validation (ChecksumMode).
+#===----------------------------------------------------------------------===#
+
+query IIIII
+SELECT Body, ContentType, ETag, Metadata['team'], LastModified
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'data.bin'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+object-body-0123	application/octet-stream	"obj-1"	data	2026-12-02 15:30:00+00
+
+# A Range read is a 206 with the slice and the Content-Range member filled.
+query III
+SELECT call_status.http_status, Body, ContentRange
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'data.bin', Range: 'bytes=0-5'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+206	object	bytes 0-5/16
+
+# ChecksumMode ENABLED validates the response checksum header against the buffered body.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-ok.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123
+
+# A mismatching checksum is an error row naming both values; output columns are NULL.
+query IIII
+SELECT call_status.ok, call_status.code,
+       call_status.message LIKE '%x-amz-checksum-crc32 (AAAAAA==) does not match%', Body IS NULL
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-bad.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+false	ResponseChecksumMismatch	true	true
+
+# Without ChecksumMode the same wrong header is ignored, like botocore's default.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-bad.bin'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123
+
+# S3's composite multipart checksums (a -N suffix) cannot be validated and are skipped.
+query II
+SELECT call_status.ok, Body
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'stub-bucket', Key: 'sum-multipart.bin', ChecksumMode: 'ENABLED'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+true	object-body-0123
+
+# --- botocore-parity customizations on the live path (src/aws_sdk_customizations.cpp) ---
+
+# ListObjectsV2 without EncodingType: the interpreter asks for url encoding itself and
+# URL-decodes the listing with botocore's unquote_plus - S3's url encoding is the form
+# encoding, so a '+' on the wire IS a space.
+query II
+SELECT Key, CommonPrefixes[1].Prefix
+FROM aws_sdk_call('s3 list-objects-v2', inputs := {Bucket: 'encoded-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+sp ace.parquet	dir a/
+literal plus.parquet	dir a/
+
+# A caller who asked for EncodingType=url themselves gets the wire form, like botocore.
+query I
+SELECT Key
+FROM aws_sdk_call('s3 list-objects-v2', inputs := {Bucket: 'encoded-bucket', EncodingType: 'url'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
+----
+sp%20ace.parquet
+literal+plus.parquet
+
+# S3 can answer CopyObject with 200 OK and an error document in the body; the call must
+# surface it as a retryable 500, never parse it as a copy result (retry: 1 -> the second
+# identical answer proves the retry happened).
+query IIII
+SELECT call_status.ok, call_status.http_status, call_status.code, call_status.attempts
+FROM aws_sdk_call('s3 copy-object',
+                  inputs := {Bucket: 'stub-bucket', Key: 'dst.bin', CopySource: 'stub-bucket/src.bin'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', retry: 1});
+----
+false	500	InternalError	2

@@ -1,0 +1,104 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "badsvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Hostile model fixtures for aws_sdk_call (deliberately broken shapes)",
+  "serviceId": "BadSvc",
+  "signatureVersion": "v4",
+  "uid": "badsvc-2024-01-01"
+ },
+ "operations": {
+  "GetUndefinedShapeThing": {
+   "name": "GetUndefinedShapeThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/undefined-shape-thing"
+   },
+   "output": {
+    "shape": "MissingShape"
+   }
+  },
+  "GetBadUriThing": {
+   "name": "GetBadUriThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things/{name"
+   },
+   "input": {
+    "shape": "GetBadUriThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GetBadLabelThing": {
+   "name": "GetBadLabelThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things/{missing}"
+   },
+   "input": {
+    "shape": "EmptyRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GetBadPayloadThing": {
+   "name": "GetBadPayloadThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/payload-thing"
+   },
+   "output": {
+    "shape": "BadPayloadResponse"
+   }
+  }
+ },
+ "shapes": {
+  "GetBadUriThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    }
+   }
+  },
+  "EmptyRequest": {
+   "type": "structure",
+   "members": {}
+  },
+  "ThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "BadPayloadResponse": {
+   "type": "structure",
+   "members": {
+    "etag": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "ETag"
+    }
+   },
+   "payload": "data"
+  },
+  "String": {
+   "type": "string"
+  }
+ }
+}

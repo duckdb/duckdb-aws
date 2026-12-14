@@ -1,11 +1,14 @@
 #include "aws_http_client.hpp"
+#include "aws_body_stats.hpp"
 #include "duckdb/common/mutex.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/http_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/http/http_transport_manager.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
 
@@ -122,7 +125,10 @@ bool TryGetRequestType(Aws::Http::HttpMethod method, RequestType &result) {
 //! Core HTTPUtil implements only GET; Put/Head/Delete/Post all throw NotImplemented. Some
 //! AWS calls use POST, so an httpfs-provided transport is required.
 //! Auto-load it rather than surfacing an opaque "POST request not implemented".
-HTTPUtil &GetTransport(DatabaseInstance &db) {
+//! `suggest_sdk_fallback`: only the SDK-bridge path may point at the
+//! aws_network_calls_via_duckdb opt-out - aws_sdk_call always uses DuckDB's HTTP layer, so
+//! its failure must never suggest a setting that does not apply to it.
+HTTPUtil &GetTransport(DatabaseInstance &db, bool suggest_sdk_fallback = false) {
 	auto &http_util = HTTPUtil::Get(db);
 	if (http_util.GetName() != "Built-In") {
 		return http_util;
@@ -133,15 +139,20 @@ HTTPUtil &GetTransport(DatabaseInstance &db) {
 			return loaded;
 		}
 	}
+#if AWS_HTTP_SDK_FALLBACK
+	if (suggest_sdk_fallback) {
+		throw InvalidConfigurationException(
+		    "AWS network calls are routed through DuckDB's HTTP layer, which only supports GET without the httpfs "
+		    "extension. Run 'INSTALL httpfs; LOAD httpfs;', or 'SET GLOBAL %s = false' to use the AWS SDK's own "
+		    "HTTP client",
+		    NETWORK_VIA_DUCKDB_SETTING);
+	}
+#else
+	(void)suggest_sdk_fallback;
+#endif
 	throw InvalidConfigurationException(
 	    "AWS network calls are routed through DuckDB's HTTP layer, which only supports GET without the httpfs "
-	    "extension. Run 'INSTALL httpfs; LOAD httpfs;'"
-#if AWS_HTTP_SDK_FALLBACK
-	    ", or 'SET GLOBAL %s = false' to use the AWS SDK's own HTTP client",
-	    NETWORK_VIA_DUCKDB_SETTING);
-#else
-	);
-#endif
+	    "extension. Run 'INSTALL httpfs; LOAD httpfs;'");
 }
 
 //! HTTPUtil::DecomposeURL throws unless a '/' follows the authority, but the SDK
@@ -206,7 +217,7 @@ public:
 				    Aws::Http::HttpMethodMapper::GetNameForHttpMethod(request->GetMethod()));
 			}
 
-			auto &http_util = GetTransport(*db_instance);
+			auto &http_util = GetTransport(*db_instance, /*suggest_sdk_fallback=*/true);
 			string url = EnsureUrlHasPath(request->GetUri().GetURIString(true).c_str());
 
 			auto params = http_util.InitializeParameters(*db_instance, url);
@@ -418,6 +429,31 @@ private:
 mutex fallback_db_mutex;
 weak_ptr<DatabaseInstance> fallback_db;
 
+//! A parseable Content-Length value (digits only, within int64).
+bool TryParseContentLength(const string &text, idx_t &length) {
+	if (text.empty() || text.size() > 19 || text.find_first_not_of("0123456789") != string::npos) {
+		return false;
+	}
+	length = static_cast<idx_t>(std::stoull(text));
+	return true;
+}
+
+//! A body SHORTER than the Content-Length the server promised is a connection that died
+//! mid-body, not a success: urllib3 raises it (botocore retries it as a connection error),
+//! and acting on the truncated bytes would be silent data corruption. Detected here, in the
+//! one place every response passes, so the interpreter's retry loop and the SDK both see a
+//! retryable transport failure. The check only runs when the expected length is knowable:
+//! a HEAD response and the bodyless statuses carry a Content-Length they never send, and a
+//! Content-Encoding the transport may have decoded changes the byte count legitimately.
+bool AwsResponseBodyTruncated(const string &method, int32_t status, const string &content_length,
+                              bool has_content_encoding, idx_t body_size, idx_t &expected) {
+	expected = 0;
+	if (method == "HEAD" || status == 204 || status == 304 || status < 200 || has_content_encoding) {
+		return false;
+	}
+	return TryParseContentLength(content_length, expected) && body_size < expected;
+}
+
 } // namespace
 
 void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {
@@ -436,6 +472,219 @@ void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {
 	std::call_once(installed, [] {
 		Aws::Http::SetHttpClientFactory(Aws::MakeShared<DuckDBAwsHttpClientFactory>("DuckDBAwsHttp"));
 	});
+}
+
+//! Size the receive buffer once from Content-Length, so a large body is appended without
+//! regrowth (each regrowth moves everything received so far). Capped at the caller's bound - a
+//! hostile or wrong Content-Length must not force an allocation the bound would refuse.
+static void ReserveForContentLength(const HTTPResponse &response, idx_t max_response_bytes, string &buffer) {
+	static constexpr idx_t UNBOUNDED_RESERVE_CAP = 1ULL << 30;
+	if (!response.HasHeader("content-length")) {
+		return;
+	}
+	auto text = response.GetHeaderValue("content-length");
+	if (text.empty() || text.size() > 19 || text.find_first_not_of("0123456789") != string::npos) {
+		return;
+	}
+	auto length = static_cast<idx_t>(std::stoull(text));
+	auto cap = max_response_bytes > 0 ? max_response_bytes : UNBOUNDED_RESERVE_CAP;
+	buffer.reserve(MinValue<idx_t>(length, cap));
+}
+
+AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &method, const string &url_p,
+                                         const vector<pair<string, string>> &request_headers, const string &body,
+                                         idx_t timeout_seconds, idx_t max_response_bytes) {
+	// Transport failures (DNS, connect, TLS, a stopped transfer) come back as INVALID
+	// responses because every request runs with try_request - those are what request_made
+	// = false (and the caller's retry loop) is for. Any exception that still escapes here
+	// is a local, permanent condition - permission, configuration, interrupt, bad input -
+	// and propagates: retrying it cannot succeed, and swallowing it into a "TransportError"
+	// row would both relabel and retry it.
+	AwsRawHttpResponse result;
+	{
+		GetTransport(db); // autoload httpfs (or fail with the actionable error)
+		string url = EnsureUrlHasPath(url_p);
+
+		// A transport-manager session: requests through it lease pooled clients keyed by
+		// (host, transport config), so sequential calls - and the pages of one paginated
+		// call - reuse connections when the provider allows it (httpfs: the
+		// httpfs_connection_caching setting, default on).
+		auto session = db.config.GetHTTPTransportManager().CreateSession(db, url);
+		auto &params = session.Parameters();
+		if (!params.logger) {
+			params.logger = db.GetLogManager().GlobalLoggerReference();
+		}
+		if (timeout_seconds > 0) {
+			params.timeout = timeout_seconds;
+			params.timeout_usec = 0;
+		}
+		// aws_sdk_call re-signs and retries itself (call_status.attempts counts them), so the
+		// transport must not add its own retry rounds underneath.
+		params.retries = 0;
+		params.retry_quota_throttled = false;
+		// Never follow Location: a signed request must not be silently replayed against a
+		// host the signature was not made for (and the redirected request would carry the
+		// original Authorization header). A 3xx comes back as a visible status; the only
+		// redirect handled is S3's 301 region correction, which re-signs for the right
+		// region in the caller.
+		params.follow_location = false;
+
+		HTTPHeaders headers(db);
+		string content_type;
+		bool has_expect = false;
+		for (const auto &header : request_headers) {
+			// Same exclusions as DuckDBAwsHttpClient::MakeRequest: the transport (and under wasm
+			// the browser) derives these itself.
+			auto lower = StringUtil::Lower(header.first);
+			if (lower == "host" || lower == "content-length") {
+				continue;
+			}
+			if (lower == "content-type") {
+				content_type = header.second;
+			}
+			if (lower == "expect") {
+				has_expect = true;
+			}
+			headers[header.first] = header.second;
+		}
+		// botocore - the wire oracle - never sends Expect: 100-continue for an in-memory body
+		// (only for file-like S3 bodies), but libcurl adds it to a POST/PUT at or above its
+		// EXPECT_100_THRESHOLD (1 MiB) and then waits up to a second for a 100 that a server
+		// may never send. An empty value keeps curl from adding its own while a modelled or
+		// caller-set Expect header still wins; below the threshold the wire stays untouched.
+		static constexpr idx_t CURL_EXPECT_100_THRESHOLD = 1024 * 1024;
+		if (!has_expect && body.size() >= CURL_EXPECT_100_THRESHOLD && (method == "POST" || method == "PUT")) {
+			headers["expect"] = "";
+		}
+
+		unique_ptr<HTTPResponse> response;
+		string response_body;
+		AwsBodyPhase transport_phase("transport");
+		case_insensitive_map_t<string> seen_headers;
+
+		if (method == "GET") {
+			// The response callback runs before any body bytes, so status and headers survive
+			// an early stop of the transfer (the client reports an aborted receive as an
+			// error, not as this response).
+			bool body_overflow = false;
+			int32_t seen_status = 0;
+			GetRequestInfo info(
+			    url, headers, params,
+			    [&](const HTTPResponse &server_response) {
+				    // Reset per attempt: a retry replays the body from the start.
+				    response_body.clear();
+				    seen_status = static_cast<int32_t>(server_response.status);
+				    ReserveForContentLength(server_response, max_response_bytes, response_body);
+				    for (const auto &header : server_response.headers) {
+					    // A repeated response header is one ", "-joined value - the view
+					    // urllib3 gives botocore, which the error-code parity relies on.
+					    seen_headers[header.first] =
+					        StringUtil::Join(server_response.headers.GetHeaderValues(header.first), ", ");
+				    }
+				    return true;
+			    },
+			    [&](const_data_ptr_t data, idx_t len) {
+				    if (max_response_bytes > 0 && response_body.size() + len > max_response_bytes) {
+					    // Over the caller's bound: stop the transfer instead of buffering
+					    // the rest of an arbitrarily large body.
+					    body_overflow = true;
+					    return false;
+				    }
+				    if (response_body.size() + len > response_body.capacity()) {
+					    AwsBodyStats::Copy("response.receive_regrow", response_body.size());
+				    }
+				    response_body.append(const_char_ptr_cast(data), len);
+				    return true;
+			    });
+			info.try_request = true;
+			try {
+				response = session.Request(info);
+			} catch (std::exception &) {
+				// A deliberately stopped transfer may surface as a client error; it is not one.
+				if (!body_overflow) {
+					throw;
+				}
+				response.reset();
+			}
+			if (body_overflow) {
+				result.request_made = true;
+				result.body_overflow = true;
+				result.status = seen_status;
+				result.headers = std::move(seen_headers);
+				result.body = std::move(response_body);
+				return result;
+			}
+		} else if (method == "POST") {
+			PostRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size());
+			info.try_request = true;
+			response = session.Request(info);
+			response_body = std::move(info.buffer_out);
+		} else if (method == "PUT") {
+			PutRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
+			info.try_request = true;
+			response = session.Request(info);
+		} else if (method == "DELETE") {
+			DeleteRequestInfo info(url, headers, params);
+			info.try_request = true;
+			response = session.Request(info);
+		} else if (method == "HEAD") {
+			HeadRequestInfo info(url, headers, params);
+			info.try_request = true;
+			response = session.Request(info);
+		} else {
+			throw NotImplementedException("HTTP method %s is not supported for aws_sdk_call", method);
+		}
+
+		if (!response) {
+			result.error = "No response received";
+			return result;
+		}
+		// A transfer error with a status already received is still a transport failure:
+		// curl reports a connection that died mid-body as CURLE_PARTIAL_FILE on a response
+		// that carries the 200 it saw first (and the bytes received so far).
+		if (response->status == HTTPStatusCode::INVALID || response->HasRequestError()) {
+			result.error = response->GetError();
+			return result;
+		}
+		if (response_body.empty()) {
+			response_body = std::move(response->body);
+		}
+		{
+			idx_t expected = 0;
+			// GET collects its headers in the response callback; the final response of a
+			// streamed transfer need not repeat them.
+			string content_length;
+			if (response->HasHeader("content-length")) {
+				content_length = response->GetHeaderValue("content-length");
+			} else if (seen_headers.count("content-length")) {
+				content_length = seen_headers["content-length"];
+			}
+			// content-encoding must come from the same source as content-length: a transport
+			// that decoded the body would otherwise be misreported as died-mid-body.
+			bool has_content_encoding =
+			    response->HasHeader("content-encoding") || seen_headers.count("content-encoding");
+			auto received = response_body.size();
+			if (AwsResponseBodyTruncated(method, static_cast<int32_t>(response->status), content_length,
+			                             has_content_encoding, received, expected)) {
+				// request_made stays false: the retry loop treats a mid-body death like any
+				// other transport failure and re-signs a fresh attempt.
+				result.error = StringUtil::Format("the connection died mid-body: received %llu of the %llu bytes the "
+				                                  "response's Content-Length promised",
+				                                  received, expected);
+				return result;
+			}
+		}
+		result.request_made = true;
+		result.status = static_cast<int32_t>(response->status);
+		for (const auto &header : response->headers) {
+			// A repeated response header is one ", "-joined value - the view urllib3 gives
+			// botocore, which the error-code parity relies on.
+			result.headers[header.first] = StringUtil::Join(response->headers.GetHeaderValues(header.first), ", ");
+		}
+		AwsBodyStats::Copy("response.receive", response_body.size());
+		result.body = std::move(response_body);
+	}
+	return result;
 }
 
 } // namespace duckdb

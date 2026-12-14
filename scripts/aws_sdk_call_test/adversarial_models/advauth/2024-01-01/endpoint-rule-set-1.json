@@ -1,0 +1,28 @@
+{
+ "version": "1.0",
+ "parameters": {
+  "Region": {
+   "builtIn": "AWS::Region",
+   "required": false,
+   "type": "String"
+  }
+ },
+ "rules": [
+  {
+   "conditions": [],
+   "endpoint": {
+    "url": "https://advauth.example.invalid",
+    "properties": {
+     "authSchemes": [
+      {
+       "name": "sigv9-future-scheme",
+       "signingName": "advauth"
+      }
+     ]
+    },
+    "headers": {}
+   },
+   "type": "endpoint"
+  }
+ ]
+}

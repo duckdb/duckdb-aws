@@ -1,0 +1,83 @@
+# name: test/sql/aws_sdk_cbor.test
+# description: CBOR decoder hardening — malformed responses must fail cleanly, never crash.
+# group: [sql]
+
+# The decoder is reachable from any smithy-rpc-v2-cbor service response (and from
+# aws_sdk_parse_response directly, which is how these cases drive it offline: the body
+# argument is base64, decoded before parsing). Every malformed case below used to crash
+# or silently mis-decode: a 2^64-1 length wrapped the bounds check into std::length_error,
+# unbounded nesting overflowed the native stack (SIGSEGV), trailing bytes and unknown
+# tags were accepted silently.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_parse_response is not in the autoload table"
+
+require aws
+
+# This test is offline by construction - never let an HTTP-looking message skip the file.
+set ignore_error_messages __never_matched__
+
+# A well-formed rpc-v2-cbor body still decodes: {"status": "ACTIVE"}.
+query I
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'oWZzdGF0dXNmQUNUSVZF', true);
+----
+{"output":{"status":"ACTIVE"}}
+
+# A byte string claiming length 2^64-1: the old `pos + length > size` bound wrapped and
+# let it through to the string constructor.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'W///////////', true);
+----
+malformed CBOR: truncated string
+
+# 200000 nested one-element arrays (~200 KB) used to overflow the native stack; the
+# decoder now stops at the nesting cap. repeat('gYGB', ...) is base64 of 0x81 repeated.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', repeat('gYGB', 66667), true);
+----
+malformed CBOR: nesting deeper than
+
+# The same error at the cap itself: 129 nested arrays is already past the 128 limit.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}',
+    'gYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBAQ==', true);
+----
+malformed CBOR: nesting deeper than
+
+# A response is exactly one top-level item: two empty maps used to decode as {} with the
+# second one ignored.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'oKA=', true);
+----
+trailing byte(s) after the top-level item
+
+# rpc-v2-cbor map keys are member names - always text. {1: 2} used to be accepted with
+# the key stringified.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'oQEC', true);
+----
+malformed CBOR: map key is not a text string
+
+# Tag 1 (epoch timestamp) is the only tag the protocol uses; tag 2 (bignum) used to be
+# decoded transparently as its content, silently changing its meaning.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'wkEB', true);
+----
+malformed CBOR: unsupported tag 2
+
+# Tag 1 content must be a number (epoch seconds), not text.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'wWA=', true);
+----
+malformed CBOR: tag 1 (epoch timestamp) content is not a number
+
+# Text strings must be valid UTF-8 (0x61 0xFF is a one-byte text string holding 0xFF).
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'Yf8=', true);
+----
+malformed CBOR: text string is not valid UTF-8
+
+# A negative integer with magnitude 2^64-1 does not fit the canonical int64 tree.
+statement error
+SELECT aws_sdk_parse_response('assurance accept-invitation', 200, '{}', 'O///////////', true);
+----
+malformed CBOR: integer out of int64 range

@@ -1,0 +1,172 @@
+# name: test/sql/env/aws_bucket_region_cache_stub.test
+# description: the per-database bucket->region cache: one 301 (or HeadBucket) teaches the
+# group: [env]
+
+#              bucket's region, every later call to that bucket starts there (N calls after
+#              the redirect = N requests, not 2N), and a later 301 invalidates the entry.
+#              Request counts come from the
+#              stub's transport stats (/stub- paths are never counted, so reading them and
+#              resetting them is free). Start the stub and set the endpoint: see
+#              scripts/aws_sdk_call_test/README.md.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# Reset the stub's counters and moved buckets, so this file is self-contained on a shared
+# stub process.
+query I
+SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/stub-reset'});
+----
+0
+
+#===----------------------------------------------------------------------===#
+# 301 once, then N calls = N+1 requests (not 2N). redirect-bucket 301s with
+# x-amz-bucket-region eu-central-1 until the request is signed for eu-central-1.
+#===----------------------------------------------------------------------===#
+
+# The first call pays the redirect: 2 requests (the 301, the re-signed retry) - and
+# call_status.attempts says the same 2, because the corrected re-send is an attempt of the
+# SAME logical call (one budget and clock), never a fresh call that forgot its first leg.
+query IIII
+SELECT call_status.ok, call_status.http_status, call_status.attempts, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	200	2	2
+
+# Three more calls: each starts in the cached region - one request each (attempts agrees),
+# no 301s.
+query II
+SELECT call_status.ok, call_status.attempts
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	1
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 list-object-versions', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1', paginate: false});
+----
+true
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true
+
+# 4 calls, 5 requests: the redirect round trip was paid exactly once.
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-transport-stats');
+----
+5
+
+#===----------------------------------------------------------------------===#
+# A successful HeadBucket fills the cache too (no 301 needed): HeadBucket names
+# the region in x-amz-bucket-region, and the next call starts there.
+#===----------------------------------------------------------------------===#
+
+query I
+SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/stub-reset'});
+----
+0
+
+# Signed for the bucket's region outright: one request, answered 200 + the region header.
+query II
+SELECT call_status.http_status, BucketRegion
+FROM aws_sdk_call('s3 head-bucket', inputs := {Bucket: 'moving-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'eu-central-1'});
+----
+200	eu-central-1
+
+# The follow-up call is CONFIGURED for us-east-1, but starts in the HeadBucket-taught
+# region: one request, no 301 (without the cache this would be 2 requests).
+query II
+SELECT call_status.ok, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'moving-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	2
+
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-transport-stats');
+----
+2
+
+#===----------------------------------------------------------------------===#
+# Invalidation: the bucket "moves"; the next call's 301 drops the stale entry,
+# refills from the new hint, and later calls start in the new region.
+#===----------------------------------------------------------------------===#
+
+query II
+SELECT bucket, region FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-set-bucket-region?bucket=moving-bucket&region=ap-south-1');
+----
+moving-bucket	ap-south-1
+
+# The cached eu-central-1 is now stale: 301 (invalidates) + retry in ap-south-1 = 2 requests.
+query II
+SELECT call_status.ok, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'moving-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	2
+
+# And the refilled entry routes the next call right away: one request.
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'moving-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true
+
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-transport-stats');
+----
+5
+
+# A bucket that 301s WHATEVER region signs must not leave a poisoned entry: both calls pay
+# the same 301 + one retry (2 requests each), never a cached wrong region.
+query II
+SELECT call_status.ok, call_status.code
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'relocated-opaque'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+false	301
+
+query II
+SELECT call_status.ok, call_status.code
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'relocated-opaque'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+false	301
+
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-transport-stats');
+----
+9
+
+#===----------------------------------------------------------------------===#

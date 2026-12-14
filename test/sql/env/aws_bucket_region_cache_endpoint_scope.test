@@ -1,0 +1,109 @@
+# name: test/sql/env/aws_bucket_region_cache_endpoint_scope.test
+# description: the bucket->region cache is scoped by endpoint, never the bare bucket name
+# group: [env]
+
+#              Bucket names are only global within ONE S3 deployment: the same name can
+#              hold a bucket in different "regions" on real S3 and on a custom endpoint
+#              (MinIO, a stub, another partition). Two stub processes model the two
+#              deployments, holding the same bucket names in DIFFERENT regions; a region
+#              learned through one endpoint must never route (or poison) calls through the
+#              other. The giveaway of an unscoped cache is the ping-pong: each endpoint's
+#              301 keeps overwriting the other's entry, so alternating calls pay a
+#              redirect round trip EVERY time instead of once per endpoint.
+#              Start the stubs and set the endpoints: scripts/aws_sdk_call_test/README.md
+#              (run_stub_tests.sh exports both).
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT_B
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# Reset both stubs' counters and moved buckets, so this file is self-contained on shared
+# stub processes. The reset also clears moved buckets, so the move below comes after it.
+query I
+SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/stub-reset'});
+----
+0
+
+query I
+SELECT count(*) FROM aws_sdk_call('s3tables list-table-buckets',
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT_B}/stub-reset'});
+----
+0
+
+# On deployment B the same bucket name lives in ap-south-1 (on A it keeps its default
+# eu-central-1): same name, different region, exactly what an unscoped cache conflates.
+query II
+SELECT bucket, region FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT_B}/stub-set-bucket-region?bucket=redirect-bucket&region=ap-south-1');
+----
+redirect-bucket	ap-south-1
+
+#===----------------------------------------------------------------------===#
+# aws_sdk_call: each endpoint learns and keeps ITS OWN region for the name.
+#===----------------------------------------------------------------------===#
+
+# First call through A pays A's redirect: 301 + eu-central-1 retry = 2 requests on A.
+query II
+SELECT call_status.ok, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true	2
+
+# First call through B pays B's OWN redirect: 301 + ap-south-1 retry = 2 requests on B.
+query II
+SELECT call_status.ok, len(TagSet)
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT_B}', region: 'us-east-1'});
+----
+true	2
+
+# Back to A, then B again: both start in their own cached region - ONE request each.
+# Unscoped, B's ap-south-1 would have overwritten A's entry and each call here would 301
+# again (A: 5 requests, B: 4) - cross-endpoint poisoning, paid on every alternation.
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', region: 'us-east-1'});
+----
+true
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('s3 get-bucket-tagging', inputs := {Bucket: 'redirect-bucket'},
+                  options := {endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT_B}', region: 'us-east-1'});
+----
+true
+
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT}/stub-transport-stats');
+----
+3
+
+query I
+SELECT requests FROM read_json('{AWS_SDK_CALL_STUB_ENDPOINT_B}/stub-transport-stats');
+----
+3
+
+#===----------------------------------------------------------------------===#

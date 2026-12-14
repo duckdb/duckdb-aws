@@ -1,0 +1,66 @@
+[
+  {
+    "description": "Sparse containers serialize their nulls (smithy-rpc-v2-cbor)",
+    "metadata": {
+      "protocol": "smithy-rpc-v2-cbor",
+      "protocols": ["smithy-rpc-v2-cbor"],
+      "targetPrefix": "SparseSvc",
+      "apiVersion": "2024-01-01"
+    },
+    "shapes": {
+      "SparseRequest": {
+        "type": "structure",
+        "members": {
+          "items": {"shape": "SparseStringList"},
+          "labels": {"shape": "SparseStringMap"}
+        }
+      },
+      "SparseStringList": {
+        "type": "list",
+        "member": {"shape": "String"},
+        "sparse": true
+      },
+      "SparseStringMap": {
+        "type": "map",
+        "key": {"shape": "String"},
+        "value": {"shape": "String"},
+        "sparse": true
+      },
+      "String": {"type": "string"}
+    },
+    "cases": [
+      {
+        "id": "RpcV2CborSparseListSerializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "POST", "requestUri": "/"},
+          "input": {"shape": "SparseRequest"}
+        },
+        "description": "A sparse list's null elements are encoded as CBOR nulls (positions matter)",
+        "params": {"items": ["a", null, "b"]},
+        "serialized": {
+          "method": "POST",
+          "uri": "/service/SparseSvc/operation/SparseOp",
+          "body": "oWVpdGVtc4NhYfZhYg==",
+          "headers": {"Content-Type": "application/cbor", "smithy-protocol": "rpc-v2-cbor"}
+        }
+      },
+      {
+        "id": "RpcV2CborSparseMapSerializesNull",
+        "given": {
+          "name": "SparseOp",
+          "http": {"method": "POST", "requestUri": "/"},
+          "input": {"shape": "SparseRequest"}
+        },
+        "description": "A sparse map's null entries are encoded as CBOR nulls",
+        "params": {"labels": {"x": null, "y": "v"}},
+        "serialized": {
+          "method": "POST",
+          "uri": "/service/SparseSvc/operation/SparseOp",
+          "body": "oWZsYWJlbHOiYXj2YXlhdg==",
+          "headers": {"Content-Type": "application/cbor", "smithy-protocol": "rpc-v2-cbor"}
+        }
+      }
+    ]
+  }
+]

@@ -1,0 +1,618 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "testsvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Test Service for aws_sdk_call",
+  "serviceId": "TestSvc",
+  "signatureVersion": "v4",
+  "uid": "testsvc-2024-01-01"
+ },
+ "operations": {
+  "PatchThing": {
+   "name": "PatchThing",
+   "http": {
+    "method": "PATCH",
+    "requestUri": "/things/{name}"
+   },
+   "input": {
+    "shape": "PatchThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GetThingWithBody": {
+   "name": "GetThingWithBody",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things"
+   },
+   "input": {
+    "shape": "GetThingWithBodyRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GetUnionThing": {
+   "name": "GetUnionThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/union-thing"
+   },
+   "output": {
+    "shape": "UnionThing"
+   }
+  },
+  "GetThingWithUnionMember": {
+   "name": "GetThingWithUnionMember",
+   "http": {
+    "method": "GET",
+    "requestUri": "/union-member-thing"
+   },
+   "output": {
+    "shape": "ThingWithUnionResponse"
+   }
+  },
+  "HostPrefixThing": {
+   "name": "HostPrefixThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/host-prefix-thing"
+   },
+   "endpoint": {
+    "hostPrefix": "data-"
+   },
+   "input": {
+    "shape": "GetThingWithBodyRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "CreateTokenThing": {
+   "name": "CreateTokenThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/token-things"
+   },
+   "input": {
+    "shape": "CreateTokenThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "JsonValueThing": {
+   "name": "JsonValueThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/jsonvalue-things"
+   },
+   "input": {
+    "shape": "JsonValueThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "StreamThings": {
+   "name": "StreamThings",
+   "http": {
+    "method": "POST",
+    "requestUri": "/stream-things"
+   },
+   "output": {
+    "shape": "StreamThingsResponse"
+   }
+  },
+  "StreamListedThings": {
+   "name": "StreamListedThings",
+   "http": {
+    "method": "POST",
+    "requestUri": "/stream-listed-things"
+   },
+   "input": {
+    "shape": "StreamListedThingsRequest"
+   },
+   "output": {
+    "shape": "StreamListedThingsResponse"
+   }
+  },
+  "PutThingStream": {
+   "name": "PutThingStream",
+   "http": {
+    "method": "POST",
+    "requestUri": "/put-stream"
+   },
+   "input": {
+    "shape": "PutThingStreamRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GetBlobThing": {
+   "name": "GetBlobThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/blob-things/{name}"
+   },
+   "input": {
+    "shape": "GetBlobThingRequest"
+   },
+   "output": {
+    "shape": "GetBlobThingResponse"
+   }
+  },
+  "PutBlobThing": {
+   "name": "PutBlobThing",
+   "http": {
+    "method": "PUT",
+    "requestUri": "/blob-things/{name}"
+   },
+   "input": {
+    "shape": "PutBlobThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "PutSparseThing": {
+   "name": "PutSparseThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/sparse-things"
+   },
+   "input": {
+    "shape": "SparseThingRequest"
+   },
+   "output": {
+    "shape": "SparseThingRequest"
+   }
+  },
+  "HeadThing": {
+   "name": "HeadThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/head-thing"
+   },
+   "output": {
+    "shape": "HeadThingResponse"
+   }
+  },
+  "QueryThing": {
+   "name": "QueryThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/query-thing"
+   },
+   "input": {
+    "shape": "QueryThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "GatedMemberThing": {
+   "name": "GatedMemberThing",
+   "http": {
+    "method": "POST",
+    "requestUri": "/gated-member-things"
+   },
+   "input": {
+    "shape": "GatedMemberThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  },
+  "ListMiscThings": {
+   "name": "ListMiscThings",
+   "http": {
+    "method": "GET",
+    "requestUri": "/misc"
+   },
+   "input": {
+    "shape": "ListMiscThingsRequest"
+   },
+   "output": {
+    "shape": "ListMiscThingsResponse"
+   }
+  }
+ },
+ "shapes": {
+  "PatchThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    },
+    "description": {
+     "shape": "String"
+    }
+   }
+  },
+  "GetThingWithBodyRequest": {
+   "type": "structure",
+   "members": {
+    "filter": {
+     "shape": "String"
+    }
+   }
+  },
+  "ThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "UnionThing": {
+   "type": "structure",
+   "union": true,
+   "members": {
+    "asString": {
+     "shape": "String"
+    },
+    "asNumber": {
+     "shape": "Integer"
+    }
+   }
+  },
+  "ThingWithUnionResponse": {
+   "type": "structure",
+   "members": {
+    "thing": {
+     "shape": "UnionThing"
+    }
+   }
+  },
+  "String": {
+   "type": "string"
+  },
+  "Integer": {
+   "type": "integer"
+  },
+  "CreateTokenThingRequest": {
+   "type": "structure",
+   "members": {
+    "clientToken": {
+     "shape": "String",
+     "idempotencyToken": true
+    },
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "JsonValueThingRequest": {
+   "type": "structure",
+   "members": {
+    "meta": {
+     "shape": "String",
+     "jsonvalue": true,
+     "location": "header",
+     "locationName": "x-test-meta"
+    }
+   }
+  },
+  "StreamThingsResponse": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
+    }
+   }
+  },
+  "ThingEventStream": {
+   "type": "structure",
+   "eventstream": true,
+   "members": {
+    "thing": {
+     "shape": "ThingEvent"
+    }
+   }
+  },
+  "ThingEvent": {
+   "type": "structure",
+   "event": true,
+   "members": {
+    "name": {
+     "shape": "String"
+    }
+   }
+  },
+  "StreamListedThingsRequest": {
+   "type": "structure",
+   "members": {
+    "NextToken": {
+     "shape": "String"
+    },
+    "MaxResults": {
+     "shape": "Integer"
+    }
+   }
+  },
+  "StreamListedThingsResponse": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
+    },
+    "NextToken": {
+     "shape": "String"
+    },
+    "Items": {
+     "shape": "ThingNameList"
+    }
+   }
+  },
+  "ThingNameList": {
+   "type": "list",
+   "member": {
+    "shape": "String"
+   }
+  },
+  "PutThingStreamRequest": {
+   "type": "structure",
+   "members": {
+    "events": {
+     "shape": "ThingEventStream"
+    }
+   }
+  },
+  "GetBlobThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    }
+   }
+  },
+  "GetBlobThingResponse": {
+   "type": "structure",
+   "members": {
+    "data": {
+     "shape": "StreamingBlob"
+    },
+    "contentType": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "Content-Type"
+    },
+    "etag": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "ETag"
+    },
+    "meta": {
+     "shape": "MetaMap",
+     "location": "headers",
+     "locationName": "x-test-meta-"
+    }
+   },
+   "payload": "data"
+  },
+  "MetaMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   }
+  },
+  "PutBlobThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    },
+    "contentType": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "Content-Type"
+    },
+    "data": {
+     "shape": "StreamingBlob"
+    }
+   },
+   "payload": "data"
+  },
+  "StreamingBlob": {
+   "type": "blob",
+   "streaming": true
+  },
+  "SparseThingRequest": {
+   "type": "structure",
+   "members": {
+    "items": {
+     "shape": "SparseStringList"
+    },
+    "labels": {
+     "shape": "SparseStringMap"
+    },
+    "dense": {
+     "shape": "DenseStringMap"
+    }
+   }
+  },
+  "SparseStringList": {
+   "type": "list",
+   "member": {
+    "shape": "String"
+   },
+   "sparse": true
+  },
+  "SparseStringMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   },
+   "sparse": true
+  },
+  "DenseStringMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   }
+  },
+  "HeadThingResponse": {
+   "type": "structure",
+   "members": {
+    "lastModified": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-last-modified"
+    },
+    "expiresIso": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-expires-iso",
+     "timestampFormat": "iso8601"
+    },
+    "epochHeader": {
+     "shape": "Timestamp",
+     "location": "header",
+     "locationName": "x-epoch",
+     "timestampFormat": "unixTimestamp"
+    },
+    "rfc822Body": {
+     "shape": "Timestamp",
+     "timestampFormat": "rfc822"
+    }
+   }
+  },
+  "Timestamp": {
+   "type": "timestamp"
+  },
+  "GatedMemberThingRequest": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    },
+    "gatedHeader": {
+     "shape": "String",
+     "location": "header",
+     "locationName": "x-gated-header",
+     "notImplementedTrait": true
+    },
+    "gatedQuery": {
+     "shape": "String",
+     "location": "querystring",
+     "locationName": "gated",
+     "notImplementedTrait": true
+    },
+    "gatedBody": {
+     "shape": "GatedPayloadShape"
+    },
+    "rules": {
+     "shape": "GatedRuleList"
+    }
+   }
+  },
+  "GatedPayloadShape": {
+   "type": "structure",
+   "notImplementedShapeTrait": true,
+   "members": {
+    "inner": {
+     "shape": "String"
+    }
+   }
+  },
+  "GatedRuleList": {
+   "type": "list",
+   "member": {
+    "shape": "GatedRule"
+   }
+  },
+  "GatedRule": {
+   "type": "structure",
+   "members": {
+    "status": {
+     "shape": "String"
+    },
+    "deep": {
+     "shape": "GatedPayloadShape"
+    }
+   }
+  },
+  "QueryThingRequest": {
+   "type": "structure",
+   "members": {
+    "ratio": {
+     "shape": "Double",
+     "location": "querystring",
+     "locationName": "ratio"
+    },
+    "at": {
+     "shape": "Timestamp",
+     "location": "querystring",
+     "locationName": "at",
+     "timestampFormat": "unixTimestamp"
+    }
+   }
+  },
+  "Double": {
+   "type": "double"
+  },
+  "ListMiscThingsRequest": {
+   "type": "structure",
+   "members": {
+    "NextToken": {
+     "shape": "String",
+     "location": "querystring",
+     "locationName": "nextToken"
+    }
+   }
+  },
+  "ListMiscThingsResponse": {
+   "type": "structure",
+   "members": {
+    "Summary": {
+     "shape": "MiscSummary"
+    },
+    "NextToken": {
+     "shape": "String"
+    }
+   }
+  },
+  "MiscSummary": {
+   "type": "structure",
+   "members": {
+    "Count": {
+     "shape": "Integer"
+    }
+   }
+  }
+ }
+}

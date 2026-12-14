@@ -1,0 +1,47 @@
+# name: test/sql/aws_sdk_call_retry_classification.test
+# description: permanent local failures are raised, not retried as "TransportError".
+# group: [sql]
+
+# Disabling external access makes DuckDB's HTTP layer throw PermissionException before
+# anything touches the network, which makes this file offline AND deterministic. That
+# exception used to be swallowed into a request_made=false result, retried MaxAttempts
+# times (sleeping through the backoff), and reported as code TransportError; it must
+# surface as itself, immediately. Only transport failures (no HTTP exchange happened)
+# and retryable service codes are retried.
+
+require no_extension_autoloading "EXPECTED: aws_sdk_call is not in the autoload table"
+
+require aws
+
+require httpfs
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+statement ok
+CREATE SECRET fixture_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# This file's point: every statement below runs with file system/network access disabled.
+statement ok
+SET GLOBAL enable_external_access=false;
+
+# The permission error surfaces as itself - not as an ok=false row after 4 attempts.
+statement error
+SELECT call_status.ok
+FROM aws_sdk_call('sts get-caller-identity', options := {endpoint: 'http://127.0.0.1:9', retry: 3});
+----
+file system operations are disabled by configuration
+
+# Same through the scalar form.
+statement error
+SELECT aws_sdk_call('sts get-caller-identity', options :=
+                            {endpoint: 'http://127.0.0.1:9', retry: 3});
+----
+file system operations are disabled by configuration

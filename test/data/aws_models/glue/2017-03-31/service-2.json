@@ -1,0 +1,191 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2017-03-31",
+  "endpointPrefix": "glue",
+  "jsonVersion": "1.1",
+  "protocol": "json",
+  "protocols": [
+   "json"
+  ],
+  "serviceFullName": "AWS Glue",
+  "serviceId": "Glue",
+  "signatureVersion": "v4",
+  "targetPrefix": "AWSGlue",
+  "uid": "glue-2017-03-31",
+  "auth": [
+   "aws.auth#sigv4"
+  ]
+ },
+ "operations": {
+  "GetSystemTable": {
+   "name": "GetSystemTable",
+   "http": {
+    "method": "POST",
+    "requestUri": "/"
+   },
+   "input": {
+    "shape": "GetSystemTableRequest"
+   },
+   "output": {
+    "shape": "GetSystemTableResponse"
+   },
+   "errors": [
+    {
+     "shape": "InvalidInputException"
+    },
+    {
+     "shape": "OperationNotSupportedException"
+    },
+    {
+     "shape": "AccessDeniedException"
+    },
+    {
+     "shape": "OperationTimeoutException"
+    },
+    {
+     "shape": "InternalServiceException"
+    }
+   ]
+  }
+ },
+ "shapes": {
+  "AccessDeniedException": {
+   "type": "structure",
+   "members": {
+    "Message": {
+     "shape": "MessageString"
+    }
+   },
+   "exception": true
+  },
+  "ArnString": {
+   "type": "string",
+   "max": 2048,
+   "min": 20
+  },
+  "ConfigurationKey": {
+   "type": "string",
+   "max": 1024,
+   "min": 1
+  },
+  "ConfigurationValue": {
+   "type": "string",
+   "max": 16384,
+   "min": 1
+  },
+  "GenericString": {
+   "type": "string"
+  },
+  "GetSystemTableRequest": {
+   "type": "structure",
+   "required": [
+    "SystemTableType"
+   ],
+   "members": {
+    "SystemTableType": {
+     "shape": "SystemTableType"
+    }
+   }
+  },
+  "GetSystemTableResponse": {
+   "type": "structure",
+   "members": {
+    "SystemTableType": {
+     "shape": "SystemTableType"
+    },
+    "Status": {
+     "shape": "GenericString"
+    },
+    "TableArn": {
+     "shape": "ArnString"
+    },
+    "StatusDetails": {
+     "shape": "GenericString"
+    },
+    "EncryptionConfiguration": {
+     "shape": "SystemTableEncryptionConfiguration"
+    },
+    "AdditionalConfiguration": {
+     "shape": "SystemTablesConfigurationMap"
+    }
+   }
+  },
+  "InternalServiceException": {
+   "type": "structure",
+   "members": {
+    "Message": {
+     "shape": "MessageString"
+    }
+   },
+   "exception": true,
+   "fault": true
+  },
+  "InvalidInputException": {
+   "type": "structure",
+   "members": {
+    "Message": {
+     "shape": "MessageString"
+    },
+    "FromFederationSource": {
+     "shape": "NullableBoolean"
+    }
+   },
+   "exception": true
+  },
+  "MessageString": {
+   "type": "string"
+  },
+  "NullableBoolean": {
+   "type": "boolean",
+   "box": true
+  },
+  "OperationNotSupportedException": {
+   "type": "structure",
+   "members": {
+    "Message": {
+     "shape": "MessageString"
+    }
+   },
+   "exception": true
+  },
+  "OperationTimeoutException": {
+   "type": "structure",
+   "members": {
+    "Message": {
+     "shape": "MessageString"
+    }
+   },
+   "exception": true
+  },
+  "SystemTableEncryptionConfiguration": {
+   "type": "structure",
+   "required": [
+    "EncryptionType"
+   ],
+   "members": {
+    "EncryptionType": {
+     "shape": "GenericString"
+    },
+    "KmsKeyArn": {
+     "shape": "ArnString"
+    }
+   }
+  },
+  "SystemTableType": {
+   "type": "string",
+   "max": 1024,
+   "min": 1
+  },
+  "SystemTablesConfigurationMap": {
+   "type": "map",
+   "key": {
+    "shape": "ConfigurationKey"
+   },
+   "value": {
+    "shape": "ConfigurationValue"
+   },
+   "max": 100
+  }
+ }
+}

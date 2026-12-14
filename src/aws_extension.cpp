@@ -3,6 +3,7 @@
 #include "aws_secret.hpp"
 #include "aws_extension.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call_functions.hpp"
 #include "cloudformation_functions.hpp"
 #include "s3_functions.hpp"
 #include "s3_resource.hpp"
@@ -15,7 +16,9 @@
 #include "system_tables_functions.hpp"
 #include "system_tables_resource.hpp"
 #include "create_aws_legacy_function_stubs.hpp"
+#include "aws_sdk_models.hpp"
 
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include <aws/core/Aws.h>
@@ -33,6 +36,19 @@ static void InitAwsSdkOnce() {
 		Aws::SDKOptions options;
 		Aws::InitAPI(options);
 	});
+}
+
+//! SET-time validation of aws_sdk_models_source: the three accepted forms are 'baked', the
+//! reserved 'cli' (refused as not implemented) and an existing botocore-layout folder. A
+//! relative folder is resolved to an absolute path here, so the value - which is also the
+//! model cache key - does not depend on the working directory at lookup time.
+static void SetAwsSdkModelsSource(ClientContext &context, SetScope, Value &parameter) {
+	if (parameter.IsNull()) {
+		CheckAwsModelsSourceSpelling(string(), "aws_sdk_models_source");
+	}
+	auto value = StringValue::Get(parameter.DefaultCastAs(LogicalType::VARCHAR));
+	auto &fs = FileSystem::GetFileSystem(context);
+	parameter = Value(NormalizeAwsModelsSource(fs, value, "aws_sdk_models_source"));
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
@@ -87,6 +103,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	S3MetadataFunctions::Register(loader);
 	SystemTablesFunctions::Register(loader);
 	SystemTablesResource::Register(loader);
+
+	// aws_sdk_call: the model-driven interpreter for AWS API calls, and its companions.
+	// GLOBAL scope for the same reason as aws_network_calls_via_duckdb: table functions resolve
+	// settings through contexts the recipe framework may not share a session with.
+	DBConfig::GetConfig(loader.GetDatabaseInstance())
+	    .AddExtensionOption("aws_sdk_models_source",
+	                        "Where aws_sdk_call reads AWS service models from: 'baked' (the default, the models "
+	                        "compiled into the extension), a botocore-layout folder "
+	                        "(<folder>/<service>/<api-version>/service-2.json) that then is the ONLY model "
+	                        "source - a service absent from it is unknown even when a baked model exists - or "
+	                        "'cli' (reserved, not implemented yet).",
+	                        LogicalType::VARCHAR, Value("baked"), SetAwsSdkModelsSource, SetScope::GLOBAL);
+	AwsSdkCallFunctions::Register(loader);
+#ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
+	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build
+	// option is ON (test builds); release builds do not carry them.
+	RegisterAwsSdkCallApiTests(loader);
+	RegisterAwsXmlTests(loader);
+	RegisterAwsSdkCustomizationTests(loader);
+#endif
 }
 
 void AwsExtension::Load(ExtensionLoader &loader) {

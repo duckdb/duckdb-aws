@@ -1,0 +1,59 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "advauth",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Adversarial-transport test service for aws_sdk_call",
+  "serviceId": "Advauth",
+  "signatureVersion": "v4",
+  "uid": "advauth-2024-01-01"
+ },
+ "operations": {
+  "GetThing": {
+   "name": "GetThing",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things/{name}"
+   },
+   "input": {
+    "shape": "GetThingRequest"
+   },
+   "output": {
+    "shape": "ThingResponse"
+   }
+  }
+ },
+ "shapes": {
+  "String": {
+   "type": "string"
+  },
+  "GetThingRequest": {
+   "type": "structure",
+   "required": [
+    "name"
+   ],
+   "members": {
+    "name": {
+     "shape": "String",
+     "location": "uri",
+     "locationName": "name"
+    }
+   }
+  },
+  "ThingResponse": {
+   "type": "structure",
+   "members": {
+    "name": {
+     "shape": "String"
+    },
+    "pad": {
+     "shape": "String"
+    }
+   }
+  }
+ }
+}
