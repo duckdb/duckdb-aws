@@ -721,7 +721,10 @@ The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; s
   switches to a local folder in botocore layout
   (`<folder>/<service>/<api-version>/service-2.json`), which is then the **only** model
   source: a service absent from the folder is unknown, even when a baked model of it
-  exists. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
+  exists. Each model file may also be gzipped (`service-2.json.gz` — the form a
+  pip-installed botocore ships); the plain `.json` form is read first, like botocore, and
+  an api-version directory counts only when it carries the service model in one of the two
+  forms. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
   spelled `./cli`) — the AWS CLI v2 keeps its model data under
   `<install>/awscli/botocore/data`. A relative folder is resolved to an absolute path at
   SET, and the folder must exist. The per-call form is `options.models_source`.

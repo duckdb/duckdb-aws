@@ -1,0 +1,39 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "bothsvc",
+  "jsonVersion": "1.1",
+  "protocol": "json",
+  "serviceFullName": "Both-Forms Fixture Service",
+  "serviceId": "BothSvc",
+  "signatureVersion": "v4",
+  "targetPrefix": "BothPlain",
+  "uid": "bothsvc-2024-01-01"
+ },
+ "operations": {
+  "Ping": {
+   "name": "Ping",
+   "http": {
+    "method": "POST",
+    "requestUri": "/"
+   },
+   "input": {
+    "shape": "PingRequest"
+   }
+  }
+ },
+ "shapes": {
+  "GenericString": {
+   "type": "string"
+  },
+  "PingRequest": {
+   "type": "structure",
+   "members": {
+    "Name": {
+     "shape": "GenericString"
+    }
+   }
+  }
+ }
+}

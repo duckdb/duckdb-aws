@@ -80,6 +80,16 @@ SELECT aws_sdk_parse_response('badxmlsvc get-bad-payload-thing', 200, '{}', '<Th
 ----
 <REGEX>:Invalid Input Error:.*payload member.*
 
+# A gzipped model whose ISIZE trailer is forged to 0xFFFFFFFF. The trailer only sizes the
+# first allocation and is clamped to deflate's maximum expansion of the file's actual
+# bytes, so the forged value cannot force a 4 GiB zero-fill; the stream then fails its
+# trailer check like any other corrupt gzip file.
+statement error
+FROM aws_sdk_call('forgedgzsvc list-things',
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Invalid Input Error:.*failed to decompress.*service-2\.json\.gz.*not a valid gzip stream.*
+
 # The instance survived every hostile model above (an InternalException would have
 # poisoned it: every later query fails "database has been invalidated").
 query I

@@ -287,8 +287,9 @@ AwsPaginator AwsConventionPaginator(const AwsServiceModel &model, const AwsOpera
 //! default) resolves only baked services; anything else is a botocore-layout folder
 //! (<folder>/<service>/<api-version>/service-2.json, read through DuckDB's FileSystem) and is
 //! then the ONLY model source - a service the folder does not contain is unknown even when a
-//! baked model of it exists. Throws with the configured source's candidates when the service
-//! is not found.
+//! baked model of it exists. Each model file may also be gzipped (service-2.json.gz, the
+//! form pip-installed botocore ships); the plain .json form is read first, like botocore.
+//! Throws with the configured source's candidates when the service is not found.
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
                                                       const string &models_source);
 
@@ -334,8 +335,10 @@ string ResolveAwsModelsSource(ClientContext &context, const string &per_call_sou
 //! required to exist. A folder named like a keyword is reachable as './cli' or './baked'.
 string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const string &where);
 
-//! The latest api-version directory under <models_source>/<service>, "" when the service has
-//! none — the resolution order every model-taking function (and the services lister) uses.
+//! The latest api-version directory under <models_source>/<service> that carries a service
+//! model (service-2.json, or service-2.json.gz as pip-installed botocore ships it), "" when
+//! none does — the resolution order every model-taking function (and the services lister)
+//! uses, matching botocore's determine_latest_version.
 string LatestApiVersionDir(FileSystem &fs, const string &service_dir);
 
 //! Read a file into a string (models are small; whole-file reads are fine here).

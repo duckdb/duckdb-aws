@@ -748,7 +748,9 @@ vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_s
 	if (!models_source.empty() && models_source != "baked") {
 		if (fs && fs->DirectoryExists(models_source)) {
 			fs->ListFiles(models_source, [&](const string &name, bool is_dir) {
-				if (is_dir) {
+				// A directory is a service only when some api version carries the model
+				// (botocore list_available_services) - never suggest an unloadable name.
+				if (is_dir && !LatestApiVersionDir(*fs, fs->JoinPath(models_source, name)).empty()) {
 					result.push_back(name);
 				}
 			});
@@ -763,10 +765,19 @@ vector<string> KnownServices(optional_ptr<FileSystem> fs, const string &models_s
 
 } // namespace
 
+//! True when the api-version directory carries '<type>.json' in either accepted form
+//! (plain, or gzipped as pip-installed botocore ships its models).
+static bool AwsModelFileExists(FileSystem &fs, const string &version_dir, const string &type_name) {
+	return fs.FileExists(fs.JoinPath(version_dir, type_name + ".json")) ||
+	       fs.FileExists(fs.JoinPath(version_dir, type_name + ".json.gz"));
+}
+
 string LatestApiVersionDir(FileSystem &fs, const string &service_dir) {
+	// botocore's determine_latest_version: the newest api-version directory that actually
+	// carries the service model - one holding only paginators or waiters does not count.
 	string latest;
 	fs.ListFiles(service_dir, [&](const string &name, bool is_dir) {
-		if (is_dir && name > latest) {
+		if (is_dir && name > latest && AwsModelFileExists(fs, fs.JoinPath(service_dir, name), "service-2")) {
 			latest = name;
 		}
 	});
@@ -780,6 +791,73 @@ string ReadWholeFile(FileSystem &fs, const string &path) {
 	result.resize(size);
 	handle->Read(&result[0], size, 0);
 	return result;
+}
+
+//! Inflate one gzip member. windowBits 16+MAX_WBITS accepts the gzip container only -
+//! exactly what botocore's gzip.open reads; a zlib- or raw-deflate stream is refused.
+//! Only the first member is read (botocore's gzip.open would concatenate members, but
+//! every real model artifact is single-member).
+static string GunzipText(const string &compressed, const string &path) {
+	z_stream zs {};
+	auto rc = inflateInit2(&zs, 16 + MAX_WBITS);
+	if (rc != Z_OK) {
+		throw InternalException("failed to initialize zlib for '%s' (inflateInit2 rc %d)", path, rc);
+	}
+	// zlib's next_in is non-const unless ZLIB_CONST is defined; inflate never writes it.
+	zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(compressed.data()));
+	zs.avail_in = NumericCast<uInt>(compressed.size());
+	// The gzip trailer ends in ISIZE, the uncompressed size mod 2^32: the right first
+	// allocation for model files. The trailer is part of the (user-supplied) file, so it is
+	// only a hint: clamp it to deflate's maximum expansion of the bytes actually read
+	// (1032:1), or a trailer forged to 0xFFFFFFFF would zero-fill 4 GiB here before the
+	// stream is even looked at. The growth loop below covers a trailer that lies small.
+	uint64_t size_hint = 0;
+	if (compressed.size() >= 4) {
+		auto trailer = reinterpret_cast<const unsigned char *>(compressed.data() + compressed.size() - 4);
+		size_hint = uint64_t(trailer[0]) | (uint64_t(trailer[1]) << 8) | (uint64_t(trailer[2]) << 16) |
+		            (uint64_t(trailer[3]) << 24);
+		size_hint = MinValue<uint64_t>(size_hint, uint64_t(compressed.size()) * 1032);
+	}
+	string result;
+	result.resize(MaxValue<uint64_t>(size_hint, 64));
+	while (true) {
+		zs.next_out = reinterpret_cast<Bytef *>(&result[zs.total_out]);
+		zs.avail_out = NumericCast<uInt>(result.size() - zs.total_out);
+		rc = inflate(&zs, Z_NO_FLUSH);
+		if (rc == Z_STREAM_END) {
+			break;
+		}
+		if ((rc == Z_OK || rc == Z_BUF_ERROR) && zs.avail_out == 0) {
+			result.resize(result.size() * 2);
+			continue;
+		}
+		// Models are user input (models_source): a broken file is an input error, never INTERNAL.
+		bool truncated = rc == Z_OK || rc == Z_BUF_ERROR;
+		inflateEnd(&zs);
+		throw InvalidInputException("failed to decompress '%s': %s", path,
+		                            truncated ? "truncated gzip stream" : "not a valid gzip stream");
+	}
+	result.resize(zs.total_out);
+	inflateEnd(&zs);
+	return result;
+}
+
+//! Read a model file ("service-2", "paginators-1", ...) from an api-version directory:
+//! '<type>.json' first, then '<type>.json.gz' inflated - botocore JSONFileLoader.load_file's
+//! probe order (loaders.py _JSON_OPEN_METHODS), so a directory carrying both forms reads the
+//! same file here and under botocore. Returns the path read, "" when neither form exists.
+static string TryReadAwsModelFile(FileSystem &fs, const string &version_dir, const string &type_name, string &out) {
+	auto plain = fs.JoinPath(version_dir, type_name + ".json");
+	if (fs.FileExists(plain)) {
+		out = ReadWholeFile(fs, plain);
+		return plain;
+	}
+	auto gz = fs.JoinPath(version_dir, type_name + ".json.gz");
+	if (fs.FileExists(gz)) {
+		out = GunzipText(ReadWholeFile(fs, gz), gz);
+		return gz;
+	}
+	return string();
 }
 
 string InflateBakedAwsBlob(const BakedAwsBlob &blob) {
@@ -1004,15 +1082,10 @@ AwsRawModelFiles ReadAwsRawModelFiles(ClientContext &context, const AwsServiceMo
 	}
 	result.api_version = version;
 	auto version_dir = fs.JoinPath(service_dir, version);
-	result.service_json = ReadWholeFile(fs, fs.JoinPath(version_dir, "service-2.json"));
-	for (auto &entry : {std::make_pair("paginators-1.json", &result.paginators_json),
-	                    std::make_pair("waiters-2.json", &result.waiters_json),
-	                    std::make_pair("endpoint-rule-set-1.json", &result.ruleset_json)}) {
-		auto path = fs.JoinPath(version_dir, entry.first);
-		if (fs.FileExists(path)) {
-			*entry.second = ReadWholeFile(fs, path);
-		}
-	}
+	TryReadAwsModelFile(fs, version_dir, "service-2", result.service_json);
+	TryReadAwsModelFile(fs, version_dir, "paginators-1", result.paginators_json);
+	TryReadAwsModelFile(fs, version_dir, "waiters-2", result.waiters_json);
+	TryReadAwsModelFile(fs, version_dir, "endpoint-rule-set-1", result.ruleset_json);
 	return result;
 }
 
@@ -1248,21 +1321,20 @@ shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, co
 	if (!baked) {
 		auto service_dir = fs.JoinPath(source, StringUtil::Lower(service));
 		if (fs.DirectoryExists(service_dir)) {
+			// LatestApiVersionDir only reports a version that carries a service model, in
+			// one of the two accepted forms.
 			auto version = LatestApiVersionDir(fs, service_dir);
 			if (!version.empty()) {
 				auto version_dir = fs.JoinPath(service_dir, version);
-				auto service_json_path = fs.JoinPath(version_dir, "service-2.json");
-				auto service_json = ReadWholeFile(fs, service_json_path);
+				string service_json;
+				auto service_json_path = TryReadAwsModelFile(fs, version_dir, "service-2", service_json);
 				string paginators_json;
-				auto paginators_path = fs.JoinPath(version_dir, "paginators-1.json");
-				if (fs.FileExists(paginators_path)) {
-					paginators_json = ReadWholeFile(fs, paginators_path);
-				}
+				TryReadAwsModelFile(fs, version_dir, "paginators-1", paginators_json);
 				auto parsed =
 				    ParseServiceModel(StringUtil::Lower(service), service_json, paginators_json, service_json_path);
-				auto ruleset_path = fs.JoinPath(version_dir, "endpoint-rule-set-1.json");
-				if (fs.FileExists(ruleset_path)) {
-					parsed->endpoint_ruleset_json = ReadWholeFile(fs, ruleset_path);
+				string ruleset_json;
+				if (!TryReadAwsModelFile(fs, version_dir, "endpoint-rule-set-1", ruleset_json).empty()) {
+					parsed->endpoint_ruleset_json = std::move(ruleset_json);
 				}
 				parsed->source_path = source;
 				model = std::move(parsed);
