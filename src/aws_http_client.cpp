@@ -459,6 +459,8 @@ bool AwsResponseBodyTruncated(const string &method, int32_t status, const string
 
 } // namespace
 
+static std::atomic<bool> sdk_initialized {false};
+
 void EnsureAwsSdkInitialized() {
 	// LOAD can run for several databases of one process at the same time (duckdb/duckdb#28518).
 	// The SDK's initialization is process state and is not thread safe, so it happens exactly
@@ -487,7 +489,12 @@ void EnsureAwsSdkInitialized() {
 			return std::shared_ptr<Aws::Crt::Io::TlsConnectionOptions>();
 		};
 		Aws::InitAPI(options);
+		sdk_initialized.store(true);
 	});
+}
+
+bool IsAwsSdkInitialized() {
+	return sdk_initialized.load();
 }
 
 void RegisterDuckDBAwsHttpClientFactory(DatabaseInstance &db) {

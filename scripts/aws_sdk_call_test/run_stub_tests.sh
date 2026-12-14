@@ -63,6 +63,7 @@ run_required() {
     fi
 }
 
+run_required "test/sql/env/aws_sdk_lazy_init.test"
 run_required "test/sql/env/aws_sdk_call_stub.test"
 # Runs only against a build with -DAWS_SDK_CALL_TEST_FUNCTIONS=ON; such builds export
 # DUCKDB_AWS_TEST_FUNCTIONS, which both un-gates the file and makes it REQUIRED here.

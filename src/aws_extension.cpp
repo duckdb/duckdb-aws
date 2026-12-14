@@ -17,6 +17,7 @@
 #include "system_tables_resource.hpp"
 #include "create_aws_legacy_function_stubs.hpp"
 #include "aws_sdk_models.hpp"
+#include "aws_sdk_models_seams.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -73,6 +74,12 @@ static void SetAwsSdkModelsSource(ClientContext &context, SetScope, Value &param
 	auto value = StringValue::Get(parameter.DefaultCastAs(LogicalType::VARCHAR));
 	auto &fs = FileSystem::GetFileSystem(context);
 	parameter = Value(NormalizeAwsModelsSource(fs, value, "aws_sdk_models_source"));
+}
+
+//! aws_sdk_initialized(): test support for the lazy SDK init (docs/init_cost.md).
+static void AwsSdkInitializedFunction(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::GetData<bool>(result)[0] = IsAwsSdkInitialized();
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
@@ -149,6 +156,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                        "'cli' (reserved, not implemented yet).",
 	                        LogicalType::VARCHAR, Value("baked"), SetAwsSdkModelsSource, SetScope::GLOBAL);
 	AwsSdkCallFunctions::Register(loader);
+	ScalarFunction initialized_fn("aws_sdk_initialized", {}, LogicalType::BOOLEAN, AwsSdkInitializedFunction);
+	initialized_fn.SetVolatile();
+	loader.RegisterFunction(
+	    Documented(std::move(initialized_fn),
+	               "Test support: whether aws-sdk-cpp has been initialized in this process. LOAD defers "
+	               "Aws::InitAPI to the first code path that needs the SDK (docs/init_cost.md); the "
+	               "model-driven interpreter path must never trip it. Not part of the stable surface.",
+	               "SELECT aws_sdk_initialized()", "aws_sdk-test"));
 	profile.Stage("aws_sdk_call functions");
 #ifdef DUCKDB_AWS_SDK_CALL_TEST_FUNCTIONS
 	// The fixed test suites, compiled in only when the AWS_SDK_CALL_TEST_FUNCTIONS build
