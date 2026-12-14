@@ -887,10 +887,17 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
 		}
+		// An explicit models_source argument is validated like the other surfaces ('' and
+		// 'cli' are refused); NULL/absent falls through to the aws_sdk_models_source setting.
+		string per_call_source;
+		if (!models_source.IsNull()) {
+			per_call_source = StringValue::Get(models_source);
+			CheckAwsModelsSourceSpelling(per_call_source, "models_source");
+		}
 		JsonValue reply;
 		try {
 			auto model = LoadAwsServiceModel(context, StringValue::Get(service),
-			                                 models_source.IsNull() ? string() : StringValue::Get(models_source));
+			                                 ResolveAwsModelsSource(context, per_call_source));
 			auto resolved =
 			    ResolveAwsEndpointRulesRaw(*model, params.IsNull() ? string("{}") : StringValue::Get(params));
 			reply.WithString("url", ToAws(resolved.url));
@@ -962,6 +969,14 @@ void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) 
 			result.SetValue(i, Value(LogicalType::VARCHAR));
 			continue;
 		}
+		// An explicit models_source argument is validated like the other surfaces ('' and
+		// 'cli' are refused); NULL/absent falls through to the aws_sdk_models_source setting
+		// (inside ResolveAwsSdkOp, which AwsSdkParseResponse routes through).
+		string per_call_source;
+		if (!models_source.IsNull()) {
+			per_call_source = StringValue::Get(models_source);
+			CheckAwsModelsSourceSpelling(per_call_source, "models_source");
+		}
 		case_insensitive_map_t<string> headers;
 		if (!headers_json.IsNull()) {
 			JsonValue parsed(ToAws(StringValue::Get(headers_json)));
@@ -979,9 +994,9 @@ void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) 
 				body_text = Blob::FromBase64(string_t(body_text));
 			}
 		}
-		auto reply = AwsSdkParseResponse(
-		    context, StringValue::Get(op), status.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>(), headers,
-		    body_text, models_source.IsNull() ? string() : StringValue::Get(models_source));
+		auto reply = AwsSdkParseResponse(context, StringValue::Get(op),
+		                                 status.DefaultCastAs(LogicalType::INTEGER).GetValue<int32_t>(), headers,
+		                                 body_text, per_call_source);
 		result.SetValue(i, Value(FromAws(reply.View().WriteCompact())));
 	}
 }

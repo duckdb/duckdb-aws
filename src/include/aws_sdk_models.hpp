@@ -319,8 +319,14 @@ class FileSystem;
 //! Validate the spelling of an aws_sdk_models_source value without touching the filesystem:
 //! the empty string is refused with a message listing the three accepted forms, and the
 //! reserved word 'cli' is refused as not implemented. `where` names the input in the message
-//! ("aws_sdk_models_source" or "options.models_source").
+//! ("aws_sdk_models_source", "options.models_source", or "models_source" for the offline
+//! helpers' positional argument).
 void CheckAwsModelsSourceSpelling(const string &value, const string &where);
+
+//! The per-call-then-setting resolution every SQL surface shares: a non-empty per-call value
+//! wins outright; absent, the aws_sdk_models_source setting decides. Returns "" only when
+//! neither is configured - LoadAwsServiceModel's baked default.
+string ResolveAwsModelsSource(ClientContext &context, const string &per_call_source);
 
 //! Normalize an aws_sdk_models_source value: 'baked' (case-insensitive) becomes the canonical
 //! 'baked'; 'cli' and the empty string throw (CheckAwsModelsSourceSpelling); anything else is

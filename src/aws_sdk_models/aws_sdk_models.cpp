@@ -1202,6 +1202,17 @@ string NormalizeAwsModelsSource(FileSystem &fs, const string &value, const strin
 	return path;
 }
 
+string ResolveAwsModelsSource(ClientContext &context, const string &per_call_source) {
+	if (!per_call_source.empty()) {
+		return per_call_source;
+	}
+	Value setting;
+	if (context.TryGetCurrentSetting("aws_sdk_models_source", setting) && !setting.IsNull()) {
+		return StringValue::Get(setting);
+	}
+	return string();
+}
+
 shared_ptr<const AwsServiceModel> LoadAwsServiceModel(ClientContext &context, const string &service,
                                                       const string &models_source) {
 	auto &fs = FileSystem::GetFileSystem(context);

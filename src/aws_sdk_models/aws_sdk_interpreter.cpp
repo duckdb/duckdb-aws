@@ -1911,16 +1911,8 @@ AwsSdkOp ResolveAwsSdkOp(ClientContext &context, const string &op, const string 
 
 	// The per-call option wins outright; absent, the aws_sdk_models_source setting decides
 	// (default 'baked'). Whatever is configured is the ONLY model source.
-	auto models_source = models_source_option;
-	if (models_source.empty()) {
-		Value setting;
-		if (context.TryGetCurrentSetting("aws_sdk_models_source", setting) && !setting.IsNull()) {
-			models_source = StringValue::Get(setting);
-		}
-	}
-
 	AwsSdkOp result;
-	result.model = LoadAwsServiceModel(context, service, models_source);
+	result.model = LoadAwsServiceModel(context, service, ResolveAwsModelsSource(context, models_source_option));
 	result.operation = &result.model->RequireOperation(op_name);
 	// The trait gate's unconditional part: refuse an operation whose op-level or OUTPUT
 	// traits the interpreter does not implement - at resolve time, before anything could

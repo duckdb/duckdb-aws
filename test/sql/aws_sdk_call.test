@@ -795,6 +795,27 @@ FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'test/da
 ----
 unknown AWS service 'sts'
 
+# The offline helpers obey the same resolution: with the folder configured, a
+# baked-only service is unknown to aws_sdk_resolve_endpoint too (whose errors
+# come back in the JSON reply rather than as exceptions).
+query I
+SELECT (aws_sdk_resolve_endpoint('sts', '{"Region":"us-east-1"}')::JSON)->>'error'
+       LIKE '%unknown AWS service ''sts''%';
+----
+true
+
+# An explicit '' positional argument is refused like the other surfaces, not
+# silently read as 'baked'.
+statement error
+SELECT aws_sdk_resolve_endpoint('sts', '{"Region":"us-east-1"}', '');
+----
+<REGEX>:.*models_source must be 'baked'.*'cli'.*botocore-layout folder.*
+
+statement error
+SELECT aws_sdk_parse_response('sts get-caller-identity', 200, '{}', '', false, '');
+----
+<REGEX>:.*models_source must be 'baked'.*'cli'.*botocore-layout folder.*
+
 statement ok
 SET GLOBAL aws_sdk_models_source = baked;
 
