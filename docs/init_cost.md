@@ -16,8 +16,9 @@ scripts/init_profile/measure_load.sh [build/release] [samples]
 
 One fresh process per sample - a startup cost amortized over an in-process loop
 disappears from the numbers. Three blocks: the LOAD statement's wall/user time
-(CLI `.timer`), the `LoadInternal` stage profile (`DUCKDB_AWS_INIT_PROFILE=1`, one
-stderr line per stage, in any host), and a bare `dlopen()` of the loadable (dynamic
+(CLI `.timer`), the `LoadInternal` stage profile (one `duckdb_logs` row of type `aws` per stage;
+enable logging for all types before the LOAD, since the LOAD registers the `aws` log type), and a
+bare `dlopen()` of the loadable (dynamic
 loader + static initializers, without DuckDB's LOAD machinery).
 
 Absolute milliseconds drift with the machine and its load; wall vs CPU (user) is the

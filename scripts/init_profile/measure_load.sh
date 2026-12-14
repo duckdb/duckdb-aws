@@ -6,18 +6,25 @@
 #
 # BUILD_DIR defaults to build/release, SAMPLES to 15. Prints three blocks:
 #   1. the LOAD statement's wall/user time over SAMPLES fresh CLI processes,
-#   2. the LoadInternal stage profile (DUCKDB_AWS_INIT_PROFILE=1, median of 5),
+#   2. the LoadInternal stage profile (duckdb_logs rows of type 'aws'; logging must be enabled
+#      for all types before the LOAD, since the 'aws' log type is registered by the LOAD itself),
 #   3. bare dlopen() of the loadable (dynamic loader + static initializers only),
 #      skipped when no C compiler is available.
 set -euo pipefail
 
 BUILD_DIR=${1:-build/release}
 SAMPLES=${2:-15}
-DUCKDB="$BUILD_DIR/duckdb"
-EXT="$BUILD_DIR/extension/aws/aws.duckdb_extension"
+# A CLI that has aws linked in statically makes LOAD a no-op, so measure with a plain CLI:
+# DUCKDB_CLI=/path/to/duckdb (same DuckDB version as the loadable) overrides the build's.
+DUCKDB="${DUCKDB_CLI:-$BUILD_DIR/duckdb}"
+EXT="$(cd "$BUILD_DIR" && pwd)/extension/aws/aws.duckdb_extension"   # absolute: a hardened CLI refuses relative dlopen paths
 
 [ -x "$DUCKDB" ] || { echo "no duckdb CLI at $DUCKDB" >&2; exit 2; }
 [ -f "$EXT" ] || { echo "no loadable at $EXT" >&2; exit 2; }
+if [ "$("$DUCKDB" -noheader -list -c "SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'aws'" 2>/dev/null)" = "true" ]; then
+	echo "$DUCKDB already has aws linked in: LOAD would be a no-op. Point DUCKDB_CLI at a plain CLI of the same version." >&2
+	exit 2
+fi
 
 echo "== LOAD statement, $SAMPLES fresh processes (CLI .timer) =="
 for _ in $(seq 1 "$SAMPLES"); do
@@ -31,13 +38,13 @@ done | awk '{print $5, $7}' | sort -n | awk '
 
 echo "== LoadInternal stage profile (median of 5) =="
 for _ in 1 2 3 4 5; do
-	printf 'LOAD "%s";\n' "$EXT" | DUCKDB_AWS_INIT_PROFILE=1 "$DUCKDB" -unsigned 2>&1 | grep aws-init-profile
+	printf 'CALL enable_logging(level = '"'"'info'"'"', storage = '"'"'memory'"'"');\nLOAD "%s";\nSELECT message FROM duckdb_logs WHERE type = '"'"'aws'"'"' ORDER BY timestamp;\n' "$EXT" | "$DUCKDB" -unsigned -list -noheader 2>/dev/null | grep 'LoadInternal stage' 
 done | python3 -c '
 import sys, re
 from collections import OrderedDict
 vals = OrderedDict()
 for line in sys.stdin:
-    m = re.match(r"aws-init-profile: (.+?)\s+([\d.]+) ms", line)
+    m = re.match(r"LoadInternal stage (.+?): ([\d.]+) ms", line.strip())
     if m:
         vals.setdefault(m.group(1), []).append(float(m.group(2)))
 for name, v in vals.items():

@@ -21,21 +21,26 @@
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/logging/log_manager.hpp"
+#include "duckdb/logging/log_type.hpp"
+#include "duckdb/common/string_util.hpp"
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
 
 namespace duckdb {
 
 namespace {
 
-//! DUCKDB_AWS_INIT_PROFILE=1 prints one "aws-init-profile: <stage> <ms>" line per LoadInternal
-//! stage to stderr (scripts/init_profile/README.md). A plain stderr print, not the logger: the
-//! profile must work in any host (CLI, unittest, a bare dlopen harness) before logging is set up.
+//! Stage timer for LoadInternal, reporting through DuckDB's logger as log type "aws" at INFO
+//! level: `CALL enable_logging(level = 'info')` before `LOAD aws` and the per-stage times land in
+//! duckdb_logs as type "aws" (scripts/init_profile/measure_load.sh; the LOAD registers the type,
+//! so it cannot be named in enable_logging before it). When logging is off - the default - the
+//! only cost is the ShouldLog check in the constructor.
 struct InitProfiler {
-	explicit InitProfiler(const char *total_label)
-	    : enabled(std::getenv("DUCKDB_AWS_INIT_PROFILE") != nullptr), label(total_label),
+	static constexpr const char *LOG_TYPE = "aws";
+	InitProfiler(DatabaseInstance &db, const char *total_label)
+	    : logger(Logger::Get(db)), enabled(logger.ShouldLog(LOG_TYPE, LogLevel::LOG_INFO)), label(total_label),
 	      start(std::chrono::steady_clock::now()), last(start) {
 	}
 	void Stage(const char *name) {
@@ -43,18 +48,21 @@ struct InitProfiler {
 			return;
 		}
 		auto now = std::chrono::steady_clock::now();
-		std::fprintf(stderr, "aws-init-profile: %-32s %8.3f ms\n", name,
-		             std::chrono::duration<double, std::milli>(now - last).count());
+		Write(name, now - last);
 		last = now;
 	}
 	~InitProfiler() {
 		if (!enabled) {
 			return;
 		}
-		auto now = std::chrono::steady_clock::now();
-		std::fprintf(stderr, "aws-init-profile: %-32s %8.3f ms\n", label,
-		             std::chrono::duration<double, std::milli>(now - start).count());
+		Write(label, std::chrono::steady_clock::now() - start);
 	}
+	void Write(const char *name, std::chrono::steady_clock::duration elapsed) {
+		logger.WriteLog(LOG_TYPE, LogLevel::LOG_INFO,
+		                StringUtil::Format("LoadInternal stage %s: %.3f ms", name,
+		                                   std::chrono::duration<double, std::milli>(elapsed).count()));
+	}
+	Logger &logger;
 	bool enabled;
 	const char *label;
 	std::chrono::steady_clock::time_point start;
@@ -83,7 +91,10 @@ static void AwsSdkInitializedFunction(DataChunk &, ExpressionState &, Vector &re
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
-	InitProfiler profile("TOTAL LoadInternal");
+	// The "aws" log type: `CALL enable_logging('aws')` must know it before anything logs under it.
+	loader.GetDatabaseInstance().GetLogManager().RegisterLogType(
+	    make_uniq<LogType>(InitProfiler::LOG_TYPE, LogLevel::LOG_INFO));
+	InitProfiler profile(loader.GetDatabaseInstance(), "TOTAL");
 	// Aws::InitAPI is NOT called here: it is deferred to the first code path that needs the
 	// SDK (EnsureAwsSdkInitialized in aws_client.hpp), which keeps LOAD at a few ms. Nothing
 	// below may construct SDK clients, providers or configurations.
