@@ -183,7 +183,16 @@ std::pair<AwsCredentialsSource, string> ResolveCallCredentialsAndRegion(ClientCo
 	string secret_region;
 	AwsCredentialsSource credentials;
 	auto target_path = options.secret.empty() ? AwsSdkCallTargetPath(op, inputs) : string();
-	if (!op.operation || !op.operation->auth_none) {
+	if (options.unsigned_request) {
+		// options.unsigned (awscli --no-sign-request): empty credentials sign nothing, so the
+		// request goes out anonymous. Credentials are never resolved - resolution could fail
+		// (no chain) or succeed (and then silently be ignored); both are wrong for an
+		// explicitly anonymous call. A named identity contradicts "anonymous", so the
+		// combination is refused.
+		if (!options.secret.empty()) {
+			throw InvalidInputException("aws_sdk_call: options.unsigned cannot be combined with options.secret");
+		}
+	} else if (!op.operation || !op.operation->auth_none) {
 		// Extension-supplied (utils): a named secret must resolve; unnamed, the scoped
 		// lookup against the call's target, else the default credential-chain secret.
 		credentials = ResolveAwsCredentialsSource(context, options.secret, "aws_sdk_call", secret_region, target_path);

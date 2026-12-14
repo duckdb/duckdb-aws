@@ -254,7 +254,7 @@ FROM aws_sdk_call('ec2 run-instances',
                   inputs := {MaxCount: 1, MinCount: 1, UserData: '#!/bin/sh'},
                   options := {dry_run: true});
 ----
-Action=RunInstances&ClientToken=00000000-0000-4000-8000-000000000000&MaxCount=1&MinCount=1&UserData=IyEvYmluL3No&Version=2016-11-15
+Action=RunInstances&Version=2016-11-15&MaxCount=1&MinCount=1&UserData=IyEvYmluL3No&ClientToken=00000000-0000-4000-8000-000000000000
 
 #===----------------------------------------------------------------------===#
 # switch_host_machinelearning: the Predict host comes from PredictEndpoint

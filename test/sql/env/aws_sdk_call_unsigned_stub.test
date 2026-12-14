@@ -1,0 +1,66 @@
+# name: test/sql/env/aws_sdk_call_unsigned_stub.test
+# description: options.unsigned (awscli --no-sign-request) sends anonymous requests on the live execute path.
+# group: [env]
+
+#
+# The stub echoes the access key id that signed each request ('anonymous' when no SigV4
+# Authorization header arrived): list-buckets with Prefix 'signer' answers one bucket
+# "signed-by-<key id>", GET /signer-<x>/<key> answers the signing key id as the object
+# body. The assertions below therefore check what arrived ON THE WIRE, not just
+# call_status. Run by scripts/aws_sdk_call_test/run_stub_tests.sh.
+
+require-env AWS_SDK_CALL_STUB_ENDPOINT
+
+require aws
+
+require httpfs
+
+require json
+
+set ignore_error_messages __never_matched__
+
+statement ok
+SET allow_persistent_secrets=false;
+
+# Credentials EXIST - the point of the test is that unsigned must not use them.
+statement ok
+CREATE SECRET unsigned_stub_secret (
+    TYPE aws,
+    KEY_ID 'AKIDEXAMPLE',
+    SECRET 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
+    REGION 'us-east-1'
+);
+
+# Control: without options.unsigned the secret signs.
+query I
+SELECT Name
+FROM aws_sdk_call('s3 list-buckets', inputs := {Prefix: 'signer'},
+                  options := {region: 'us-east-1', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', force_path_style: true});
+----
+signed-by-AKIDEXAMPLE
+
+# options.unsigned: the same call arrives with no Authorization header at all.
+query I
+SELECT Name
+FROM aws_sdk_call('s3 list-buckets', inputs := {Prefix: 'signer'},
+                  options := {unsigned: true, region: 'us-east-1', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', force_path_style: true});
+----
+signed-by-anonymous
+
+# The GET path too (a different route through the serializer and transport).
+query I
+SELECT Body::VARCHAR
+FROM aws_sdk_call('s3 get-object', inputs := {Bucket: 'signer-unsigned', Key: 'k'},
+                  options := {unsigned: true, region: 'us-east-1', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', force_path_style: true});
+----
+anonymous
+
+# The scalar (variant) form sends anonymously as well.
+query I
+SELECT json_extract_string(to_json(
+           aws_sdk_call('s3 list-buckets', inputs := {Prefix: 'signer'},
+                        options := {unsigned: true, region: 'us-east-1',
+                                    endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}', force_path_style: true})),
+       '$.Buckets[0].Name');
+----
+signed-by-anonymous

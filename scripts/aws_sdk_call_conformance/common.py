@@ -355,14 +355,14 @@ def canonical_body(body, content_type, structured=False):
             pass
     if "x-www-form-urlencoded" in ct:
         # SigV2 services (sdb) carry their signature as form parameters; those are the
-        # form-body equivalent of the stripped Authorization/X-Amz-Date headers.
+        # form-body equivalent of the stripped Authorization/X-Amz-Date headers. Everything
+        # else compares as the RAW BYTES: parameter order (Action, Version, then the
+        # caller's member order) and encoding ('+' for a space) are part of the wire
+        # contract the interpreter mirrors byte-for-byte, so no re-sort/re-encode may
+        # soften the comparison.
         sigv2 = {"AWSAccessKeyId", "Signature", "SignatureMethod", "SignatureVersion", "Timestamp", "SecurityToken"}
-        pairs = sorted(
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(body.decode(), keep_blank_values=True)
-            if k not in sigv2
-        )
-        return "form:" + urllib.parse.urlencode(pairs)
+        pairs = [kv for kv in body.decode().split("&") if kv.split("=", 1)[0] not in sigv2]
+        return "form:" + "&".join(pairs)
     if "xml" in ct or body[:1] == b"<":
         rendered = canonical_xml(body)
         if rendered is not None:

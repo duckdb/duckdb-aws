@@ -750,6 +750,9 @@ Options (`options := {...}`):
 - `region`, `endpoint`, `secret` - where to send the call and which secret signs it. The
   region falls back to the secret's region, `s3_region`, `AWS_REGION`/`AWS_DEFAULT_REGION`
   and the profile, in that order; the secret falls back to the default AWS secret.
+- `unsigned` - send the request anonymously (awscli `--no-sign-request`): credentials are
+  never resolved and no `Authorization` header is sent. Refused together with `secret` - a
+  named identity contradicts "anonymous".
 - `retry` (a count, or `{mode, max_attempts, base, cap}`), `timeout`, `max_body_size`.
   The body bound stops a success-status GET receive early, at the bound; every other
   response travels DuckDB's buffering HTTP paths (POST/PUT/DELETE bodies, and error

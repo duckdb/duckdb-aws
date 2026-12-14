@@ -45,7 +45,9 @@ CREATE SECRET fixture_secret (
 # ambient environment — e.g. the stub-harness env of scripts/aws_sdk_call_test/README.md.
 #===----------------------------------------------------------------------===#
 
-# The query protocol: Action/Version + C2J list flattening in a form-encoded POST body.
+# The query protocol: Action, then Version, then the caller's members in CALLER order with
+# C2J list flattening, '+' for a space - byte-for-byte what botocore sends for these inputs
+# (its query serializer seeds the dict with Action+Version and walks the caller's dict).
 query IIII
 SELECT call_status.ok, call_request.method, call_request.url, call_request.body
 FROM aws_sdk_call('cloudformation create-stack',
@@ -54,7 +56,7 @@ FROM aws_sdk_call('cloudformation create-stack',
                              Tags: [{Key: 'created-by', Value: 'duckdb-aws'}]},
                   options := {dry_run: true, region: 'us-east-1', endpoint: 'https://cloudformation.us-east-1.amazonaws.com'});
 ----
-true	POST	https://cloudformation.us-east-1.amazonaws.com	Action=CreateStack&Parameters.member.1.ParameterKey=k1&Parameters.member.1.ParameterValue=v%201&StackName=stk&Tags.member.1.Key=created-by&Tags.member.1.Value=duckdb-aws&TemplateBody=AWSTemplateFormatVersion%3A%202010-09-09&Version=2010-05-15
+true	POST	https://cloudformation.us-east-1.amazonaws.com	Action=CreateStack&Version=2010-05-15&StackName=stk&TemplateBody=AWSTemplateFormatVersion%3A+2010-09-09&Parameters.member.1.ParameterKey=k1&Parameters.member.1.ParameterValue=v+1&Tags.member.1.Key=created-by&Tags.member.1.Value=duckdb-aws
 
 # The query protocol signs the form body and carries its content type.
 query II
@@ -902,6 +904,65 @@ statement error
 FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, regio: 'us-east-1'});
 ----
 unknown option 'regio'
+
+#===----------------------------------------------------------------------===#
+# query protocol responses: the result wrapper is required on a 200
+#===----------------------------------------------------------------------===#
+
+# Control: the operation's wrapped response document parses.
+query I
+SELECT aws_sdk_parse_response('sts get-caller-identity', 200, '{}',
+        '<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>a</Arn><UserId>u</UserId><Account>1</Account></GetCallerIdentityResult></GetCallerIdentityResponse>',
+        false)::JSON->'output'->>'Account';
+----
+1
+
+# A 200 whose body is not this operation's response document must never parse as an empty
+# success: botocore's Query parser subscripts the wrapper unconditionally and raises.
+# The message shape ("has no '<X>' element") is read by front ends - keep it stable.
+statement error
+SELECT aws_sdk_parse_response('sts get-caller-identity', 200, '{}', '<SomethingElse/>', false);
+----
+the response document has no 'GetCallerIdentityResult' element
+
+#===----------------------------------------------------------------------===#
+# options.unsigned (awscli --no-sign-request): anonymous requests
+#===----------------------------------------------------------------------===#
+
+# Credentials are never resolved and the request goes out anonymous - no Authorization
+# header - even though fixture_secret exists and would otherwise sign.
+query II
+SELECT call_status.ok, list_contains(map_keys(call_request.headers), 'Authorization')
+FROM aws_sdk_call('sts get-caller-identity',
+                  options := {dry_run: true, unsigned: true, region: 'us-east-1'});
+----
+true	false
+
+# The scalar form, same thing.
+query I
+SELECT lower((aws_sdk_call('sts get-caller-identity',
+        options := {dry_run: true, unsigned: true, region: 'us-east-1'})
+        .call_request.headers)::VARCHAR) NOT LIKE '%authorization%';
+----
+true
+
+# One chunk mixing an unsigned row (first - the poisoning direction) and a signed row:
+# the per-chunk credential cache is keyed by auth class, so the unsigned row's empty
+# resolution is never reused by the signed one, nor the reverse.
+query II
+SELECT u, lower((aws_sdk_call('sts get-caller-identity',
+           options := {dry_run: true, unsigned: u, region: 'us-east-1'})
+           .call_request.headers)::VARCHAR) LIKE '%authorization%'
+FROM (VALUES (true), (false)) t(u) ORDER BY u;
+----
+false	true
+true	false
+
+# A named identity contradicts "anonymous": the combination is refused.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true, unsigned: true, secret: 'fixture_secret'});
+----
+options.unsigned cannot be combined with options.secret
 
 # The pagination option keys (CLI --max-items / --page-size parity) validate at bind.
 statement error

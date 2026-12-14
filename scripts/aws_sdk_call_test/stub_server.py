@@ -172,6 +172,15 @@ CFN_STACKS_XML = ["""
       </member>"""]
 
 
+SIGNER_RE = re.compile(r"Credential=([^/,\s]+)/")
+
+
+def signer_key_id(headers):
+    """The access key id of the request's SigV4 Authorization header; 'anonymous' unsigned."""
+    match = SIGNER_RE.search(headers.get("authorization") or "")
+    return match.group(1) if match else "anonymous"
+
+
 class Handler(BaseHTTPRequestHandler):
     # HTTP/1.1 so connections keep alive across requests (every send path sets
     # content-length): without this the stub closes after each response and a
@@ -595,6 +604,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _do_list_buckets(self, q):
+        if q.get("prefix", [""])[0] == "signer":
+            # The signer-echo listing: one bucket named after the access key id that signed
+            # this request ('anonymous' when no Authorization header arrived) - the
+            # options.unsigned tests assert on what reached the wire.
+            self._send_xml(200, f"""<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Buckets>
+    <Bucket><Name>signed-by-{signer_key_id(self.headers)}</Name><BucketRegion>us-east-1</BucketRegion>
+      <CreationDate>2023-11-14T22:13:20.000Z</CreationDate></Bucket>
+  </Buckets>
+</ListAllMyBucketsResult>""")
+            return
         if q.get("continuation-token", [""])[0] == "b-page2":
             self._send_xml(200, """<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Buckets>
@@ -692,6 +712,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if len(seg) >= 2 and seg[0] == "redirect-pool" and self._redirect_unless_region("redirect-pool", "eu-central-1"):
             return
+        if len(seg) >= 2 and seg[0].startswith("signer-"):
+            # HeadObject of the signer-echo objects.
+            self.send_response(200)
+            self.send_header("content-type", "text/plain")
+            self.send_header("ETag", '"signer"')
+            self.send_header("Last-Modified", "Thu, 02 Dec 2026 15:30:00 GMT")
+            self.send_header("content-length", str(len(signer_key_id(self.headers))))
+            self.end_headers()
+            return
         if len(seg) >= 2 and seg[0] in ("stub-bucket", "pool-bucket", "redirect-pool"):
             # HeadObject: an S3 file system opens files with it when a glob did not
             # already report size/mtime. Same headers as GetObject, no body.
@@ -745,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(seg) == 1 and ("tagging" in q or "versions" in q or "list-type" in q):
             self._do_s3(seg[0], q)
             return
-        if not seg and ("max-buckets" in q or "continuation-token" in q or "bucket-region" in q):
+        if not seg and ("max-buckets" in q or "continuation-token" in q or "bucket-region" in q or "prefix" in q):
             self._do_list_buckets(q)
             return
         if seg == ["workgroups"]:
@@ -832,6 +861,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"tags": {"created-by": "duckdb", "team": "data"}})
             return
         if len(seg) >= 2 and seg[0] == "redirect-pool" and self._redirect_unless_region("redirect-pool", "eu-central-1"):
+            return
+        if len(seg) >= 2 and seg[0].startswith("signer-"):
+            # GetObject of the signer-echo objects: the body is the access key id that
+            # signed this request ('anonymous' when no Authorization header arrived).
+            data = signer_key_id(self.headers).encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/plain")
+            self.send_header("ETag", '"signer"')
+            self.send_header("x-amzn-requestid", "req-signer")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if len(seg) >= 2 and seg[0] in ("stub-bucket", "pool-bucket", "redirect-pool"):
             # pool-bucket serves the same objects under a name that does NOT start with

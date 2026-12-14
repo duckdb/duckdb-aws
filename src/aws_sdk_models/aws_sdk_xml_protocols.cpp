@@ -65,15 +65,30 @@ void SerializeQueryNode(const AwsServiceModel &model, const string &shape_name, 
 	auto &shape = model.RequireShape(shape_name);
 	switch (shape.type) {
 	case AwsShapeType::STRUCTURE: {
-		for (auto &member : shape.members) {
-			auto key = ToAws(member.name);
-			if (!node.KeyExists(key) || node.GetObject(key).IsNull()) {
+		// botocore's query serializer walks the CALLER's dict, so the wire order of the
+		// members is the caller's order (awscli: the argument table's model order), not
+		// the cache's alphabetical member order. Byte parity of form bodies depends on it.
+		for (const auto &entry : node.GetAllObjectsOrdered()) {
+			if (entry.second.IsNull()) {
 				continue;
 			}
-			auto wire_name = ec2_variant ? Ec2QueryKey(member) : member.location_name;
+			auto entry_name = FromAws(std::string(entry.first));
+			const AwsMember *found = nullptr;
+			for (auto &member : shape.members) {
+				if (member.name == entry_name) {
+					found = &member;
+					break;
+				}
+			}
+			if (!found) {
+				// Unknown keys were silently skipped before too (bind-time validation
+				// refuses them earlier on the aws_sdk_call path).
+				continue;
+			}
+			auto wire_name = ec2_variant ? Ec2QueryKey(*found) : found->location_name;
 			auto child_prefix = prefix.empty() ? wire_name : prefix + "." + wire_name;
-			SerializeQueryNode(model, member.shape, node.GetObject(key), child_prefix, params, ec2_variant,
-			                   member.timestamp_format, member.flattened);
+			SerializeQueryNode(model, found->shape, entry.second, child_prefix, params, ec2_variant,
+			                   found->timestamp_format, found->flattened);
 		}
 		break;
 	}
@@ -467,20 +482,23 @@ UnsignedRequest BuildAwsQueryRequest(const AwsServiceModel &model, const AwsOper
 
 	vector<pair<string, string>> params;
 	params.emplace_back("Action", operation.name);
+	// Version right after Action: botocore's query serializer seeds the dict with
+	// Action+Version before the members, and awscli bodies match it byte-wise.
+	params.emplace_back("Version", model.api_version);
 	if (!operation.input_shape.empty()) {
 		SerializeQueryNode(model, operation.input_shape, inputs, string(), params, ec2_variant);
 	}
-	params.emplace_back("Version", model.api_version);
 
-	// Keys are plain C2J member paths ([A-Za-z0-9._]); values are URL-encoded with the same
-	// routine the SDK's generated query clients use, so the body matches theirs byte-wise
-	// modulo parameter order.
+	// Keys are plain C2J member paths ([A-Za-z0-9._]). Values follow botocore's urlencode
+	// (quote_plus): the unreserved set matches StrictEncode's, except a space becomes '+'
+	// in a form body, not %20 - StrictEncode only ever emits %20 for a space (a literal
+	// '%' is %25), so the rewrite is exact.
 	string body;
 	for (auto &param : params) {
 		if (!body.empty()) {
 			body += "&";
 		}
-		body += param.first + "=" + AwsUri::StrictEncode(param.second);
+		body += param.first + "=" + StringUtil::Replace(AwsUri::StrictEncode(param.second), "%20", "+");
 	}
 	request.body = std::move(body);
 	request.has_body = true;
@@ -745,9 +763,14 @@ aws_json::JsonValue AwsXmlResponseToJson(const AwsServiceModel &model, const Aws
 	const AwsXmlNode *result_node = root.get();
 	if (model.protocol == "query" && !operation.result_wrapper.empty()) {
 		auto wrapped = root->Child(operation.result_wrapper);
-		if (wrapped) {
-			result_node = wrapped;
+		if (!wrapped) {
+			// botocore's Query parser looks the wrapper up unconditionally (a KeyError when
+			// the root is not this operation's response document); parsing an unrelated
+			// document as if it matched would report success on garbage. The message shape
+			// ("has no '<X>' element") is read by front ends - keep it stable.
+			throw InvalidInputException("the response document has no '%s' element", operation.result_wrapper);
 		}
+		result_node = wrapped;
 	}
 	return XmlToJsonByShape(model, operation.output_shape, *result_node);
 }
