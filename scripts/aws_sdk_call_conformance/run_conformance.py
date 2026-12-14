@@ -96,7 +96,7 @@ def main():
     parser.add_argument(
         "--baked",
         action="store_true",
-        help="resolve models on the DuckDB side from the baked-in set (no models_path); "
+        help="resolve models on the DuckDB side from the baked-in set (no models_source); "
         "--data must be the same botocore checkout the baked models were generated from, "
         "or differences are model-revision skew, not conformance bugs",
     )
@@ -105,7 +105,7 @@ def main():
 
     data_path = os.path.abspath(args.data)
     # Both sides read the same models: the oracle through AWS_DATA_PATH, DuckDB through
-    # models_path. botocore_oracle.make_client undoes the SDK::Endpoint side effect this
+    # models_source. botocore_oracle.make_client undoes the SDK::Endpoint side effect this
     # has on endpoint resolution.
     os.environ["AWS_DATA_PATH"] = data_path
 

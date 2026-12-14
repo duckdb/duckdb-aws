@@ -14,7 +14,7 @@ EXPLICITLY classified here, and the classification is EXECUTED:
 The live table comes from aws_sdk_implemented_traits(), so a NEW token added to the gate
 fails this suite until it is classified - with evidence - one way or another.
 
-Fixture models are generated into a temp models_path per run (service names eff0..effN);
+Fixture models are generated into a temp models_source per run (service names eff0..effN);
 request-side probes run dry_run (nothing sent), response-side probes run
 aws_sdk_parse_response, and the one execute-side probe (response checksum validation) runs
 against the adversarial stub. Run after `make release`:
@@ -670,7 +670,7 @@ def main():
                 inputs_sql = sql_quote(json.dumps(fixture["inputs"] or {}))
                 cases.append((key, f"SELECT to_json(t)::VARCHAR FROM (SELECT aws_sdk_call("
                                    f"'{service} probe', inputs := {inputs_sql}, options := {{dry_run: true, "
-                                   f"models_path: {sql_quote(tmp)}}})::JSON AS v) t"))
+                                   f"models_source: {sql_quote(tmp)}}})::JSON AS v) t"))
             elif probe == "PARSE":
                 status, headers, body = fixture["response"]
                 cases.append((key, f"SELECT to_json(t)::VARCHAR FROM (SELECT aws_sdk_parse_response("
@@ -698,7 +698,7 @@ def main():
                     exec_cases.append((key, f"SELECT to_json(t)::VARCHAR FROM (SELECT aws_sdk_call("
                                             f"'{service} probe', inputs := {inputs_sql}, options := "
                                             f"{{endpoint: '{endpoint}', retry: 0, "
-                                            f"models_path: {sql_quote(tmp)}}})::JSON AS v) t"))
+                                            f"models_source: {sql_quote(tmp)}}})::JSON AS v) t"))
                 else:  # TYPED/TYPED_EQUIV: prime the stub with the fixture's response, decode typed rows
                     status, headers, body = fixture["response"]
                     scenario = f"primed.{nonce}{key.replace('-', '')}"
@@ -707,7 +707,7 @@ def main():
                     exec_cases.append((key, f"SELECT to_json(t)::VARCHAR FROM (FROM aws_sdk_call("
                                             f"'{service} probe', options := {{endpoint: "
                                             f"'{stub.base}/{scenario}', retry: 0, "
-                                            f"models_path: {sql_quote(tmp)}}})) t"))
+                                            f"models_source: {sql_quote(tmp)}}})) t"))
             exec_outputs = run_duckdb_batch(duckdb_cli, extension, httpfs, exec_cases)
             # Every sub-batch proves its own completion: outputs.update() would otherwise
             # keep the FIRST batch's __end__ sentinel even when this one died, and the
@@ -776,7 +776,7 @@ def main():
                         f"it changes nothing - an inert allowlist entry. "
                         f"observable={with_obs[:200]}")
 
-    # ---- malformed-model sanity: models_path is user input, so a malformed model must be
+    # ---- malformed-model sanity: models_source is user input, so a malformed model must be
     # a catchable error, never an internal error that invalidates the whole database -------
     malformed = {
         "uri-label-unbound": make_model("rest-json", op("POST", "/probe/{v}", "In"), {
@@ -799,7 +799,7 @@ def main():
             json.dump(model, f)
         sanity_cases.append((name, f"SELECT aws_sdk_call('{service} probe', inputs := "
                                    f"{sql_quote(json.dumps({'v': 'x', 'other': 'x'}))}, options := "
-                                   f"{{dry_run: true, models_path: {sql_quote(tmp)}}})::JSON::VARCHAR"))
+                                   f"{{dry_run: true, models_source: {sql_quote(tmp)}}})::JSON::VARCHAR"))
         sanity_cases.append((name + ":alive", "SELECT to_json(t)::VARCHAR FROM (SELECT 1 AS alive) t"))
     sanity_out = run_duckdb_batch(duckdb_cli, extension, httpfs, sanity_cases, create_secret=False)
     for name in malformed:
@@ -807,7 +807,7 @@ def main():
         alive = parse_rows(sanity_out.get(name + ":alive", [])) == [{"alive": 1}]
         suite.check(f"malformed-model:{name}",
                     alive and "INTERNAL" not in text and "FATAL" not in text,
-                    "a malformed model (models_path is user input) must raise a catchable "
+                    "a malformed model (models_source is user input) must raise a catchable "
                     f"error and leave the database usable; got {text[:200]}")
     return suite.finish()
 

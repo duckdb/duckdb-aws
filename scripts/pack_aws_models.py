@@ -86,7 +86,7 @@ def inject_member_order(data):
     The C++ model parser iterates JSON objects alphabetically (Aws::Map), losing the
     model-file order the SDK's generated serializers emit members in. Order is semantic
     for rest-xml request bodies (xs:sequence), so the baked models carry it explicitly;
-    a raw botocore directory read via aws_sdk_models_path falls back to alphabetical.
+    a raw botocore directory read via aws_sdk_models_source falls back to alphabetical.
     """
     for shape in data.get("shapes", {}).values():
         members = shape.get("members")

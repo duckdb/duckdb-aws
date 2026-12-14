@@ -4,7 +4,7 @@ body - without anything leaving the machine (the before-send hook short-circuits
 transport).
 
 Run the harness with AWS_DATA_PATH pointing at the same botocore/data checkout the DuckDB
-side reads through aws_sdk_models_path, so both sides interpret the same model revision.
+side reads through aws_sdk_models_source, so both sides interpret the same model revision.
 """
 
 import base64

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""The model-cache key must not conflate the built-in (baked) models with a directory
-literally named 'baked'.
+"""'baked' is a keyword of aws_sdk_models_source, never a folder name.
 
-The cache used to key built-in models as 'baked:<service>' - the same key a
-models_path of 'baked' produces - so once the built-in model of a service was cached,
-`options.models_path := 'baked'` silently served the built-in model instead of the
-directory's. This check builds a ./baked/sts model whose operation set differs from the
-built-in one (GetCallerIdentity renamed to GetCallerIdentityTwo), primes the cache with
-the built-in sts model, then resolves the renamed operation through models_path 'baked'
-from a working directory holding that folder. On the collision, resolution fails with
-"unknown operation"; fixed, the directory's model is loaded.
+models_source := 'baked' must serve the BUILT-IN models even when the working directory
+holds a folder literally named 'baked'; that folder is reachable as './baked', and is
+then the ONLY model source for the call. This check builds a ./baked/sts model whose
+operation set differs from the built-in one (GetCallerIdentity renamed to
+GetCallerIdentityTwo), primes the cache with the built-in sts model, then asserts both
+directions from a working directory holding that folder: the keyword resolves the
+built-in operation (and not the folder's), './baked' resolves the folder's operation
+(and not the built-in one).
 
 Usage: python3 scripts/aws_sdk_call_test/baked_cache_key_test.py \
            [--duckdb build/release/duckdb] [--extension build/release/extension/aws/aws.duckdb_extension] \
@@ -33,10 +32,8 @@ args = parser.parse_args()
 duckdb = os.path.abspath(args.duckdb)
 extension = os.path.abspath(args.extension)
 
-# A source sts service-2.json: an explicit --models dir, else extract it from the baked
-# model via aws_sdk_reference? Simplest reliable source: the test fixture service under
-# test/data is not sts, so require a botocore data dir when none is baked out. We build a
-# minimal model instead when no source is given.
+# A source sts service-2.json: an explicit --models dir, else a minimal self-contained
+# model (enough for Resolve + dry_run).
 model = None
 if args.models:
     source = pathlib.Path(args.models) / "sts"
@@ -70,12 +67,20 @@ renamed["name"] = "GetCallerIdentityTwo"
 ops["GetCallerIdentityTwo"] = renamed
 model["operations"] = ops
 
+
+def run_sql(sql, workdir):
+    run = subprocess.run([duckdb, "-unsigned", "-csv", "-c", sql], cwd=workdir,
+                         capture_output=True, text=True)
+    return run.returncode, run.stdout, run.stdout + run.stderr
+
+
+failures = []
 with tempfile.TemporaryDirectory() as workdir:
     model_dir = pathlib.Path(workdir) / "baked" / "sts" / "2011-06-15"
     model_dir.mkdir(parents=True)
     (model_dir / "service-2.json").write_text(json.dumps(model))
 
-    sql = f"""
+    prelude = f"""
 LOAD '{extension}';
 SET allow_persistent_secrets=false;
 CREATE SECRET cache_key_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE',
@@ -83,16 +88,43 @@ CREATE SECRET cache_key_secret (TYPE aws, KEY_ID 'AKIDEXAMPLE',
 -- Prime the cache with the BUILT-IN sts model.
 SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity',
     options := {{dry_run: true, region: 'us-east-1'}});
--- The directory literally named 'baked' must now be loaded, not the cached built-in.
-SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity-two',
-    options := {{dry_run: true, region: 'us-east-1', models_path: 'baked'}});
 """
-    run = subprocess.run([duckdb, "-unsigned", "-csv", "-c", sql], cwd=workdir,
-                         capture_output=True, text=True)
-    out = run.stdout + run.stderr
-    if run.returncode == 0 and "unknown operation" not in out and "true" in run.stdout:
-        print("PASS: models_path 'baked' loaded the directory's model")
-        sys.exit(0)
-    print("FAIL: models_path 'baked' did not load the directory's model (cache key collision?)")
-    print(out)
+
+    # 1. The keyword serves the built-in model, folder './baked' notwithstanding.
+    code, stdout, out = run_sql(prelude + """
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity',
+    options := {dry_run: true, region: 'us-east-1', models_source: 'baked'});
+""", workdir)
+    if code != 0 or "true" not in stdout:
+        failures.append("models_source 'baked' did not resolve the built-in operation:\n" + out)
+
+    # 2. ... and never the folder's operation.
+    code, stdout, out = run_sql(prelude + """
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity-two',
+    options := {dry_run: true, region: 'us-east-1', models_source: 'baked'});
+""", workdir)
+    if code == 0 or "unknown operation" not in out:
+        failures.append("models_source 'baked' leaked the './baked' folder's operation:\n" + out)
+
+    # 3. './baked' loads the folder's model, built-in cache entry notwithstanding.
+    code, stdout, out = run_sql(prelude + """
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity-two',
+    options := {dry_run: true, region: 'us-east-1', models_source: './baked'});
+""", workdir)
+    if code != 0 or "true" not in stdout:
+        failures.append("models_source './baked' did not load the folder's model:\n" + out)
+
+    # 4. ... and is that call's ONLY source: the built-in operation is gone there.
+    code, stdout, out = run_sql(prelude + """
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity',
+    options := {dry_run: true, region: 'us-east-1', models_source: './baked'});
+""", workdir)
+    if code == 0 or "unknown operation" not in out:
+        failures.append("models_source './baked' fell back to the built-in operation:\n" + out)
+
+if failures:
+    for failure in failures:
+        print("FAIL:", failure)
     sys.exit(1)
+print("PASS: 'baked' is a keyword, './baked' a folder, and each is its call's only source")
+sys.exit(0)

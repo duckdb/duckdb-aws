@@ -29,7 +29,7 @@ via the `conformance*` make targets or directly):
   streams, inputs the generator cannot build, operations botocore itself cannot
   serialize). This doubles as the generated-input fuzz: every operation must end in one of
   those verdicts, never a crash. With `--baked` (what `make conformance-sweep` passes) the
-  DuckDB side resolves from the models baked into the extension instead of `models_path` -
+  DuckDB side resolves from the models baked into the extension instead of `models_source` -
   that is what ships, and it is the only layer that can catch a bug in the baking/
   minification itself (it did: a strip pass that ate members literally named `examples`).
   `--data` must then be the checkout the baked models were generated from
@@ -83,7 +83,7 @@ via the `conformance*` make targets or directly):
   CLI batch driver, the generator and the canonicalizers.
 
 Oracle notes that cost an afternoon each: point both sides at the SAME checkout
-(AWS_DATA_PATH for botocore, `models_path` for the interpreter - or the baked models'
+(AWS_DATA_PATH for botocore, `models_source` for the interpreter - or the baked models'
 source checkout under `--baked`) or model revisions drift;
 botocore treats a non-builtin data path as "customized endpoints.json" and injects the
 legacy endpoint resolution as SDK::Endpoint, overriding the ruleset - the oracle resets

@@ -39,7 +39,7 @@ def options_sql(scenario, base, extra=""):
     options = []
     if scenario is not None:
         options.append(f"endpoint: '{base}/{scenario}'")
-    options.append(f"models_path: {sql_quote(MODELS)}")
+    options.append(f"models_source: {sql_quote(MODELS)}")
     if extra:
         options.append(extra)
     return "{" + ", ".join(options) + "}"

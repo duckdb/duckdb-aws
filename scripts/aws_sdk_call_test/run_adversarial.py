@@ -35,7 +35,7 @@ def call_sql(op, scenario_or_none, base, options_extra="", inputs=""):
     options = []
     if scenario_or_none is not None:
         options.append(f"endpoint: '{base}/{scenario_or_none}'")
-    options.append(f"models_path: {sql_quote(MODELS)}")
+    options.append(f"models_source: {sql_quote(MODELS)}")
     if options_extra:
         options.append(options_extra)
     inputs_part = f", inputs := {inputs}" if inputs else ""
@@ -200,7 +200,7 @@ def main():
         badutf8_sql = ("SELECT to_json(t)::VARCHAR FROM (FROM aws_sdk_call('advsvc stream-things', "
                        "output_format := 'variant', options := {"
                        f"endpoint: '{stub.base}/{sid('events-badutf8')}', "
-                       f"models_path: {sql_quote(MODELS)}, retry: 0}})) t")
+                       f"models_source: {sql_quote(MODELS)}, retry: 0}})) t")
         badutf8_batch = [
             ("events-badutf8", badutf8_sql),
             ("alive-after-badutf8", "SELECT to_json(t)::VARCHAR FROM (SELECT 1 AS alive) t"),

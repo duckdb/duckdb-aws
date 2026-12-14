@@ -1156,7 +1156,7 @@ def run_sweep(backend, args, only_services=None, only_ops=None, scoped_ops=None,
     duck.start()
 
     base_options = (f"region: {sql_quote(REGION)}, endpoint: {sql_quote(backend.endpoint)}, "
-                    f"models_path: {sql_quote(data_path)}, retry: 0")
+                    f"models_source: {sql_quote(data_path)}, retry: 0")
     single_options = "{" + base_options + ", paginate: false}"
     paged_options = "{" + base_options + "}"
     dry_options = "{" + base_options + ", dry_run: true}"

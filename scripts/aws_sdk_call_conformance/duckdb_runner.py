@@ -73,9 +73,9 @@ def run_checked_cli(duckdb_cli, script_lines, marker, label):
     return proc.stdout
 
 
-def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
+def run_batch(duckdb_cli, extension_path, models_source, calls, endpoint=None):
     """calls: list of (key, 'service kebab-op', inputs_json_text).
-    models_path None means the baked-in models resolve the service (no models_path option).
+    models_source None means the baked-in models resolve the service (no models_source option).
     Returns {key: {'request': {...}} | {'error': text, 'kind': 'gated'|'unsupported'|'error'}}.
     """
     lines = [
@@ -99,8 +99,8 @@ def run_batch(duckdb_cli, extension_path, models_path, calls, endpoint=None):
         ".bail off",
     ]
     options = f"{{dry_run: true, region: {_sql_quote(REGION)}"
-    if models_path is not None:
-        options += f", models_path: {_sql_quote(models_path)}"
+    if models_source is not None:
+        options += f", models_source: {_sql_quote(models_source)}"
     if endpoint:
         options += f", endpoint: {_sql_quote(endpoint)}"
     options += "}"

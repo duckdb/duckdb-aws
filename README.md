@@ -691,7 +691,7 @@ Options (`options := {...}`):
 - `on_error` - `'status'` (default) or `'raise'`, see below.
 - `dry_run` - build and sign the request without sending it; the result carries it as
   `call_request` (method, url, headers, body), with the real call's output columns NULL.
-- `disable_request_compression`, `request_min_compression_size_bytes`, `models_path`.
+- `disable_request_compression`, `request_min_compression_size_bytes`, `models_source`.
 
 Every result starts with a `call_status` column (`type`, `http_status`, `error_code`,
 `error_message`, `request_id`, paging fields). There are two error channels: a **service**
@@ -716,14 +716,20 @@ The models come from [botocore](https://github.com/boto/botocore) (Apache-2.0; s
   generated_service_count)` - `service_count` is what this build compiled in,
   `generated_service_count` what the generator emitted (they differ only when
   `AWS_BAKED_SERVICES` restricts the set).
-- `SET aws_sdk_models_path = '/path/to/botocore/data'` is an **override**, not the way to
-  reach other services: a directory that contains a service shadows its baked model (with
-  a logged warning), e.g. to try a newer model revision. Services absent from both the
-  baked set and the directory are unknown.
+- `aws_sdk_models_source` picks where the models come from. The default, `baked`, is the
+  set compiled into the extension. `SET aws_sdk_models_source = '/path/to/botocore/data'`
+  switches to a local folder in botocore layout
+  (`<folder>/<service>/<api-version>/service-2.json`), which is then the **only** model
+  source: a service absent from the folder is unknown, even when a baked model of it
+  exists. The word `cli` is reserved (it is not implemented yet; a folder named `cli` is
+  spelled `./cli`) — the AWS CLI v2 keeps its model data under
+  `<install>/awscli/botocore/data`. A relative folder is resolved to an absolute path at
+  SET, and the folder must exist. The per-call form is `options.models_source`.
 - The baked set is selectable at build time with the CMake option `AWS_BAKED_SERVICES`
   (semicolon list of botocore service names, or `all`, the default). Wasm builds default
   to `cloudformation;rds;redshift;redshift-serverless;s3;s3tables` to keep the browser
-  download small; the rest stays reachable via `aws_sdk_models_path`.
+  download small; reaching the rest needs a folder source (which is then the only model
+  source).
 - `scripts/pack_aws_models.py` regenerates `src/aws_sdk_models/aws_models/` from a botocore
   checkout.
 

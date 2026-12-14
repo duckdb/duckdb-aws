@@ -399,7 +399,7 @@ def main():
                                                         case.get("params")) if case["given"].get("input") else None
                             inputs_sql = _sql_quote(json.dumps(params)) if params is not None else "NULL"
                             sql = (f"SELECT aws_sdk_call({_sql_quote(service + ' ' + op_name)}, inputs := {inputs_sql}, options := "
-                                   f"{{dry_run: true, region: 'us-west-2', models_path: {_sql_quote(models_dir)}, "
+                                   f"{{dry_run: true, region: 'us-west-2', models_source: {_sql_quote(models_dir)}, "
                                    f"endpoint: 'https://example.com'}})::JSON::VARCHAR;")
                         else:
                             response = case.get("response", {})
