@@ -35,7 +35,7 @@ FROM (SELECT aws_sdk_models_version() AS v);
 ----
 true
 
-# The baked set resolves without any aws_sdk_models_path: a service far outside the old
+# The baked set resolves without any aws_sdk_models_source: a service far outside the old
 # six-service allowlist binds from the baked models alone (dry_run, nothing sent). The
 # probe self-skips on a restricted build (athena may not be compiled in): the WHERE clause
 # yields no rows there, and bool_and over zero rows coalesces to true. The call is only

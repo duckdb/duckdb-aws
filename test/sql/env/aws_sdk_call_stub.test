@@ -244,7 +244,7 @@ false	400	true
 query I
 SELECT data::VARCHAR
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant-error-state'},
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 completed
@@ -439,7 +439,7 @@ SELECT call_status.ok, call_status.code, call_status.message,
        output.event_type::VARCHAR, output.message_type::VARCHAR,
        output.payload.name::VARCHAR, output.payload.message::VARCHAR
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 false	ThingTrouble	stream trouble	initial-response	event	NULL	NULL
@@ -451,7 +451,7 @@ false	ThingTrouble	stream trouble	ThingTrouble	exception	NULL	stream trouble
 query I
 SELECT count(*) > 0
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
 WHERE NOT call_status.ok;
 ----
@@ -461,7 +461,7 @@ true
 # under HTTP 200 raises like any other failed call, instead of delivering the rows.
 statement error
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models', on_error: 'raise',
+                  options := {models_source: 'test/data/aws_models', on_error: 'raise',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 ThingTrouble
@@ -469,7 +469,7 @@ ThingTrouble
 # ... with the same rendering as every other raise (channel note included).
 statement error
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models', on_error: 'raise',
+                  options := {models_source: 'test/data/aws_models', on_error: 'raise',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 raised because on_error is 'raise' - the default on_error 'status' reports service errors as call_status rows instead
@@ -481,7 +481,7 @@ query IIII
 SELECT call_status.ok, output.event_type::VARCHAR,
        variant_typeof(output.payload)::VARCHAR, output.payload::VARCHAR
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}/stream-ok'});
 ----
 true	initial-response	OBJECT()	{}
@@ -492,7 +492,7 @@ true	thing	VARCHAR	aGVsbG8=
 query II
 SELECT variant_typeof(output.payload)::VARCHAR, output.payload.name::VARCHAR
 FROM aws_sdk_call('testsvc stream-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'})
 WHERE output.event_type::VARCHAR = 'thing';
 ----
@@ -508,7 +508,7 @@ query IIII
 SELECT call_status.ok, call_status.code,
        output.event_type::VARCHAR, output.message_type::VARCHAR
 FROM aws_sdk_call('testsvc stream-listed-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 false	ThingTrouble	initial-response	event
@@ -520,7 +520,7 @@ false	ThingTrouble	ThingTrouble	exception
 query I
 SELECT count(*)
 FROM aws_sdk_call('testsvc stream-listed-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models', paginate: true,
+                  options := {models_source: 'test/data/aws_models', paginate: true,
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 4
@@ -541,7 +541,7 @@ SELECT 42;
 query IIII
 SELECT data, contentType, etag, meta['team']
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'},
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 blob \x00\x01 bytes	application/x-blob	"bt-1"	data
@@ -552,7 +552,7 @@ blob \x00\x01 bytes	application/x-blob	"bt-1"	data
 query III
 SELECT call_status.ok, variant_typeof(output.data), output.data::BLOB
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'b1'}, output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 true	BLOB	blob \x00\x01 bytes
@@ -564,7 +564,7 @@ SELECT call_status.ok, call_status.code,
        call_status.message LIKE '%over options.max_body_size (100)%',
        data IS NULL, etag IS NULL
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
-                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                  options := {models_source: 'test/data/aws_models', max_body_size: 100,
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 false	ResponseTooLarge	true	true	true
@@ -575,7 +575,7 @@ false	ResponseTooLarge	true	true	true
 query II
 SELECT call_status.ok, call_status.code
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant'},
-                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                  options := {models_source: 'test/data/aws_models', max_body_size: 100,
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 false	ResponseTooLarge
@@ -583,7 +583,7 @@ false	ResponseTooLarge
 query I
 SELECT data::VARCHAR
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'giant-state'},
-                  options := {models_path: 'test/data/aws_models',
+                  options := {models_source: 'test/data/aws_models',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 aborted
@@ -592,7 +592,7 @@ aborted
 query II
 SELECT call_status.ok, octet_length(data)
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
-                  options := {models_path: 'test/data/aws_models', max_body_size: '4KiB',
+                  options := {models_source: 'test/data/aws_models', max_body_size: '4KiB',
                               endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 true	4096
@@ -600,7 +600,7 @@ true	4096
 # on_error := 'raise' turns the cap breach into an exception.
 statement error
 FROM aws_sdk_call('testsvc get-blob-thing', inputs := {name: 'big'},
-                  options := {models_path: 'test/data/aws_models', max_body_size: 100,
+                  options := {models_source: 'test/data/aws_models', max_body_size: 100,
                               on_error: 'raise', endpoint: '{AWS_SDK_CALL_STUB_ENDPOINT}'});
 ----
 ResponseTooLarge

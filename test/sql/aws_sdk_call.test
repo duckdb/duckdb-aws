@@ -369,7 +369,7 @@ UNSIGNED-PAYLOAD	true	true
 query II
 SELECT call_request.body, call_request.headers['content-type']
 FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x', data: 'raw text', contentType: 'text/x-raw'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
 ----
 raw text	text/x-raw
@@ -377,7 +377,7 @@ raw text	text/x-raw
 query II
 SELECT call_request.body, call_request.headers['content-type'] IS NULL
 FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
 ----
 (empty)	true
@@ -391,7 +391,7 @@ FROM aws_sdk_call('testsvc put-blob-thing', inputs := {name: 'x'},
 # The bind-time schema: the streaming payload is a plain BLOB column.
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-blob-thing',
-    inputs := {name: 'x'}, options := {models_path: 'test/data/aws_models'}));
+    inputs := {name: 'x'}, options := {models_source: 'test/data/aws_models'}));
 ----
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL, continuation_token VARCHAR, page_offset BIGINT)
 contentType	VARCHAR
@@ -674,15 +674,22 @@ versionToken	VARCHAR
 warehouseLocation	VARCHAR
 
 #===----------------------------------------------------------------------===#
-# models_path: any botocore data directory makes its services callable.
+# aws_sdk_models_source: 'baked' (the default), a botocore-layout folder — which is
+# then the ONLY model source — or the reserved word 'cli'.
 # glue GetSystemTable's output has a 'Status' member — the collision the call_ prefix
 # exists for: call_status and Status are distinct columns.
 #===----------------------------------------------------------------------===#
 
+# The default is the baked models.
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+baked
+
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('glue get-system-table',
     inputs := {SystemTableType: 'ALL'},
-    options := {models_path: 'test/data/aws_models'}))
+    options := {models_source: 'test/data/aws_models'}))
 WHERE column_name IN ('call_status', 'Status');
 ----
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL, continuation_token VARCHAR, page_offset BIGINT)
@@ -691,13 +698,20 @@ Status	VARCHAR
 query III
 SELECT call_request.method, call_request.headers['x-amz-target'], call_request.body
 FROM aws_sdk_call('glue get-system-table', inputs := {SystemTableType: 'ALL'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 POST	AWSGlue.GetSystemTable	{"SystemTableType":"ALL"}
 
-# The aws_sdk_models_path setting is the session-wide form of options.models_path.
+# The aws_sdk_models_source setting is the session-wide form of options.models_source.
 statement ok
-SET GLOBAL aws_sdk_models_path='test/data/aws_models';
+SET GLOBAL aws_sdk_models_source='test/data/aws_models';
+
+# A relative folder is resolved to an absolute path at SET.
+query I
+SELECT current_setting('aws_sdk_models_source') != 'test/data/aws_models'
+   AND current_setting('aws_sdk_models_source') LIKE '%aws_models';
+----
+true
 
 query I
 SELECT call_request.headers['x-amz-target']
@@ -705,8 +719,119 @@ FROM aws_sdk_call('glue get-system-table', inputs := {SystemTableType: 'ALL'}, o
 ----
 AWSGlue.GetSystemTable
 
+# The configured folder is the only model source: a baked-only service is unknown
+# while it is set.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
+----
+<REGEX>:.*unknown AWS service 'sts'.*only model source.*
+
+# RESET restores the default 'baked'.
 statement ok
-RESET GLOBAL aws_sdk_models_path;
+RESET GLOBAL aws_sdk_models_source;
+
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+baked
+
+# SET validates up front: the empty string names the three accepted forms, ...
+statement error
+SET GLOBAL aws_sdk_models_source = '';
+----
+<REGEX>:.*aws_sdk_models_source must be 'baked'.*'cli'.*botocore-layout folder.*
+
+# ... 'cli' is reserved (a folder of that name is reachable as './cli'), ...
+statement error
+SET GLOBAL aws_sdk_models_source = 'cli';
+----
+aws_sdk_models_source = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder
+
+# ... and a folder must exist.
+statement error
+SET GLOBAL aws_sdk_models_source = 'test/data/no_such_models_folder';
+----
+<REGEX>:.*'test/data/no_such_models_folder' is not an existing folder.*
+
+# DuckDB's SET passes a bare identifier through as a string: both spellings are equal.
+statement ok
+SET GLOBAL aws_sdk_models_source = baked;
+
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+baked
+
+# The per-call option validates the same way.
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {models_source: '', dry_run: true});
+----
+<REGEX>:.*options.models_source must be 'baked'.*
+
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'cli', dry_run: true});
+----
+options.models_source = 'cli' is not implemented yet; use 'baked' or a botocore-layout folder
+
+# The per-call candidates list comes from the folder, not the baked set.
+statement error
+FROM aws_sdk_call('testsv list-things', options := {models_source: 'test/data/aws_models', dry_run: true});
+----
+<REGEX>:.*unknown AWS service 'testsv'.*testsvc.*
+
+# options.models_source := 'baked' pins the baked models even while a folder is
+# configured; a per-call folder is that call's only source.
+statement ok
+SET GLOBAL aws_sdk_models_source='test/data/aws_models';
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'baked', dry_run: true});
+----
+true
+
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {models_source: 'test/data/aws_models', dry_run: true});
+----
+unknown AWS service 'sts'
+
+statement ok
+SET GLOBAL aws_sdk_models_source = baked;
+
+# Switching baked -> folder -> baked in one session keeps both caches correct: a
+# service loaded under 'baked' still answers after the folder interlude (the caches
+# are never evicted; the configured source decides which one answers).
+query I
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
+----
+true
+
+statement ok
+SET GLOBAL aws_sdk_models_source='test/data/aws_models';
+
+query I
+SELECT call_status.ok
+FROM aws_sdk_call('glue get-system-table', inputs := {SystemTableType: 'ALL'}, options := {dry_run: true});
+----
+true
+
+statement error
+FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
+----
+unknown AWS service 'sts'
+
+statement ok
+SET GLOBAL aws_sdk_models_source = baked;
+
+query I
+SELECT call_status.ok FROM aws_sdk_call('sts get-caller-identity', options := {dry_run: true});
+----
+true
+
+query I
+SELECT current_setting('aws_sdk_models_source');
+----
+baked
 
 #===----------------------------------------------------------------------===#
 # Programmer errors are exceptions, with candidates
@@ -779,13 +904,13 @@ max_items requires a paginated operation
 # silently stream the whole listing, max_items never firing).
 statement error
 FROM aws_sdk_call('testsvc list-misc-things', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models', max_items: 1});
+                  options := {models_source: 'test/data/aws_models', max_items: 1});
 ----
 paginator has no primary result-key list to count
 
 statement error
 FROM aws_sdk_call('testsvc list-misc-things',
-                  options := {models_path: 'test/data/aws_models', max_items: 1});
+                  options := {models_source: 'test/data/aws_models', max_items: 1});
 ----
 paginator has no primary result-key list to count
 
@@ -853,7 +978,7 @@ options.retry must be a retry count, a wall-clock budget duration, or a STRUCT
 # HTTP layer has no PATCH verb) ...
 statement error
 FROM aws_sdk_call('testsvc patch-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 op:http.method:PATCH
 
@@ -861,21 +986,21 @@ op:http.method:PATCH
 # cover a payload that never goes on the wire).
 statement error
 FROM aws_sdk_call('testsvc get-thing-with-body', inputs := {filter: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 sends a request body on HTTP GET
 
 # A union-typed TOP-LEVEL output (no real AWS service models one; testsvc does) cannot
 # become per-member columns — columns mode refuses at bind time and points to variant mode.
 statement error
-FROM aws_sdk_call('testsvc get-union-thing', options := {models_path: 'test/data/aws_models'});
+FROM aws_sdk_call('testsvc get-union-thing', options := {models_source: 'test/data/aws_models'});
 ----
 union shape, which columns mode cannot represent
 
 # ... while variant mode binds it fine (call_status | output, like any other op) ...
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-union-thing',
-    output_format := 'variant', options := {models_path: 'test/data/aws_models'}));
+    output_format := 'variant', options := {models_source: 'test/data/aws_models'}));
 ----
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL, continuation_token VARCHAR, page_offset BIGINT)
 output	VARIANT
@@ -885,7 +1010,7 @@ output	VARIANT
 query I
 SELECT call_request.url
 FROM aws_sdk_call('testsvc get-union-thing',
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
 ----
 https://testsvc.us-east-1.amazonaws.com/union-thing
@@ -893,7 +1018,7 @@ https://testsvc.us-east-1.amazonaws.com/union-thing
 # A union NESTED in the output stays a columns-mode UNION column.
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM aws_sdk_call('testsvc get-thing-with-union-member',
-    options := {models_path: 'test/data/aws_models'}));
+    options := {models_source: 'test/data/aws_models'}));
 ----
 call_status	STRUCT(ok BOOLEAN, http_status INTEGER, code VARCHAR, message VARCHAR, request_id VARCHAR, attempts INTEGER, elapsed INTERVAL, continuation_token VARCHAR, page_offset BIGINT)
 thing	UNION(asNumber INTEGER, asString VARCHAR)
@@ -902,7 +1027,7 @@ thing	UNION(asNumber INTEGER, asString VARCHAR)
 query II
 SELECT call_request.method, call_request.url
 FROM aws_sdk_call('testsvc get-thing-with-body',
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
 ----
 GET	https://testsvc.us-east-1.amazonaws.com/things
@@ -943,7 +1068,7 @@ query I
 SELECT call_request.body
 FROM aws_sdk_call('testsvc put-sparse-thing',
                   inputs := {items: ['a', NULL, 'b'], labels: MAP {'x': NULL, 'y': 'v'}, dense: MAP {'x': NULL, 'y': 'v'}},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
 ----
 {"items":["a",null,"b"],"labels":{"x":null,"y":"v"},"dense":{"y":"v"}}
@@ -953,7 +1078,7 @@ query I
 SELECT call_request.body
 FROM aws_sdk_call('testsvc put-sparse-thing',
                   inputs := '{"items":["a",null,"b"],"labels":{"x":null,"y":"v"},"dense":{"x":null,"y":"v"}}',
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               region: 'us-east-1', endpoint: 'https://testsvc.example.com'});
 ----
 {"items":["a",null,"b"],"labels":{"x":null,"y":"v"},"dense":{"y":"v"}}
@@ -996,25 +1121,25 @@ cannot parse response timestamp 'not a date' (lastModified)
 
 query I
 SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": 1e30}',
-    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+    options := {models_source: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
 ----
 https://t.example.com/query-thing?ratio=1e%2B30
 
 query I
 SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": -9.3e18}',
-    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+    options := {models_source: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
 ----
 https://t.example.com/query-thing?ratio=-9.3e%2B18
 
 query I
 SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"ratio": 3.0}',
-    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+    options := {models_source: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
 ----
 https://t.example.com/query-thing?ratio=3.0
 
 statement error
 SELECT call_request.url FROM aws_sdk_call('testsvc query-thing', inputs := '{"at": 1e30}',
-    options := {models_path: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
+    options := {models_source: 'test/data/aws_models', dry_run: true, region: 'us-east-1', endpoint: 'https://t.example.com'});
 ----
 is out of range
 

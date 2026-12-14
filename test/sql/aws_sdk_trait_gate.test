@@ -130,7 +130,7 @@ shape:xmlOrder
 statement error
 FROM aws_sdk_call('testsvc put-thing-stream',
                   inputs := {events: {thing: {name: 'x'}}},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 operation PutThingStream uses model traits 'in:shape:event', 'in:shape:eventstream' which aws_sdk_call does not implement yet
 
@@ -139,7 +139,7 @@ operation PutThingStream uses model traits 'in:shape:event', 'in:shape:eventstre
 # require their stream member, so they cannot dodge the gate this way).
 query I
 SELECT call_request.body FROM aws_sdk_call('testsvc put-thing-stream',
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 {}
 
@@ -148,14 +148,14 @@ SELECT call_request.body FROM aws_sdk_call('testsvc put-thing-stream',
 # against the stub server in test/sql/env/aws_sdk_call_stub.test).
 statement error
 FROM aws_sdk_call('testsvc stream-things',
-                  options := {models_path: 'test/data/aws_models'});
+                  options := {models_source: 'test/data/aws_models'});
 ----
 is an event stream; use the table form
 
 # The scalar form is refused the same way: it returns one value, which would collapse the
 # stream to its first frame and drop exception frames.
 statement error
-SELECT aws_sdk_call('testsvc stream-things', options := {models_path: 'test/data/aws_models'});
+SELECT aws_sdk_call('testsvc stream-things', options := {models_source: 'test/data/aws_models'});
 ----
 is an event stream; use the table form
 
@@ -256,7 +256,7 @@ request_min_compression_size_bytes must be between 0 and 1048576
 query II
 SELECT call_request.url, call_request.body
 FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 https://testsvc.example.com/gated-member-things	{"name":"x"}
@@ -265,7 +265,7 @@ query I
 SELECT count(*) FROM (
     SELECT unnest(map_keys(call_request.headers)) AS h
     FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x'},
-                      options := {models_path: 'test/data/aws_models', dry_run: true,
+                      options := {models_source: 'test/data/aws_models', dry_run: true,
                                   endpoint: 'https://testsvc.example.com'})
 ) WHERE h ILIKE '%gated%';
 ----
@@ -274,21 +274,21 @@ SELECT count(*) FROM (
 # A gated header member passed -> refused before anything is built.
 statement error
 FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedHeader: 'v'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
 
 # A gated querystring member passed -> refused.
 statement error
 FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedQuery: 'v'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 operation GatedMemberThing uses model trait 'in:member:notImplementedTrait' which aws_sdk_call does not implement yet
 
 # A body member whose TARGET SHAPE carries the unimplemented trait -> refused when passed.
 statement error
 FROM aws_sdk_call('testsvc gated-member-thing', inputs := {name: 'x', gatedBody: {"inner": 'v'}},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
 
@@ -297,7 +297,7 @@ operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' 
 query I
 SELECT call_request.body
 FROM aws_sdk_call('testsvc gated-member-thing', inputs := {rules: [{status: 'Enabled'}]},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 {"rules":[{"status":"Enabled"}]}
@@ -305,7 +305,7 @@ FROM aws_sdk_call('testsvc gated-member-thing', inputs := {rules: [{status: 'Ena
 statement error
 FROM aws_sdk_call('testsvc gated-member-thing',
                   inputs := {rules: [{status: 'Enabled'}, {status: 'Enabled', deep: {"inner": 'v'}}]},
-                  options := {models_path: 'test/data/aws_models', dry_run: true});
+                  options := {models_source: 'test/data/aws_models', dry_run: true});
 ----
 operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' which aws_sdk_call does not implement yet
 
@@ -318,7 +318,7 @@ operation GatedMemberThing uses model trait 'in:shape:notImplementedShapeTrait' 
 query I
 SELECT call_request.url
 FROM aws_sdk_call('testsvc host-prefix-thing',
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 https://data-testsvc.example.com/host-prefix-thing
@@ -329,7 +329,7 @@ https://data-testsvc.example.com/host-prefix-thing
 query I
 SELECT call_request.body
 FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 {"name":"x","clientToken":"00000000-0000-4000-8000-000000000000"}
@@ -337,7 +337,7 @@ FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x'},
 query I
 SELECT call_request.body
 FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x', clientToken: 'my-token'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 {"name":"x","clientToken":"my-token"}
@@ -346,7 +346,7 @@ FROM aws_sdk_call('testsvc create-token-thing', inputs := {name: 'x', clientToke
 query I
 SELECT call_request.headers['x-test-meta']
 FROM aws_sdk_call('testsvc json-value-thing', inputs := {meta: 'x1'},
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.example.com'});
 ----
 IngxIg==
@@ -382,7 +382,7 @@ SELECT aws_sdk_parse_response('s3 get-bucket-acl', 200, '{}',
 query I
 SELECT call_request.url
 FROM aws_sdk_call('testsvc get-union-thing',
-                  options := {models_path: 'test/data/aws_models', dry_run: true,
+                  options := {models_source: 'test/data/aws_models', dry_run: true,
                               endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
 ----
 https://testsvc.us-east-1.amazonaws.com/union-thing

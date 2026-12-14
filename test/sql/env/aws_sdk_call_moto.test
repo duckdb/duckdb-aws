@@ -32,7 +32,7 @@ statement ok
 CREATE SECRET moto_secret (TYPE aws, KEY_ID 'testing', SECRET 'testing', REGION 'us-east-1');
 
 statement ok
-SET GLOBAL aws_sdk_models_path='${AWS_SDK_CALL_MODELS_PATH}';
+SET GLOBAL aws_sdk_models_source='${AWS_SDK_CALL_MODELS_PATH}';
 
 #===----------------------------------------------------------------------===#
 # query: sts get-caller-identity

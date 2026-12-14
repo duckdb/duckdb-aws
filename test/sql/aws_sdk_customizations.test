@@ -371,7 +371,7 @@ v 1
 
 # The CURRENT S3 model already types Expires as a plain string (AWS's own fix for the
 # same problem botocore's handler solves), so any value passes through raw. The lenient
-# rule stays for older models (aws_sdk_models_path) where Expires is a timestamp: there
+# rule stays for older models (aws_sdk_models_source) where Expires is a timestamp: there
 # an unparseable value becomes NULL instead of failing the typed conversion.
 query II
 SELECT (r->'output'->>'Expires'), (r->'output'->>'ContentLength') FROM (

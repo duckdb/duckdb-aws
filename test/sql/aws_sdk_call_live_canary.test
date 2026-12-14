@@ -35,7 +35,7 @@ CREATE SECRET canary_secret (
 );
 
 statement ok
-SET GLOBAL aws_sdk_models_path='{AWS_SDK_CALL_MODELS_PATH}';
+SET GLOBAL aws_sdk_models_source='{AWS_SDK_CALL_MODELS_PATH}';
 
 # query protocol: sts get-caller-identity.
 query II

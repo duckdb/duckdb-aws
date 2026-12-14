@@ -1,8 +1,8 @@
 # name: test/sql/aws_sdk_call_invalid_models.test
-# description: broken models_path models fail as INPUT errors, never INTERNAL — offline.
+# description: broken models_source models fail as INPUT errors, never INTERNAL — offline.
 # group: [sql]
 
-#              A models_path model is user input: a dangling shape reference, a malformed
+#              A models_source model is user input: a dangling shape reference, a malformed
 #              requestUri template, a uri label without a member, or a payload that names
 #              no member must produce an Invalid Input error (and leave the instance
 #              usable), never an InternalException that invalidates the database.
@@ -31,7 +31,7 @@ CREATE SECRET fixture_secret (
 # A dangling shape reference (the operation's output names an undefined shape).
 statement error
 FROM aws_sdk_call('badsvc get-undefined-shape-thing',
-                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
 ----
 <REGEX>:Invalid Input Error:.*undefined shape.*
 
@@ -39,7 +39,7 @@ FROM aws_sdk_call('badsvc get-undefined-shape-thing',
 # refuse the dangling reference - otherwise the broken model is discovered after the send.
 statement error
 FROM aws_sdk_call('badsvc get-undefined-shape-thing', output_format := 'variant',
-                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
 ----
 <REGEX>:Invalid Input Error:.*undefined shape.*
 
@@ -48,21 +48,21 @@ FROM aws_sdk_call('badsvc get-undefined-shape-thing', output_format := 'variant'
 # shape reference - naming the shape, the entry and where the model came from.
 statement error
 FROM aws_sdk_call('badordersvc put-ordered-thing',
-                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
 ----
 <REGEX>:Invalid Input Error:.*badordersvc.*service-2\.json.*shape 'OrderedThing' lists 'Ghost' in its xmlOrder.*no member.*
 
 # A malformed requestUri template (an unclosed {label).
 statement error
 FROM aws_sdk_call('badsvc get-bad-uri-thing', inputs := {name: 'x'},
-                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
 ----
 <REGEX>:Invalid Input Error:.*requestUri.*
 
 # A requestUri label with no matching uri member in the input shape.
 statement error
 FROM aws_sdk_call('badsvc get-bad-label-thing',
-                  options := {models_path: 'test/data/aws_models_invalid', dry_run: true});
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
 ----
 <REGEX>:Invalid Input Error:.*no matching uri member.*
 
