@@ -28,6 +28,78 @@ Point `VCPKG_TOOLCHAIN_PATH` at that checkout when building:
 VCPKG_TOOLCHAIN_PATH=~/vcpkg/scripts/buildsystems/vcpkg.cmake GEN=ninja make
 ```
 
+## Credentials and S3 endpoints
+
+The main credential documentation lives on the
+[AWS page of the DuckDB documentation](https://duckdb.org/docs/extensions/aws). The recipes
+below answer recurring questions.
+
+### Reading public buckets
+
+Loading the extension registers a default secret that picks up ambient credentials
+(environment variables, profiles, instance metadata). A public bucket must be read
+*unsigned*: a request signed with credentials that lack access to the bucket is rejected
+with HTTP 403 even though anonymous access would succeed. Create a credential-less secret
+scoped to the bucket:
+
+```sql
+CREATE SECRET pub (TYPE s3, PROVIDER none, SCOPE 's3://my-public-bucket');
+```
+
+or disable the default secret altogether with `SET aws_default_credentials = false;`.
+
+When `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` are set in the environment, one more
+step is needed: httpfs also copies those variables into its global `s3_access_key_id` /
+`s3_secret_access_key` settings at load, and global settings fill in any field the matched
+secret does not provide. Disable that fallback as well:
+
+```sql
+SET enable_global_s3_configuration = false;
+```
+
+### Custom S3 endpoints, including `host:port`
+
+An S3-compatible endpoint on a custom port works directly in the secret — no legacy
+`SET s3_*` settings are needed:
+
+```sql
+CREATE SECRET local_s3 (
+    TYPE s3, KEY_ID 'xxx', SECRET 'yyy', REGION 'us-east-1',
+    ENDPOINT 'localhost:3900', USE_SSL false, URL_STYLE 'path');
+SELECT * FROM read_parquet('s3://bucket/file.parquet');
+```
+
+### Endpoints from the AWS configuration
+
+`PROVIDER credential_chain` secrets of `TYPE s3` resolve a
+[configured endpoint](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html)
+the way the AWS SDKs do, in this order:
+
+1. the `AWS_ENDPOINT_URL_S3` environment variable,
+2. the `AWS_ENDPOINT_URL` environment variable,
+3. `endpoint_url` under the profile's `services` section in `~/.aws/config`,
+4. `endpoint_url` set directly on the profile.
+
+An explicit `ENDPOINT` in the `CREATE SECRET` statement overrides all of these, and
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` / `ignore_configured_endpoint_urls` disable them.
+The profile's `addressing_style` key is not read; use `URL_STYLE 'path'` in the
+`CREATE SECRET` statement when the endpoint needs path-style requests. Secrets created
+with the default `config` provider (plain `CREATE SECRET (TYPE s3, ...)` without
+`PROVIDER credential_chain`) do not read the AWS configuration files at all.
+
+### Migrating from `load_aws_credentials`
+
+The `load_aws_credentials()` table function was removed. Use
+
+```sql
+CREATE SECRET aws_creds (TYPE s3, PROVIDER credential_chain);
+-- or, for a named profile:
+CREATE SECRET aws_creds (TYPE s3, PROVIDER credential_chain, CHAIN 'config', PROFILE 'my_profile');
+```
+
+A profile that exists only in `~/.aws/credentials` (and not in `~/.aws/config`) works:
+both files are read and merged.
+
 ## CloudFormation, Quack, and Redshift setup
 
 The setup command reuses `scripts/redshift/create_cluster.sh`, creates a Quack stack through DuckDB's `cloudformation_create_stack`, discovers both resources' security groups, and allows Quack to reach Redshift's actual database port. It then registers the stack, attaches Quack, installs temporary AWS credentials on the remote server, and queries the TICKIT `category` table through Redshift.
