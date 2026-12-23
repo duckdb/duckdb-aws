@@ -68,6 +68,7 @@ op:endpointoperation
 op:http.method:DELETE
 op:http.method:GET
 op:http.method:HEAD
+op:http.method:PATCH
 op:http.method:POST
 op:http.method:PUT
 op:httpChecksum.requestAlgorithmMember

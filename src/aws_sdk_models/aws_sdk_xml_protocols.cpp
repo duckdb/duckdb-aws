@@ -510,11 +510,6 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
                                        const string &endpoint_url, const string &region, const AwsPayload *payload) {
 	UnsignedRequest request;
 	request.method = operation.http_method;
-	if (request.method == "PATCH") {
-		// Same transport limitation the rest-json serializer refuses loudly.
-		throw NotImplementedException("operation %s uses HTTP PATCH, which aws_sdk_call does not support yet",
-		                              operation.name);
-	}
 
 	auto uri_template = operation.request_uri;
 	string static_query;
@@ -682,7 +677,7 @@ UnsignedRequest BuildAwsRestXmlRequest(const AwsServiceModel &model, const AwsOp
 	// No default Content-Type: botocore's rest-xml serializer adds none (a modelled
 	// ContentType header member provides one when the caller sets it). Request checksums
 	// are added protocol-independently by BuildUnsignedRequest.
-	if (request.has_body && request.method != "POST" && request.method != "PUT") {
+	if (request.has_body && request.method != "POST" && request.method != "PUT" && request.method != "PATCH") {
 		// Same transport + SigV4 constraint the rest-json serializer documents.
 		throw NotImplementedException(
 		    "operation %s sends a request body on HTTP %s, which aws_sdk_call does not support yet", operation.name,
