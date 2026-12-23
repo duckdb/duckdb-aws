@@ -59,6 +59,7 @@ const char *const IMPLEMENTED_TRAITS[] = {
     "op:http.method:DELETE",                       //
     "op:http.method:GET",                          //
     "op:http.method:HEAD",                         //
+    "op:http.method:PATCH",                        //
     "op:http.method:POST",                         //
     "op:http.method:PUT",                          //
     "op:httpChecksum.requestAlgorithmMember",      // caller-chosen checksum algorithm member
