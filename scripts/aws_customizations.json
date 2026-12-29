@@ -16,8 +16,8 @@
   ],
 
   "provenance": {
-    "botocore_version": "1.44.19",
-    "botocore_commit": "a3d4e1c4629f3fd346987e522b6c0da3b0da1dc6",
+    "botocore_version": "1.45.9",
+    "botocore_commit": "7b2daa4cc80f58edabfa95f43034cef9c00279bc",
     "derived_from": "botocore/handlers.py BUILTIN_HANDLERS + botocore/utils.py PRIORITY_ORDERED_SUPPORTED_PROTOCOLS + botocore client-config defaults"
   },
 

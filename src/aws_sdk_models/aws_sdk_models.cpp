@@ -958,7 +958,7 @@ static string LegacyOperationKebab(const string &name) {
 string AwsXformName(const string &name, char separator) {
 	// botocore pre-seeds its _xform_cache with hand-maintained special cases (iSCSI,
 	// PartiQL, OAuth2, WhatsApp, OTel, HITs - botocore/__init__.py); the algorithm below
-	// would split them differently. Mirrored verbatim from botocore 1.44.17, stored in the
+	// would split them differently. Mirrored verbatim from botocore 1.45.9, stored in the
 	// '-' form. A botocore bump that grows the table must be mirrored here.
 	static const unordered_map<string, string> SPECIAL_CASES = {
 	    {"CreateCachediSCSIVolume", "create-cached-iscsi-volume"},
@@ -980,6 +980,7 @@ string AwsXformName(const string &name, char separator) {
 	    {"CreateWhatsAppMessageTemplateFromLibrary", "create-whatsapp-message-template-from-library"},
 	    {"CreateWhatsAppMessageTemplateMedia", "create-whatsapp-message-template-media"},
 	    {"DeleteWhatsAppFlow", "delete-whatsapp-flow"},
+	    {"DeleteWhatsAppUsername", "delete-whatsapp-username"},
 	    {"DeleteWhatsAppMessageMedia", "delete-whatsapp-message-media"},
 	    {"DeleteWhatsAppMessageTemplate", "delete-whatsapp-message-template"},
 	    {"DeprecateWhatsAppFlow", "deprecate-whatsapp-flow"},
@@ -998,6 +999,7 @@ string AwsXformName(const string &name, char separator) {
 	    {"ListWhatsAppFlows", "list-whatsapp-flows"},
 	    {"ListWhatsAppMessageTemplates", "list-whatsapp-message-templates"},
 	    {"ListWhatsAppTemplateLibrary", "list-whatsapp-template-library"},
+	    {"ListWhatsAppUsernameSuggestions", "list-whatsapp-username-suggestions"},
 	    {"PostWhatsAppMessageMedia", "post-whatsapp-message-media"},
 	    {"PublishWhatsAppFlow", "publish-whatsapp-flow"},
 	    {"PutWhatsAppBusinessPublicKey", "put-whatsapp-business-public-key"},
@@ -1012,6 +1014,7 @@ string AwsXformName(const string &name, char separator) {
 	    {"UpdateWhatsAppFlowAssets", "update-whatsapp-flow-assets"},
 	    {"UpdateLinkedWhatsAppBusinessAccountPhoneNumber", "update-linked-whatsapp-business-account-phone-number"},
 	    {"UpdateWhatsAppMessageTemplate", "update-whatsapp-message-template"},
+	    {"UpdateWhatsAppUsername", "update-whatsapp-username"},
 	};
 	auto special = SPECIAL_CASES.find(name);
 	if (special != SPECIAL_CASES.end()) {

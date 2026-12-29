@@ -5,7 +5,7 @@ botocore ships behavior that lives OUTSIDE the service JSON models: 121 entries 
 `_add_parameter_aliases`), registered on client events (`before-parameter-build`,
 `before-call`, `after-call`, `choose-signer`, `docs.*`, ...). The model-driven interpreter
 follows the model, so every one of those handlers is a potential systematic gap. This
-document audits all of them against botocore 1.44.19 (the pinned oracle checkout; the
+document audits all of them against botocore 1.45.9 (the pinned oracle checkout; the
 audit originally ran on 1.44.17 and `handlers.py` is unchanged between the two) and
 records, for each, what it does, whether it affects the wire or the parsed output, and this
 repo's status. The implemented set is DATA: the customization overlay
