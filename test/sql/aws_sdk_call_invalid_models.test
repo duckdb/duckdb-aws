@@ -90,6 +90,15 @@ FROM aws_sdk_call('forgedgzsvc list-things',
 ----
 <REGEX>:Invalid Input Error:.*failed to decompress.*service-2\.json\.gz.*not a valid gzip stream.*
 
+# An operationContextParams JMESPath expression nested 64 keys() deep. The parser (and the
+# step evaluator) recurse per nesting level; without a depth bound a hostile model overflows
+# the stack and kills the whole process. Refused with a clean user-facing error instead.
+statement error
+FROM aws_sdk_call('deepjmessvc list-things',
+                  options := {models_source: 'test/data/aws_models_invalid', dry_run: true});
+----
+<REGEX>:Not implemented Error:.*operationContextParams expression.*nests deeper than aws_sdk_call supports.*
+
 # The instance survived every hostile model above (an InternalException would have
 # poisoned it: every later query fails "database has been invalidated").
 query I

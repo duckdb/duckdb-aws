@@ -1,0 +1,71 @@
+{
+ "version": "2.0",
+ "metadata": {
+  "apiVersion": "2024-01-01",
+  "endpointPrefix": "deepjmessvc",
+  "protocol": "rest-json",
+  "protocols": [
+   "rest-json"
+  ],
+  "serviceFullName": "Hostile model fixture: deeply nested operationContextParams JMESPath",
+  "serviceId": "DeepJmesSvc",
+  "signatureVersion": "v4",
+  "uid": "deepjmessvc-2024-01-01"
+ },
+ "operations": {
+  "ListThings": {
+   "name": "ListThings",
+   "http": {
+    "method": "GET",
+    "requestUri": "/things"
+   },
+   "input": {
+    "shape": "ListThingsRequest"
+   },
+   "output": {
+    "shape": "ListThingsResponse"
+   },
+   "operationContextParams": {
+    "Deep": {
+     "path": "keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(keys(Things))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+    }
+   }
+  }
+ },
+ "shapes": {
+  "ListThingsRequest": {
+   "type": "structure",
+   "members": {
+    "Things": {
+     "shape": "StringMap"
+    }
+   }
+  },
+  "ListThingsResponse": {
+   "type": "structure",
+   "members": {
+    "Names": {
+     "shape": "StringList"
+    }
+   }
+  },
+  "StringMap": {
+   "type": "map",
+   "key": {
+    "shape": "String"
+   },
+   "value": {
+    "shape": "String"
+   }
+  },
+  "StringList": {
+   "type": "list",
+   "member": {
+    "shape": "String"
+   }
+  },
+  "String": {
+   "type": "string"
+  }
+ }
+}
