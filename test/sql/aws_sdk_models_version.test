@@ -15,7 +15,7 @@ query IIII
 SELECT v.botocore_version, v.botocore_commit, v.botocore_date, v.generated_service_count
 FROM (SELECT aws_sdk_models_version() AS v);
 ----
-1.44.19	a3d4e1c4629f3fd346987e522b6c0da3b0da1dc6	2026-12-04	456
+1.45.9	7b2daa4cc80f58edabfa95f43034cef9c00279bc	2026-12-28	458
 
 # The customization overlay bakes its own provenance (aws_baked_customizations.cpp): which
 # botocore handlers.py the rules were derived from. Normally the models' commit; an overlay
@@ -25,7 +25,7 @@ query I
 SELECT v.customizations_source
 FROM (SELECT aws_sdk_models_version() AS v);
 ----
-botocore 1.44.19 @ a3d4e1c4629f (botocore/handlers.py BUILTIN_HANDLERS + botocore/utils.py PRIORITY_ORDERED_SUPPORTED_PROTOCOLS + botocore client-config defaults)
+botocore 1.45.9 @ 7b2daa4cc80f (botocore/handlers.py BUILTIN_HANDLERS + botocore/utils.py PRIORITY_ORDERED_SUPPORTED_PROTOCOLS + botocore client-config defaults)
 
 # service_count is what THIS build compiled in: the full generated set by default, a
 # subset under a restricted AWS_BAKED_SERVICES - never zero, never more than generated.

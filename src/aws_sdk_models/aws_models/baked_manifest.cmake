@@ -92,6 +92,8 @@ set(AWS_ALL_BAKED_SERVICES
     cloudtrail-data
     cloudwatch
     cloudwatchomni
+    coda
+    coda-access
     codeartifact
     codebuild
     codecatalyst
@@ -238,6 +240,7 @@ set(AWS_ALL_BAKED_SERVICES
     kinesisanalytics
     kinesisanalyticsv2
     kinesisvideo
+    kiro-admin
     kms
     lakeformation
     lambda
@@ -255,7 +258,6 @@ set(AWS_ALL_BAKED_SERVICES
     lightsail
     location
     logs
-    lookoutequipment
     m2
     machinelearning
     macie2
@@ -338,7 +340,6 @@ set(AWS_ALL_BAKED_SERVICES
     polly
     pricing
     pricing-plan-manager
-    proton
     qapps
     qbusiness
     qconnect
@@ -421,6 +422,7 @@ set(AWS_ALL_BAKED_SERVICES
     sso
     sso-admin
     sso-oidc
+    startups
     stepfunctions
     storagegateway
     sts
@@ -554,6 +556,8 @@ set(AWS_BAKED_IDENT_cloudtrail CLOUDTRAIL)
 set(AWS_BAKED_IDENT_cloudtrail-data CLOUDTRAIL_DATA)
 set(AWS_BAKED_IDENT_cloudwatch CLOUDWATCH)
 set(AWS_BAKED_IDENT_cloudwatchomni CLOUDWATCHOMNI)
+set(AWS_BAKED_IDENT_coda CODA)
+set(AWS_BAKED_IDENT_coda-access CODA_ACCESS)
 set(AWS_BAKED_IDENT_codeartifact CODEARTIFACT)
 set(AWS_BAKED_IDENT_codebuild CODEBUILD)
 set(AWS_BAKED_IDENT_codecatalyst CODECATALYST)
@@ -700,6 +704,7 @@ set(AWS_BAKED_IDENT_kinesis-video-webrtc-storage KINESIS_VIDEO_WEBRTC_STORAGE)
 set(AWS_BAKED_IDENT_kinesisanalytics KINESISANALYTICS)
 set(AWS_BAKED_IDENT_kinesisanalyticsv2 KINESISANALYTICSV2)
 set(AWS_BAKED_IDENT_kinesisvideo KINESISVIDEO)
+set(AWS_BAKED_IDENT_kiro-admin KIRO_ADMIN)
 set(AWS_BAKED_IDENT_kms KMS)
 set(AWS_BAKED_IDENT_lakeformation LAKEFORMATION)
 set(AWS_BAKED_IDENT_lambda LAMBDA)
@@ -717,7 +722,6 @@ set(AWS_BAKED_IDENT_license-manager-user-subscriptions LICENSE_MANAGER_USER_SUBS
 set(AWS_BAKED_IDENT_lightsail LIGHTSAIL)
 set(AWS_BAKED_IDENT_location LOCATION)
 set(AWS_BAKED_IDENT_logs LOGS)
-set(AWS_BAKED_IDENT_lookoutequipment LOOKOUTEQUIPMENT)
 set(AWS_BAKED_IDENT_m2 M2)
 set(AWS_BAKED_IDENT_machinelearning MACHINELEARNING)
 set(AWS_BAKED_IDENT_macie2 MACIE2)
@@ -800,7 +804,6 @@ set(AWS_BAKED_IDENT_pipes PIPES)
 set(AWS_BAKED_IDENT_polly POLLY)
 set(AWS_BAKED_IDENT_pricing PRICING)
 set(AWS_BAKED_IDENT_pricing-plan-manager PRICING_PLAN_MANAGER)
-set(AWS_BAKED_IDENT_proton PROTON)
 set(AWS_BAKED_IDENT_qapps QAPPS)
 set(AWS_BAKED_IDENT_qbusiness QBUSINESS)
 set(AWS_BAKED_IDENT_qconnect QCONNECT)
@@ -883,6 +886,7 @@ set(AWS_BAKED_IDENT_ssm-sap SSM_SAP)
 set(AWS_BAKED_IDENT_sso SSO)
 set(AWS_BAKED_IDENT_sso-admin SSO_ADMIN)
 set(AWS_BAKED_IDENT_sso-oidc SSO_OIDC)
+set(AWS_BAKED_IDENT_startups STARTUPS)
 set(AWS_BAKED_IDENT_stepfunctions STEPFUNCTIONS)
 set(AWS_BAKED_IDENT_storagegateway STORAGEGATEWAY)
 set(AWS_BAKED_IDENT_sts STS)
