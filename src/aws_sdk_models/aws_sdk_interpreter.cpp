@@ -1104,12 +1104,6 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
                                      const AwsPayload *payload) {
 	UnsignedRequest request;
 	request.method = operation.http_method;
-	if (request.method == "PATCH") {
-		// DuckDB's HTTP transport has no PATCH verb; refuse loudly here rather than signing a
-		// request the transport later rejects (which would look like a retryable network failure).
-		throw NotImplementedException("operation %s uses HTTP PATCH, which aws_sdk_call does not support yet",
-		                              operation.name);
-	}
 
 	// The template's static part may carry literal query parameters ("/path?list-type=2").
 	auto uri_template = operation.request_uri;
@@ -1259,12 +1253,12 @@ UnsignedRequest BuildRestJsonRequest(const AwsServiceModel &model, const AwsOper
 		request.body = FromAws(body.View().WriteCompact());
 		request.has_body = true;
 	} else if (!request.has_body && shape_has_body_members && input_shape->payload.empty() &&
-	           (request.method == "POST" || request.method == "PUT")) {
+	           (request.method == "POST" || request.method == "PUT" || request.method == "PATCH")) {
 		// The operation models a JSON body; an empty one is sent as {}, as the SDK does.
 		request.body = "{}";
 		request.has_body = true;
 	}
-	if (request.has_body && request.method != "POST" && request.method != "PUT") {
+	if (request.has_body && request.method != "POST" && request.method != "PUT" && request.method != "PATCH") {
 		// The transport cannot send a body on GET/DELETE/HEAD, and SigV4 covers the payload hash:
 		// signing a body that never goes on the wire is a guaranteed SignatureDoesNotMatch. Refuse
 		// loudly instead. (botocore does send such bodies, so this is a transport limitation.)

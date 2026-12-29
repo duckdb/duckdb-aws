@@ -118,9 +118,10 @@ bool TryGetRequestType(Aws::Http::HttpMethod method, RequestType &result) {
 	case Aws::Http::HttpMethod::HTTP_OPTIONS:
 		result = RequestType::OPTIONS_REQUEST;
 		return true;
+	case Aws::Http::HttpMethod::HTTP_PATCH:
+		result = RequestType::PATCH_REQUEST;
+		return true;
 	default:
-		// PATCH has no HTTPUtil equivalent. Refuse it rather than silently issuing it as a
-		// POST, which a server would act on with different semantics.
 		return false;
 	}
 }
@@ -286,6 +287,15 @@ public:
 				string content_type = request->GetContentType().c_str();
 				PutRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()), body_buffer.size(),
 				                    content_type);
+				info.try_request = true;
+				response = http_util.Request(info, client);
+				break;
+			}
+			case RequestType::PATCH_REQUEST: {
+				body_buffer = ReadRequestBody(request);
+				string content_type = request->GetContentType().c_str();
+				PatchRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()),
+				                      body_buffer.size(), content_type);
 				info.try_request = true;
 				response = http_util.Request(info, client);
 				break;
@@ -594,7 +604,8 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		// may never send. An empty value keeps curl from adding its own while a modelled or
 		// caller-set Expect header still wins; below the threshold the wire stays untouched.
 		static constexpr idx_t CURL_EXPECT_100_THRESHOLD = 1024 * 1024;
-		if (!has_expect && body.size() >= CURL_EXPECT_100_THRESHOLD && (method == "POST" || method == "PUT")) {
+		if (!has_expect && body.size() >= CURL_EXPECT_100_THRESHOLD &&
+		    (method == "POST" || method == "PUT" || method == "PATCH")) {
 			headers["expect"] = "";
 		}
 
@@ -662,6 +673,10 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			response_body = std::move(info.buffer_out);
 		} else if (method == "PUT") {
 			PutRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
+			info.try_request = true;
+			response = session.Request(info);
+		} else if (method == "PATCH") {
+			PatchRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
 			info.try_request = true;
 			response = session.Request(info);
 		} else if (method == "DELETE") {

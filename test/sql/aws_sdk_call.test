@@ -1050,17 +1050,19 @@ FROM aws_sdk_call('s3tables list-table-buckets', options := {dry_run: true, retr
 ----
 options.retry must be a retry count, a wall-clock budget duration, or a STRUCT
 
-# Unsupported wire features are loud NotImplemented errors at bind time (the trait gate,
-# test/sql/aws_sdk_trait_gate.test), not misleading transport-error rows: PATCH (DuckDB's
-# HTTP layer has no PATCH verb) ...
-statement error
-FROM aws_sdk_call('testsvc patch-thing', inputs := {name: 'x'},
-                  options := {models_source: 'test/data/aws_models', dry_run: true});
+# PATCH operations serialize and sign like the other rest-json verbs: the method reaches
+# the signed request, the uri label expands, and body members travel as JSON.
+query IIII
+SELECT call_status.ok, call_request.method, call_request.url,
+       starts_with(call_request.headers['authorization'], 'AWS4-HMAC-SHA256')
+FROM aws_sdk_call('testsvc patch-thing', inputs := {name: 'x', description: 'patched'},
+                  options := {models_source: 'test/data/aws_models', dry_run: true, region: 'us-east-1',
+                              endpoint: 'https://testsvc.us-east-1.amazonaws.com'});
 ----
-op:http.method:PATCH
+true	PATCH	https://testsvc.us-east-1.amazonaws.com/things/x	true
 
-# ... and a modelled body on a method the transport sends without one (the signature would
-# cover a payload that never goes on the wire).
+# A modelled body on a method the transport sends without one is still a loud bind-time
+# NotImplemented error (the signature would cover a payload that never goes on the wire).
 statement error
 FROM aws_sdk_call('testsvc get-thing-with-body', inputs := {filter: 'x'},
                   options := {models_source: 'test/data/aws_models', dry_run: true});
