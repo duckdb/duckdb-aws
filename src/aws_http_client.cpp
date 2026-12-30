@@ -328,11 +328,8 @@ public:
 				aws_response->SetClientErrorMessage("No response received");
 				return aws_response;
 			}
-			if (response->status == HTTPStatusCode::INVALID) {
-				// No HTTP status came back at all: a connect/DNS/TLS failure, which try_request
-				// returns as a response carrying request_error instead of throwing. Report it as
-				// REQUEST_NOT_MADE with the message, so the SDK sees a retryable network error
-				// rather than an unknown status 0 with no explanation.
+			// The transfer can fail while reading the response body after the HTTP status has arrived.
+			if (response->HasRequestError() || response->status == HTTPStatusCode::INVALID) {
 				aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
 				aws_response->SetClientErrorType(Aws::Client::CoreErrors::NETWORK_CONNECTION);
 				aws_response->SetClientErrorMessage(response->GetError().c_str());
@@ -351,7 +348,8 @@ public:
 			}
 		} catch (std::exception &ex) {
 			aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
-			aws_response->SetClientErrorType(Aws::Client::CoreErrors::NETWORK_CONNECTION);
+			// Keep setup and processing failures terminal to prevent the SDK from repeating the request.
+			aws_response->SetClientErrorType(Aws::Client::CoreErrors::UNKNOWN);
 			aws_response->SetClientErrorMessage(ex.what());
 		}
 		return aws_response;
