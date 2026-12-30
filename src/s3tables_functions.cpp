@@ -253,8 +253,7 @@ void ListRegionTableBuckets(const S3TablesCaller &caller, const AwsSdkOp &op, co
 struct ListRegionTask : public BaseExecutorTask {
 	ListRegionTask(TaskExecutor &executor, S3TablesCaller caller_p, const AwsSdkOp &op_p, string region_p,
 	               vector<TableBucketRow> &slot_p)
-	    : BaseExecutorTask(executor), caller(std::move(caller_p)), op(op_p), region(std::move(region_p)),
-	      slot(slot_p) {
+	    : BaseExecutorTask(executor), caller(std::move(caller_p)), op(op_p), region(std::move(region_p)), slot(slot_p) {
 		// Cancellation checks belong to the query thread; a scheduler task must not call back
 		// into the ClientContext.
 		caller.options.interrupt_check = nullptr;
@@ -1149,7 +1148,8 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 				} else {
 					// The seal is an optimisation, not a correctness requirement: without it the
 					// cascade still empties the bucket, it just races a concurrent writer.
-					warning = "could not seal the table bucket (" + outcome.status.error_code + "): emptying it unsealed";
+					warning =
+					    "could not seal the table bucket (" + outcome.status.error_code + "): emptying it unsealed";
 				}
 			}
 		}
