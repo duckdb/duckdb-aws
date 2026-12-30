@@ -247,25 +247,14 @@ public:
 
 			unique_ptr<HTTPClient> client;
 			unique_ptr<HTTPResponse> response;
-			string body_buffer;   // request body storage, kept alive across the call
-			string response_body; // collected once, then written to the SDK response below
+			string body_buffer; // request body storage, kept alive across the call
 
 			// Going through HTTPUtil::Request (rather than calling client->Get/Post/... directly)
 			// applies the error policy, retry backoff and LogRequest, and it
 			// initializes the client for us, including the null-transport check.
 			switch (request_type) {
 			case RequestType::GET_REQUEST: {
-				GetRequestInfo info(
-				    url, headers, *params,
-				    [&](const HTTPResponse &) {
-					    // Reset per attempt: a retry replays the content handler from the start.
-					    response_body.clear();
-					    return true;
-				    },
-				    [&](const_data_ptr_t data, idx_t len) {
-					    response_body.append(const_char_ptr_cast(data), len);
-					    return true;
-				    });
+				GetRequestInfo info(url, headers, *params, nullptr, nullptr);
 				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
@@ -276,9 +265,6 @@ public:
 				                     body_buffer.size());
 				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
-				// POST is the one method that buffers into buffer_out; the transports fill both
-				// this and response->body, so take exactly one of them.
-				response_body = std::move(info.buffer_out);
 				break;
 			}
 			case RequestType::PUT_REQUEST: {
@@ -340,11 +326,9 @@ public:
 			for (const auto &header : response->headers) {
 				aws_response->AddHeader(header.first.c_str(), header.second.c_str());
 			}
-			if (response_body.empty()) {
-				response_body = std::move(response->body);
-			}
-			if (!response_body.empty()) {
-				aws_response->GetResponseBody().write(response_body.data(), NumericCast<int64_t>(response_body.size()));
+			if (!response->body.empty()) {
+				aws_response->GetResponseBody().write(response->body.data(),
+				                                      NumericCast<int64_t>(response->body.size()));
 			}
 		} catch (std::exception &ex) {
 			aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
@@ -613,8 +597,8 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 
 		if (method == "GET") {
 			// The response callback runs before any body bytes, so status and headers survive
-			// an early stop of the transfer (the client reports an aborted receive as an
-			// error, not as this response).
+			// an early stop of the transfer (a stopped delivery is reported on the response,
+			// not as an error).
 			bool body_overflow = false;
 			int32_t seen_status = 0;
 			GetRequestInfo info(
@@ -630,32 +614,25 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 					    seen_headers[header.first] =
 					        StringUtil::Join(server_response.headers.GetHeaderValues(header.first), ", ");
 				    }
-				    return true;
+				    return HTTPResponseAction::CONTINUE;
 			    },
 			    [&](const_data_ptr_t data, idx_t len) {
 				    if (max_response_bytes > 0 && response_body.size() + len > max_response_bytes) {
 					    // Over the caller's bound: stop the transfer instead of buffering
 					    // the rest of an arbitrarily large body.
 					    body_overflow = true;
-					    return false;
+					    return HTTPResponseAction::STOP;
 				    }
 				    if (response_body.size() + len > response_body.capacity()) {
 					    AwsBodyStats::Copy("response.receive_regrow", response_body.size());
 				    }
 				    response_body.append(const_char_ptr_cast(data), len);
-				    return true;
+				    return HTTPResponseAction::CONTINUE;
 			    });
 			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-			try {
-				response = session.Request(info);
-			} catch (std::exception &) {
-				// A deliberately stopped transfer may surface as a client error; it is not one.
-				if (!body_overflow) {
-					throw;
-				}
-				response.reset();
-			}
+			response = session.Request(info);
 			if (body_overflow) {
+				D_ASSERT(!response || response->stopped_by_callback);
 				result.request_made = true;
 				result.body_overflow = true;
 				result.status = seen_status;
@@ -667,7 +644,6 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			PostRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size());
 			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
-			response_body = std::move(info.buffer_out);
 		} else if (method == "PUT") {
 			PutRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
 			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
