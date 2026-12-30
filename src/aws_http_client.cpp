@@ -241,9 +241,8 @@ public:
 				if (lower == "host" || lower == "content-length") {
 					continue;
 				}
-				// Assign rather than Insert(): HTTPHeaders pre-seeds DuckDB's User-Agent and
-				// Insert() does not overwrite, which would drop the SDK's own user-agent.
-				headers[header.first.c_str()] = header.second.c_str();
+				// The SDK's User-Agent takes precedence over DuckDB's default.
+				headers.Set(header.first.c_str(), header.second.c_str());
 			}
 
 			unique_ptr<HTTPClient> client;
