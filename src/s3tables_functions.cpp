@@ -1,11 +1,14 @@
 #include "s3tables_functions.hpp"
 #include "aws_client.hpp"
 #include "aws_http_client.hpp"
+#include "aws_sdk_call.hpp"
 #include "utils/utils.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function_input.hpp"
@@ -120,6 +123,95 @@ template <class OUTCOME>
 [[noreturn]] void ThrowAwsError(const char *call, const OUTCOME &outcome) {
 	const auto &err = outcome.GetError();
 	throw IOException("S3 Tables %s failed: %s - %s", call, FromAws(err.GetExceptionName()), FromAws(err.GetMessage()));
+}
+
+//! The same error, from the interpreter's call status (status.error_code is the AWS exception
+//! name the SDK's GetExceptionName() reported, e.g. NotFoundException).
+[[noreturn]] void ThrowAwsError(const char *call, const AwsCallStatus &status) {
+	throw IOException("S3 Tables %s failed: %s - %s", call, status.error_code, status.error_message);
+}
+
+//! One resolved AWS identity, able to run any s3tables operation through the in-process
+//! interpreter (AwsSdkCall::Execute) — what the aws-sdk-cpp S3TablesClient used to be here.
+//! The region is per call and always explicit (the ARN's, or the function's argument), never
+//! the secret's, exactly as the SDK client configuration was built.
+struct S3TablesCaller {
+	DatabaseInstance &db;
+	AwsCredentialsSource credentials;
+	AwsCallOptions options;
+
+	AwsCallResult Call(const AwsSdkOp &op, const Value &inputs, const string &region) const {
+		return AwsSdkCall::Execute(db, op, inputs, options, credentials, region);
+	}
+
+	//! Call, and surface a failure as the uniform exception.
+	AwsCallResult CallChecked(const char *call, const AwsSdkOp &op, const Value &inputs, const string &region) const {
+		auto result = Call(op, inputs, region);
+		if (!result.status.ok) {
+			ThrowAwsError(call, result.status);
+		}
+		return result;
+	}
+};
+
+//! Credentials for an S3 Tables call, resolved exactly as ResolveProvider above (and so as the
+//! cloudformation_* functions and ATTACH of an s3tables ARN): FindAwsSecret's rules, wrapped as
+//! the interpreter's credentials source. Interrupting works like every SQL aws_sdk_call entry:
+//! a cancelled query stops sends and backoff waits.
+S3TablesCaller MakeCaller(ClientContext &context, const string &secret_name) {
+	string secret_region; // unused: every call site passes the ARN's (or the argument's) region
+	S3TablesCaller caller {DatabaseInstance::GetDatabase(context),
+	                       ResolveAwsCredentialsSource(context, secret_name, "S3Tables", secret_region),
+	                       AwsCallOptions()};
+	AwsInstallInterruptCheck(caller.options, context);
+	return caller;
+}
+
+//! A struct member by name; NULL when the struct is NULL or has no such member. The interpreter
+//! types every page by the operation's output shape, so absent response members arrive as NULL
+//! children.
+Value StructField(const Value &value, const string &name) {
+	if (value.IsNull()) {
+		return Value();
+	}
+	auto &type = value.type();
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		if (StructType::GetChildName(type, i).GetIdentifierName() == name) {
+			return StructValue::GetChildren(value)[i];
+		}
+	}
+	return Value();
+}
+
+//! A string member; "" when NULL/absent, which is also what the SDK's accessors returned for a
+//! member the response did not carry.
+string FieldString(const Value &value, const string &name) {
+	auto field = StructField(value, name);
+	return field.IsNull() ? string() : StringValue::Get(field);
+}
+
+//! Timestamps arrive as TIMESTAMP_TZ values; the SDK path printed them as ISO 8601 GMT with
+//! second precision ("2024-12-04T10:20:30Z"), so keep exactly that format.
+string IsoTime(const Value &ts) {
+	if (ts.IsNull()) {
+		return string();
+	}
+	auto micros = ts.DefaultCastAs(LogicalType::TIMESTAMP_TZ).GetValue<timestamp_tz_t>().value;
+	auto seconds = micros / Interval::MICROS_PER_SEC;
+	if (micros < 0 && micros % Interval::MICROS_PER_SEC != 0) {
+		seconds--; // truncate toward the past, like the SDK's DateTime
+	}
+	auto text = Timestamp::ToString(timestamp_t(seconds * Interval::MICROS_PER_SEC));
+	return StringUtil::Replace(text, " ", "T") + "Z";
+}
+
+string FieldTime(const Value &value, const string &name) {
+	return IsoTime(StructField(value, name));
+}
+
+//! The one-member input most of these operations take.
+Value ArnInput(const string &bucket_arn) {
+	return Value::STRUCT({{"tableBucketARN", Value(bucket_arn)}});
 }
 
 //! Read the optional `secret` named parameter shared by every function here.
@@ -840,21 +932,16 @@ void MetadataLocationFun(ClientContext &context, TableFunctionInput &data_p, Dat
 	if (state.done) {
 		return;
 	}
-	auto provider = ResolveProvider(context, data.secret_name);
-	auto client = MakeClient(provider, data.arn.region);
-	Aws::S3Tables::Model::GetTableMetadataLocationRequest req;
-	req.SetTableBucketARN(data.arn.raw.c_str());
-	req.SetNamespace(data.namespace_name.c_str());
-	req.SetName(data.name.c_str());
-	auto outcome = client.GetTableMetadataLocation(req);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("GetTableMetadataLocation", outcome);
-	}
-	const auto &res = outcome.GetResult();
-	auto metadata_location = FromAws(res.GetMetadataLocation());
+	auto caller = MakeCaller(context, data.secret_name);
+	auto op = AwsSdkCall::Resolve(context, "s3tables get-table-metadata-location");
+	auto inputs = Value::STRUCT({{"tableBucketARN", Value(data.arn.raw)},
+	                             {"namespace", Value(data.namespace_name)},
+	                             {"name", Value(data.name)}});
+	auto result = caller.CallChecked("GetTableMetadataLocation", op, inputs, data.arn.region);
+	auto metadata_location = FieldString(result.output, "metadataLocation");
 	output.data[0].Append(metadata_location.empty() ? Value() : Value(metadata_location));
-	output.data[1].Append(Value(FromAws(res.GetWarehouseLocation())));
-	output.data[2].Append(Value(FromAws(res.GetVersionToken())));
+	output.data[1].Append(Value(FieldString(result.output, "warehouseLocation")));
+	output.data[2].Append(Value(FieldString(result.output, "versionToken")));
 	output.CheckCardinality(1);
 	state.done = true;
 }
