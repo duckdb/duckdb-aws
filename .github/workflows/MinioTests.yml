@@ -172,12 +172,14 @@ jobs:
       - name: Run mitmproxy with username and password
         shell: bash
         run: |
+          # pkill only sends the signal: the old proxy keeps accepting connections while
+          # it shuts down, so a port check right after it can pass against the old process
+          # and the test then hits the gap before the new one listens ("Could not connect
+          # to server"). Wait for the old proxy to be gone before starting the new one.
           pkill -f "mitmdump" || true
+          while pgrep -f "mitmdump" > /dev/null; do sleep 0.2; done
           source .venv/bin/activate
           mitmdump --mode regular@8080 --proxyauth admin:password --flow-detail 2 > mitmproxy.log 2>&1 &
-          # pkill above leaves the port free for a moment; the restarted proxy needs a
-          # second or two before it accepts connections, otherwise the first request
-          # fails with "Could not connect to server".
           scripts/wait_for_port.sh 8080
 
       - name: Run proxy tests with auth
