@@ -840,7 +840,10 @@ void SetBuiltin(Scope &scope, const string &param_name, const string &builtin, c
 //! NotImplementedException - an endpoint parameter must never be silently left unset (that
 //! is what the trait gate refused this trait for). Semantics follow the spec: projections
 //! drop null results, and a flatten ends the projection on its left (`a[*].b[]` flattens
-//! the projected list as a whole).
+//! the projected list as a whole). Both the parser and the evaluator recurse per nesting
+//! level, and the expression is user input (a models_source model), so each threads a
+//! depth counter and refuses past a bound - deep nesting must fail closed, never
+//! overflow the stack.
 class JmesPathLite {
 public:
 	explicit JmesPathLite(const string &expression_p) : expression(expression_p) {
@@ -849,12 +852,12 @@ public:
 	//! The value, or null (an unset JsonValue with present = false).
 	JsonValue Evaluate(JsonView input, bool &present) {
 		pos = 0;
-		auto node = ParseExpression();
+		auto node = ParseExpression(0);
 		SkipSpace();
 		if (pos != expression.size()) {
 			Unsupported();
 		}
-		return Eval(*node, input, present);
+		return Eval(*node, input, present, 0);
 	}
 
 private:
@@ -871,10 +874,29 @@ private:
 		vector<Step> steps;
 	};
 
+	//! Real operationContextParams expressions nest a handful of levels (the deepest in the
+	//! baked corpus is 2: a keys() or multiselect inside a projection), so these bounds only
+	//! ever refuse hostile or broken models. The evaluator bound is separate and larger:
+	//! EvalSteps/ProjectOver recurse once per projection or flatten STEP, which the parse
+	//! nesting bound does not limit.
+	static constexpr idx_t MAX_PARSE_DEPTH = 32;
+	static constexpr idx_t MAX_EVAL_DEPTH = 128;
+
 	[[noreturn]] void Unsupported() const {
 		throw NotImplementedException("operationContextParams expression '%s' uses JMESPath syntax aws_sdk_call does "
 		                              "not implement yet (supported: a.b, a[*].b, a[], a.[b, c], keys(a))",
 		                              expression);
+	}
+
+	[[noreturn]] void TooDeep() const {
+		// An expression this deep is long by construction - truncate it, or the error
+		// itself carries megabytes of hostile input.
+		auto head = expression.substr(0, 64);
+		if (expression.size() > 64) {
+			head += "...";
+		}
+		throw NotImplementedException("operationContextParams expression '%s' nests deeper than aws_sdk_call supports",
+		                              head);
 	}
 
 	void SkipSpace() {
@@ -906,12 +928,15 @@ private:
 		return expression.substr(start, pos - start);
 	}
 
-	unique_ptr<Node> ParseExpression() {
+	unique_ptr<Node> ParseExpression(idx_t depth) {
+		if (depth > MAX_PARSE_DEPTH) {
+			TooDeep();
+		}
 		auto node = make_uniq<Node>();
 		SkipSpace();
 		if (expression.compare(pos, 5, "keys(") == 0) {
 			pos += 5;
-			node->keys_arg = ParseExpression();
+			node->keys_arg = ParseExpression(depth + 1);
 			if (!Accept(")")) {
 				Unsupported();
 			}
@@ -927,7 +952,7 @@ private:
 				if (Accept("[")) {
 					Step multi {StepKind::MULTISELECT, string(), {}};
 					do {
-						multi.items.push_back(ParseExpression());
+						multi.items.push_back(ParseExpression(depth + 1));
 					} while (Accept(","));
 					if (!Accept("]")) {
 						Unsupported();
@@ -942,10 +967,13 @@ private:
 		}
 	}
 
-	JsonValue Eval(const Node &node, JsonView input, bool &present) {
+	JsonValue Eval(const Node &node, JsonView input, bool &present, idx_t depth) {
+		if (depth > MAX_EVAL_DEPTH) {
+			TooDeep();
+		}
 		if (node.keys_arg) {
 			bool arg_present = false;
-			auto arg = Eval(*node.keys_arg, input, arg_present);
+			auto arg = Eval(*node.keys_arg, input, arg_present, depth + 1);
 			if (!arg_present || !arg.View().IsObject()) {
 				// jmespath raises invalid-type for keys() of a non-object; botocore surfaces it.
 				throw InvalidInputException("operationContextParams expression '%s': keys() needs an object",
@@ -959,17 +987,20 @@ private:
 			present = true;
 			return JsonValue().AsArray(keys);
 		}
-		return EvalSteps(node.steps, 0, node.steps.size(), input.Materialize(), true, present);
+		return EvalSteps(node.steps, 0, node.steps.size(), input.Materialize(), true, present, depth + 1);
 	}
 
 	//! steps[begin, end) applied to `value`; `value_present` false means null.
 	JsonValue EvalSteps(const vector<Step> &steps, idx_t begin, idx_t end, JsonValue value, bool value_present,
-	                    bool &present) {
+	                    bool &present, idx_t depth) {
+		if (depth > MAX_EVAL_DEPTH) {
+			TooDeep();
+		}
 		// A flatten ends every projection to its left: evaluate the left part whole first.
 		for (idx_t k = begin; k < end; k++) {
 			if (steps[k].kind == StepKind::FLATTEN) {
 				bool left_present = false;
-				auto left = EvalSteps(steps, begin, k, std::move(value), value_present, left_present);
+				auto left = EvalSteps(steps, begin, k, std::move(value), value_present, left_present, depth + 1);
 				if (!left_present || !left.View().IsListType()) {
 					present = false;
 					return JsonValue();
@@ -986,7 +1017,7 @@ private:
 						flat.push_back(outer[i].Materialize());
 					}
 				}
-				return ProjectOver(steps, k + 1, end, flat, present);
+				return ProjectOver(steps, k + 1, end, flat, present, depth + 1);
 			}
 		}
 		for (idx_t k = begin; k < end; k++) {
@@ -1015,14 +1046,14 @@ private:
 				for (size_t i = 0; i < list.GetLength(); i++) {
 					elements.push_back(list[i].Materialize());
 				}
-				return ProjectOver(steps, k + 1, end, elements, present);
+				return ProjectOver(steps, k + 1, end, elements, present, depth + 1);
 			}
 			case StepKind::MULTISELECT: {
 				// Multiselect keeps nulls (only projections drop them).
 				aws_json::Array<JsonValue> items(step.items.size());
 				for (idx_t i = 0; i < step.items.size(); i++) {
 					bool item_present = false;
-					auto item = Eval(*step.items[i], value.View(), item_present);
+					auto item = Eval(*step.items[i], value.View(), item_present, depth + 1);
 					items[i] = item_present ? std::move(item) : JsonValue().AsNull();
 				}
 				value = JsonValue().AsArray(items);
@@ -1036,12 +1067,12 @@ private:
 		return present ? std::move(value) : JsonValue();
 	}
 
-	JsonValue ProjectOver(const vector<Step> &steps, idx_t begin, idx_t end, vector<JsonValue> &elements,
-	                      bool &present) {
+	JsonValue ProjectOver(const vector<Step> &steps, idx_t begin, idx_t end, vector<JsonValue> &elements, bool &present,
+	                      idx_t depth) {
 		vector<JsonValue> kept;
 		for (auto &element : elements) {
 			bool element_present = false;
-			auto result = EvalSteps(steps, begin, end, std::move(element), true, element_present);
+			auto result = EvalSteps(steps, begin, end, std::move(element), true, element_present, depth + 1);
 			if (element_present) {
 				kept.push_back(std::move(result));
 			}

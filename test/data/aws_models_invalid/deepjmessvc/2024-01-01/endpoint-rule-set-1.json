@@ -1,0 +1,20 @@
+{
+ "version": "1.0",
+ "parameters": {
+  "Deep": {
+   "type": "StringArray",
+   "documentation": "bound through operationContextParams"
+  }
+ },
+ "rules": [
+  {
+   "type": "endpoint",
+   "conditions": [],
+   "endpoint": {
+    "url": "https://deepjmessvc.example.com",
+    "properties": {},
+    "headers": {}
+   }
+  }
+ ]
+}
