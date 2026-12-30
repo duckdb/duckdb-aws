@@ -12,7 +12,9 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/os_util.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -811,9 +813,12 @@ void CreateAwsSecretFunctions::Register(ExtensionLoader &loader) {
 		loader.RegisterFunction(cred_chain_function);
 
 		if (type != "rds") {
-			// requests matched by a secret without credentials are sent unsigned, which overrides the default secret
+			// requests matched by a secret without credentials are sent unsigned, which overrides the default secret.
+			// httpfs is taking over this provider for the types it serves; registering with IGNORE_ON_CONFLICT lets
+			// the two extensions load in either order, with the httpfs registration winning whenever it is present
 			CreateSecretFunction none_function = {type, "none", CreateAWSSecretFromNone};
-			loader.RegisterFunction(none_function);
+			auto &secret_manager = *DBConfig::GetConfig(loader.GetDatabaseInstance()).secret_manager;
+			secret_manager.RegisterSecretFunction(none_function, OnCreateConflict::IGNORE_ON_CONFLICT);
 		}
 	}
 }
