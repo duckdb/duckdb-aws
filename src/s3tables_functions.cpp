@@ -1,5 +1,4 @@
 #include "s3tables_functions.hpp"
-#include "aws_client.hpp"
 #include "aws_http_client.hpp"
 #include "aws_sdk_call.hpp"
 #include "utils/utils.hpp"
@@ -16,38 +15,11 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 
-#include <aws/core/utils/DateTime.h>
-#include <aws/s3tables/S3TablesClient.h>
-#include <aws/s3tables/model/CreateTableBucketRequest.h>
-#include <aws/s3tables/model/DeleteNamespaceRequest.h>
-#include <aws/s3tables/model/DeleteTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/DeleteTableBucketRequest.h>
-#include <aws/s3tables/model/DeleteTableRequest.h>
-#include <aws/s3tables/model/GetTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/GetTableBucketRequest.h>
-#include <aws/s3tables/model/GetTableMetadataLocationRequest.h>
-#include <aws/s3tables/model/ListNamespacesRequest.h>
-#include <aws/s3tables/model/ListTableBucketsRequest.h>
-#include <aws/s3tables/model/ListTablesRequest.h>
-#include <aws/s3tables/model/ListTagsForResourceRequest.h>
-#include <aws/s3tables/model/PutTableBucketPolicyRequest.h>
-#include <aws/s3tables/model/TableBucketType.h>
-#include <aws/s3tables/model/TagResourceRequest.h>
-#include <aws/s3tables/model/TableType.h>
+#include <map>
 
 namespace duckdb {
 
 namespace {
-
-//! See the identically-named helper in cloudformation_functions.cpp: copying by range is exact
-//! whether or not the SDK was built with USE_AWS_MEMORY_MANAGEMENT.
-string FromAws(const Aws::String &s) {
-	return {s.data(), s.size()};
-}
-
-string IsoTime(const Aws::Utils::DateTime &dt) {
-	return FromAws(dt.ToGmtString(Aws::Utils::DateFormat::ISO_8601));
-}
 
 //===--------------------------------------------------------------------===//
 // Shared plumbing
@@ -101,32 +73,9 @@ TableBucketArn ParseTableBucketArn(const string &arn, const string &fn_name) {
 	return result;
 }
 
-//! Credentials for an S3 Tables call, resolved exactly as the cloudformation_* functions and ATTACH
-//! of an s3tables ARN do, so browsing and attaching never disagree: a named `secret` must resolve;
-//! unnamed, the explicit AWS secret whose scope matches, else the default credential-chain secret.
-//! FindAwsSecret throws when it finds nothing.
-std::shared_ptr<Aws::Auth::AWSCredentialsProvider> ResolveProvider(ClientContext &context, const string &secret_name) {
-	auto entry = FindAwsSecret(context, secret_name);
-	return CredentialsProviderFromSecret(entry->secret->Cast<KeyValueSecret>(), "S3Tables");
-}
-
-Aws::S3Tables::S3TablesClient MakeClient(const std::shared_ptr<Aws::Auth::AWSCredentialsProvider> &provider,
-                                         const string &region) {
-	auto cfg = BuildClientConfigWithCa();
-	cfg.region = region.c_str();
-	return Aws::S3Tables::S3TablesClient(provider, cfg);
-}
-
-//! Uniform "the AWS call failed" error. The exception name is kept because it is what distinguishes
+//! Uniform "the AWS call failed" error, from the interpreter's call status. The AWS exception
+//! name (status.error_code, e.g. NotFoundException) is kept because it is what distinguishes
 //! the cases callers act on (NotFoundException vs AccessDeniedException vs ConflictException).
-template <class OUTCOME>
-[[noreturn]] void ThrowAwsError(const char *call, const OUTCOME &outcome) {
-	const auto &err = outcome.GetError();
-	throw IOException("S3 Tables %s failed: %s - %s", call, FromAws(err.GetExceptionName()), FromAws(err.GetMessage()));
-}
-
-//! The same error, from the interpreter's call status (status.error_code is the AWS exception
-//! name the SDK's GetExceptionName() reported, e.g. NotFoundException).
 [[noreturn]] void ThrowAwsError(const char *call, const AwsCallStatus &status) {
 	throw IOException("S3 Tables %s failed: %s - %s", call, status.error_code, status.error_message);
 }
@@ -154,10 +103,12 @@ struct S3TablesCaller {
 	}
 };
 
-//! Credentials for an S3 Tables call, resolved exactly as ResolveProvider above (and so as the
-//! cloudformation_* functions and ATTACH of an s3tables ARN): FindAwsSecret's rules, wrapped as
-//! the interpreter's credentials source. Interrupting works like every SQL aws_sdk_call entry:
-//! a cancelled query stops sends and backoff waits.
+//! Credentials for an S3 Tables call, resolved exactly as the cloudformation_* functions and ATTACH
+//! of an s3tables ARN do, so browsing and attaching never disagree: a named `secret` must resolve;
+//! unnamed, the explicit AWS secret whose scope matches, else the default credential-chain secret
+//! (FindAwsSecret's rules, which throw when nothing is found), wrapped as the interpreter's
+//! credentials source. Interrupting works like every SQL aws_sdk_call entry: a cancelled query
+//! stops sends and backoff waits.
 S3TablesCaller MakeCaller(ClientContext &context, const string &secret_name) {
 	string secret_region; // unused: every call site passes the ARN's (or the argument's) region
 	S3TablesCaller caller {DatabaseInstance::GetDatabase(context),
@@ -775,25 +726,29 @@ void CreateBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 		return;
 	}
 
-	auto provider = ResolveProvider(context, data.secret_name);
-	auto client = MakeClient(provider, data.region);
-	Aws::S3Tables::Model::CreateTableBucketRequest req;
-	req.SetName(data.name.c_str());
+	auto caller = MakeCaller(context, data.secret_name);
 	// Provenance, so a bucket can say what made it long after this instance is gone — the
 	// external-resource manager's own view of "managed" is in-memory and dies with the process.
-	// Caller-supplied tags win, so a recipe can stamp its own resource-type tag.
-	Aws::Map<Aws::String, Aws::String> tags;
+	// Caller-supplied tags win, so a recipe can stamp its own resource-type tag; the sorted map
+	// keeps the serialized tag order the SDK's Aws::Map produced.
+	std::map<string, string> tags;
 	tags["created-by"] = "duckdb";
 	tags["duckdb-version"] = DuckDB::LibraryVersion();
 	for (auto &tag : data.tags) {
-		tags[tag.first.c_str()] = tag.second.c_str();
+		tags[tag.first] = tag.second;
 	}
-	req.SetTags(tags);
-	auto outcome = client.CreateTableBucket(req);
-	if (!outcome.IsSuccess()) {
-		ThrowAwsError("CreateTableBucket", outcome);
+	vector<Value> tag_keys;
+	vector<Value> tag_values;
+	for (auto &tag : tags) {
+		tag_keys.emplace_back(tag.first);
+		tag_values.emplace_back(tag.second);
 	}
-	arn = FromAws(outcome.GetResult().GetArn());
+	auto inputs = Value::STRUCT(
+	    {{"name", Value(data.name)},
+	     {"tags", Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(tag_keys), std::move(tag_values))}});
+	auto op = AwsSdkCall::Resolve(context, "s3tables create-table-bucket");
+	auto result = caller.CallChecked("CreateTableBucket", op, inputs, data.region);
+	arn = FieldString(result.output, "arn");
 
 	output.data[0].Append(HandleForArn(arn));
 	output.data[1].Append(Value(arn));
@@ -1050,18 +1005,23 @@ string SealPolicy(const TableBucketArn &arn) {
 
 //! True when the bucket has no resource policy (so ours can be installed without clobbering one).
 //! A NotFoundException is the "no policy" answer, not an error.
-bool HasBucketPolicy(Aws::S3Tables::S3TablesClient &client, const string &bucket_arn) {
-	Aws::S3Tables::Model::GetTableBucketPolicyRequest req;
-	req.SetTableBucketARN(bucket_arn.c_str());
-	auto outcome = client.GetTableBucketPolicy(req);
-	if (outcome.IsSuccess()) {
+bool HasBucketPolicy(ClientContext &context, const S3TablesCaller &caller, const TableBucketArn &arn) {
+	auto op = AwsSdkCall::Resolve(context, "s3tables get-table-bucket-policy");
+	auto result = caller.Call(op, ArnInput(arn.raw), arn.region);
+	if (result.status.ok) {
 		return true;
 	}
-	auto name = FromAws(outcome.GetError().GetExceptionName());
-	if (StringUtil::Contains(name, "NotFound")) {
+	if (StringUtil::Contains(result.status.error_code, "NotFound")) {
 		return false;
 	}
-	ThrowAwsError("GetTableBucketPolicy", outcome);
+	ThrowAwsError("GetTableBucketPolicy", result.status);
+}
+
+//! Best-effort removal of the teardown seal on the delete's error paths; like the SDK path, the
+//! outcome is deliberately ignored — the original error is the one to surface.
+void Unseal(ClientContext &context, const S3TablesCaller &caller, const TableBucketArn &arn) {
+	auto op = AwsSdkCall::Resolve(context, "s3tables delete-table-bucket-policy");
+	caller.Call(op, ArnInput(arn.raw), arn.region);
 }
 
 struct DeleteBucketBindData : public TableFunctionData {
@@ -1114,31 +1074,24 @@ unique_ptr<FunctionData> DeleteBucketBind(ClientContext &, TableFunctionBindInpu
 
 //! Steps 1-2: seal, then delete every table and namespace. Returns via the out-params so the caller
 //! can report partial progress on the error path.
-void EmptyTableBucket(ClientContext &context, const S3TablesCaller &caller, Aws::S3Tables::S3TablesClient &client,
-                      const TableBucketArn &arn, idx_t &deleted_tables, idx_t &deleted_namespaces) {
+void EmptyTableBucket(ClientContext &context, const S3TablesCaller &caller, const TableBucketArn &arn,
+                      idx_t &deleted_tables, idx_t &deleted_namespaces) {
+	auto delete_table_op = AwsSdkCall::Resolve(context, "s3tables delete-table");
+	auto delete_namespace_op = AwsSdkCall::Resolve(context, "s3tables delete-namespace");
 	vector<NamespaceRow> namespaces;
 	ListAllNamespaces(context, caller, arn, namespaces);
 	for (auto &ns : namespaces) {
 		vector<TableRow> tables;
 		ListNamespaceTables(context, caller, arn, ns.namespace_name, tables);
 		for (auto &table : tables) {
-			Aws::S3Tables::Model::DeleteTableRequest req;
-			req.SetTableBucketARN(arn.raw.c_str());
-			req.SetNamespace(ns.namespace_name.c_str());
-			req.SetName(table.name.c_str());
-			auto outcome = client.DeleteTable(req);
-			if (!outcome.IsSuccess()) {
-				ThrowAwsError("DeleteTable", outcome);
-			}
+			auto inputs = Value::STRUCT({{"tableBucketARN", Value(arn.raw)},
+			                             {"namespace", Value(ns.namespace_name)},
+			                             {"name", Value(table.name)}});
+			caller.CallChecked("DeleteTable", delete_table_op, inputs, arn.region);
 			deleted_tables++;
 		}
-		Aws::S3Tables::Model::DeleteNamespaceRequest req;
-		req.SetTableBucketARN(arn.raw.c_str());
-		req.SetNamespace(ns.namespace_name.c_str());
-		auto outcome = client.DeleteNamespace(req);
-		if (!outcome.IsSuccess()) {
-			ThrowAwsError("DeleteNamespace", outcome);
-		}
+		auto inputs = Value::STRUCT({{"tableBucketARN", Value(arn.raw)}, {"namespace", Value(ns.namespace_name)}});
+		caller.CallChecked("DeleteNamespace", delete_namespace_op, inputs, arn.region);
 		deleted_namespaces++;
 	}
 }
@@ -1152,8 +1105,6 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 	}
 
 	auto caller = MakeCaller(context, data.secret_name);
-	auto provider = ResolveProvider(context, data.secret_name);
-	auto client = MakeClient(provider, data.arn.region);
 
 	idx_t deleted_tables = 0;
 	idx_t deleted_namespaces = 0;
@@ -1185,47 +1136,41 @@ void DeleteBucketFun(ClientContext &context, TableFunctionInput &data_p, DataChu
 
 	if (data.cascade) {
 		if (data.seal) {
-			if (HasBucketPolicy(client, data.arn.raw)) {
+			if (HasBucketPolicy(context, caller, data.arn)) {
 				warning = "table bucket already has a resource policy, so it was not sealed: a concurrent writer "
 				          "could add a table while it is being emptied";
 			} else {
-				Aws::S3Tables::Model::PutTableBucketPolicyRequest req;
-				req.SetTableBucketARN(data.arn.raw.c_str());
-				req.SetResourcePolicy(SealPolicy(data.arn).c_str());
-				auto outcome = client.PutTableBucketPolicy(req);
-				if (outcome.IsSuccess()) {
+				auto put_policy_op = AwsSdkCall::Resolve(context, "s3tables put-table-bucket-policy");
+				auto inputs = Value::STRUCT(
+				    {{"tableBucketARN", Value(data.arn.raw)}, {"resourcePolicy", Value(SealPolicy(data.arn))}});
+				auto outcome = caller.Call(put_policy_op, inputs, data.arn.region);
+				if (outcome.status.ok) {
 					sealed = true;
 				} else {
 					// The seal is an optimisation, not a correctness requirement: without it the
 					// cascade still empties the bucket, it just races a concurrent writer.
-					warning = "could not seal the table bucket (" + FromAws(outcome.GetError().GetExceptionName()) +
-					          "): emptying it unsealed";
+					warning = "could not seal the table bucket (" + outcome.status.error_code + "): emptying it unsealed";
 				}
 			}
 		}
 		try {
-			EmptyTableBucket(context, caller, client, data.arn, deleted_tables, deleted_namespaces);
+			EmptyTableBucket(context, caller, data.arn, deleted_tables, deleted_namespaces);
 		} catch (...) {
 			// Leave a surviving bucket exactly as it was found.
 			if (sealed) {
-				Aws::S3Tables::Model::DeleteTableBucketPolicyRequest unseal;
-				unseal.SetTableBucketARN(data.arn.raw.c_str());
-				client.DeleteTableBucketPolicy(unseal);
+				Unseal(context, caller, data.arn);
 			}
 			throw;
 		}
 	}
 
-	Aws::S3Tables::Model::DeleteTableBucketRequest req;
-	req.SetTableBucketARN(data.arn.raw.c_str());
-	auto outcome = client.DeleteTableBucket(req);
-	if (!outcome.IsSuccess()) {
+	auto delete_bucket_op = AwsSdkCall::Resolve(context, "s3tables delete-table-bucket");
+	auto outcome = caller.Call(delete_bucket_op, ArnInput(data.arn.raw), data.arn.region);
+	if (!outcome.status.ok) {
 		if (sealed) {
-			Aws::S3Tables::Model::DeleteTableBucketPolicyRequest unseal;
-			unseal.SetTableBucketARN(data.arn.raw.c_str());
-			client.DeleteTableBucketPolicy(unseal);
+			Unseal(context, caller, data.arn);
 		}
-		ThrowAwsError("DeleteTableBucket", outcome);
+		ThrowAwsError("DeleteTableBucket", outcome.status);
 	}
 
 	output.data[0].Append(Value("deleted"));
