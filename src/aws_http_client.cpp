@@ -318,7 +318,7 @@ public:
 			if (response->HasRequestError() || response->status == HTTPStatusCode::INVALID) {
 				aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
 				aws_response->SetClientErrorType(Aws::Client::CoreErrors::NETWORK_CONNECTION);
-				aws_response->SetClientErrorMessage(response->GetError().c_str());
+				aws_response->SetClientErrorMessage(response->GetDiagnostic().c_str());
 				return aws_response;
 			}
 
@@ -672,7 +672,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		// curl reports a connection that died mid-body as CURLE_PARTIAL_FILE on a response
 		// that carries the 200 it saw first (and the bytes received so far).
 		if (response->status == HTTPStatusCode::INVALID || response->HasRequestError()) {
-			result.error = response->GetError();
+			result.error = response->GetDiagnostic();
 			return result;
 		}
 		if (response_body.empty()) {
