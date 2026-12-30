@@ -577,7 +577,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			if (lower == "expect") {
 				has_expect = true;
 			}
-			headers[header.first] = header.second;
+			headers.Set(header.first, header.second);
 		}
 		// botocore - the wire oracle - never sends Expect: 100-continue for an in-memory body
 		// (only for file-like S3 bodies), but libcurl adds it to a POST/PUT at or above its
@@ -587,7 +587,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		static constexpr idx_t CURL_EXPECT_100_THRESHOLD = 1024 * 1024;
 		if (!has_expect && body.size() >= CURL_EXPECT_100_THRESHOLD &&
 		    (method == "POST" || method == "PUT" || method == "PATCH")) {
-			headers["expect"] = "";
+			headers.Set("expect", "");
 		}
 
 		unique_ptr<HTTPResponse> response;

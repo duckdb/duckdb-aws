@@ -797,7 +797,7 @@ void RunVariantCallJob(DatabaseInstance &db, VariantCallJob &job) {
 }
 
 void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
+	auto &context = state.GetClientContext();
 	auto &db = DatabaseInstance::GetDatabase(context);
 	AwsInstanceBinding aws_binding(db);
 	auto count = args.size();
@@ -880,7 +880,7 @@ void AwsSdkCallVariantExec(DataChunk &args, ExpressionState &state, Vector &resu
 //===--------------------------------------------------------------------===//
 
 void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
+	auto &context = state.GetClientContext();
 	auto count = args.size();
 	for (idx_t i = 0; i < count; i++) {
 		auto service = args.data[0].GetValue(i);
@@ -960,7 +960,7 @@ void ResolveEndpointExec(DataChunk &args, ExpressionState &state, Vector &result
 //===--------------------------------------------------------------------===//
 
 void ParseResponseExec(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
+	auto &context = state.GetClientContext();
 	auto count = args.size();
 	for (idx_t i = 0; i < count; i++) {
 		auto op = args.data[0].GetValue(i);

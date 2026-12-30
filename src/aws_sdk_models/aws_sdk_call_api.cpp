@@ -219,7 +219,7 @@ void AwsInstallInterruptCheck(AwsCallOptions &options, ClientContext &context) {
 	options.interrupt_check = [weak_context]() {
 		auto ctx = weak_context.lock();
 		if (ctx) {
-			ctx->BlockingInterruptCheck();
+			ctx->InterruptCheck();
 		}
 	};
 }
