@@ -251,7 +251,7 @@ public:
 			string response_body; // collected once, then written to the SDK response below
 
 			// Going through HTTPUtil::Request (rather than calling client->Get/Post/... directly)
-			// is what activates try_request, RunRequestWithRetry's backoff and LogRequest, and it
+			// applies the error policy, retry backoff and LogRequest, and it
 			// initializes the client for us, including the null-transport check.
 			switch (request_type) {
 			case RequestType::GET_REQUEST: {
@@ -266,7 +266,7 @@ public:
 					    response_body.append(const_char_ptr_cast(data), len);
 					    return true;
 				    });
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -274,7 +274,7 @@ public:
 				body_buffer = ReadRequestBody(request);
 				PostRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()),
 				                     body_buffer.size());
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				// POST is the one method that buffers into buffer_out; the transports fill both
 				// this and response->body, so take exactly one of them.
@@ -286,7 +286,7 @@ public:
 				string content_type = request->GetContentType().c_str();
 				PutRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()), body_buffer.size(),
 				                    content_type);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -295,25 +295,25 @@ public:
 				string content_type = request->GetContentType().c_str();
 				PatchRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()),
 				                      body_buffer.size(), content_type);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			case RequestType::HEAD_REQUEST: {
 				HeadRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			case RequestType::DELETE_REQUEST: {
 				DeleteRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			default: {
 				OptionsRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -543,7 +543,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
                                          const vector<pair<string, string>> &request_headers, const string &body,
                                          idx_t timeout_seconds, idx_t max_response_bytes) {
 	// Transport failures (DNS, connect, TLS, a stopped transfer) come back as INVALID
-	// responses because every request runs with try_request - those are what request_made
+	// responses because every request runs with error_policy RETURN_ERRORS - those are what request_made
 	// = false (and the caller's retry loop) is for. Any exception that still escapes here
 	// is a local, permanent condition - permission, configuration, interrupt, bad input -
 	// and propagates: retrying it cannot succeed, and swallowing it into a "TransportError"
@@ -645,7 +645,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 				    response_body.append(const_char_ptr_cast(data), len);
 				    return true;
 			    });
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			try {
 				response = session.Request(info);
 			} catch (std::exception &) {
@@ -665,24 +665,24 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			}
 		} else if (method == "POST") {
 			PostRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size());
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 			response_body = std::move(info.buffer_out);
 		} else if (method == "PUT") {
 			PutRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "PATCH") {
 			PatchRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "DELETE") {
 			DeleteRequestInfo info(url, headers, params);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "HEAD") {
 			HeadRequestInfo info(url, headers, params);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else {
 			throw NotImplementedException("HTTP method %s is not supported for aws_sdk_call", method);
