@@ -4,9 +4,9 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,30 +19,30 @@ FALLBACK_ENDPOINT = "s3.amazonaws.com"
 
 def run_test(unittest, test, env, directory):
     # A missing extension or require-env can otherwise be reported as success.
-    # Check the JUnit report to ensure that assertions actually ran, without skips.
-    report = directory / "results.xml"
-    report.unlink(missing_ok=True)
+    # Ask the runner to fail on skipped tests and check that exactly one test ran and passed.
     try:
         result = subprocess.run(
-            [str(unittest), test, "--reporter", "junit", "--out", str(report)],
+            [str(unittest), test, "--fail-require-skip"],
             cwd=ROOT,
             env=env,
             timeout=60,
+            capture_output=True,
+            text=True,
         )
     except subprocess.TimeoutExpired:
         print(f"Timed out: {test}")
         return False
-    if not report.is_file():
-        print(f"Missing test report: {test}")
-        return False
-    results = ET.parse(report).getroot()
+    output = result.stdout + result.stderr
+    summary = re.search(r"ran tests: (\d+) passed(?:, (\d+) failed)?, (\d+) skipped", output)
     passed = (
         result.returncode == 0
-        and bool(results.findall(".//testcase"))
-        and not any(results.findall(f".//{tag}") for tag in ("failure", "error", "skipped"))
+        and summary is not None
+        and summary.group(1) == "1"
+        and (summary.group(2) or "0") == "0"
+        and summary.group(3) == "0"
     )
     if not passed:
-        print(report.read_text())
+        print(output)
     return passed
 
 

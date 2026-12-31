@@ -90,7 +90,9 @@ run_required() { # <test file> [env...]
         exit "$status"
     fi
     # unittest exits 0 for an all-skipped run; a lost require-env must not pass vacuously.
-    if ! printf '%s' "$output" | grep -q "All tests passed"; then
+    # The raw catch2 binary prints "All tests passed"; duckdb's run_tests.py wrapper prints
+    # a per-file summary instead, where a skipped required file shows up in the "skipped" count.
+    if ! printf '%s' "$output" | grep -qE 'All tests passed|ran tests: [1-9][0-9]* passed, 0 skipped'; then
         echo "required suite $file did not pass (skipped or matched nothing)" >&2
         exit 3
     fi
@@ -104,11 +106,18 @@ run_required test/sql/aws_sdk_models_cli.test \
     PATH="$fixture/cli/bin:$PATH"
 
 echo "== cli source with no CLI on PATH"
+# Only the test runner's own interpreter stays reachable: duckdb's unittest is a Python
+# script, so PATH must still resolve python3, while no directory on it may hold an `aws`.
 mkdir -p "$fixture/nobin"
+python_dir=$(dirname "$(command -v python3)")
+if [ -x "$python_dir/aws" ]; then
+    echo "python3 shares its directory with an aws executable; cannot isolate the no-CLI case" >&2
+    exit 4
+fi
 run_required test/sql/aws_sdk_models_cli_absent.test \
     AWS_SDK_CLI_MODELS_ABSENT=1 \
     HOME="$fixture/home" \
     AWS_DATA_PATH="" \
-    PATH="$fixture/nobin"
+    PATH="$fixture/nobin:$python_dir"
 
 echo "aws_models_cli_source_test: all suites passed"
