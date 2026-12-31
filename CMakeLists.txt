@@ -128,7 +128,6 @@ find_package(
              redshift
              redshift-serverless
              cloudformation
-             s3tables
              s3)
 
 # The aws_sdk_models library core carries no aws-sdk-cpp: it needs only DuckDB
