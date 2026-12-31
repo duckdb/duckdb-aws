@@ -28,6 +28,8 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/function/table_function_input.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "aws_sdk_models_seams.hpp"
 

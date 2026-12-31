@@ -241,33 +241,21 @@ public:
 				if (lower == "host" || lower == "content-length") {
 					continue;
 				}
-				// Assign rather than Insert(): HTTPHeaders pre-seeds DuckDB's User-Agent and
-				// Insert() does not overwrite, which would drop the SDK's own user-agent.
-				headers[header.first.c_str()] = header.second.c_str();
+				// The SDK's User-Agent takes precedence over DuckDB's default.
+				headers.Set(header.first.c_str(), header.second.c_str());
 			}
 
 			unique_ptr<HTTPClient> client;
 			unique_ptr<HTTPResponse> response;
-			string body_buffer;   // request body storage, kept alive across the call
-			string response_body; // collected once, then written to the SDK response below
+			string body_buffer; // request body storage, kept alive across the call
 
 			// Going through HTTPUtil::Request (rather than calling client->Get/Post/... directly)
-			// is what activates try_request, RunRequestWithRetry's backoff and LogRequest, and it
+			// applies the error policy, retry backoff and LogRequest, and it
 			// initializes the client for us, including the null-transport check.
 			switch (request_type) {
 			case RequestType::GET_REQUEST: {
-				GetRequestInfo info(
-				    url, headers, *params,
-				    [&](const HTTPResponse &) {
-					    // Reset per attempt: a retry replays the content handler from the start.
-					    response_body.clear();
-					    return true;
-				    },
-				    [&](const_data_ptr_t data, idx_t len) {
-					    response_body.append(const_char_ptr_cast(data), len);
-					    return true;
-				    });
-				info.try_request = true;
+				GetRequestInfo info(url, headers, *params, nullptr, nullptr);
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -275,11 +263,8 @@ public:
 				body_buffer = ReadRequestBody(request);
 				PostRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()),
 				                     body_buffer.size());
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
-				// POST is the one method that buffers into buffer_out; the transports fill both
-				// this and response->body, so take exactly one of them.
-				response_body = std::move(info.buffer_out);
 				break;
 			}
 			case RequestType::PUT_REQUEST: {
@@ -287,7 +272,7 @@ public:
 				string content_type = request->GetContentType().c_str();
 				PutRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()), body_buffer.size(),
 				                    content_type);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -296,25 +281,25 @@ public:
 				string content_type = request->GetContentType().c_str();
 				PatchRequestInfo info(url, headers, *params, const_data_ptr_cast(body_buffer.c_str()),
 				                      body_buffer.size(), content_type);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			case RequestType::HEAD_REQUEST: {
 				HeadRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			case RequestType::DELETE_REQUEST: {
 				DeleteRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
 			default: {
 				OptionsRequestInfo info(url, headers, *params);
-				info.try_request = true;
+				info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 				response = http_util.Request(info, client);
 				break;
 			}
@@ -329,14 +314,11 @@ public:
 				aws_response->SetClientErrorMessage("No response received");
 				return aws_response;
 			}
-			if (response->status == HTTPStatusCode::INVALID) {
-				// No HTTP status came back at all: a connect/DNS/TLS failure, which try_request
-				// returns as a response carrying request_error instead of throwing. Report it as
-				// REQUEST_NOT_MADE with the message, so the SDK sees a retryable network error
-				// rather than an unknown status 0 with no explanation.
+			// The transfer can fail while reading the response body after the HTTP status has arrived.
+			if (response->HasRequestError() || response->status == HTTPStatusCode::INVALID) {
 				aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
 				aws_response->SetClientErrorType(Aws::Client::CoreErrors::NETWORK_CONNECTION);
-				aws_response->SetClientErrorMessage(response->GetError().c_str());
+				aws_response->SetClientErrorMessage(response->GetDiagnostic().c_str());
 				return aws_response;
 			}
 
@@ -344,15 +326,14 @@ public:
 			for (const auto &header : response->headers) {
 				aws_response->AddHeader(header.first.c_str(), header.second.c_str());
 			}
-			if (response_body.empty()) {
-				response_body = std::move(response->body);
-			}
-			if (!response_body.empty()) {
-				aws_response->GetResponseBody().write(response_body.data(), NumericCast<int64_t>(response_body.size()));
+			if (!response->body.empty()) {
+				aws_response->GetResponseBody().write(response->body.data(),
+				                                      NumericCast<int64_t>(response->body.size()));
 			}
 		} catch (std::exception &ex) {
 			aws_response->SetResponseCode(Aws::Http::HttpResponseCode::REQUEST_NOT_MADE);
-			aws_response->SetClientErrorType(Aws::Client::CoreErrors::NETWORK_CONNECTION);
+			// Keep setup and processing failures terminal to prevent the SDK from repeating the request.
+			aws_response->SetClientErrorType(Aws::Client::CoreErrors::UNKNOWN);
 			aws_response->SetClientErrorMessage(ex.what());
 		}
 		return aws_response;
@@ -546,7 +527,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
                                          const vector<pair<string, string>> &request_headers, const string &body,
                                          idx_t timeout_seconds, idx_t max_response_bytes) {
 	// Transport failures (DNS, connect, TLS, a stopped transfer) come back as INVALID
-	// responses because every request runs with try_request - those are what request_made
+	// responses because every request runs with error_policy RETURN_ERRORS - those are what request_made
 	// = false (and the caller's retry loop) is for. Any exception that still escapes here
 	// is a local, permanent condition - permission, configuration, interrupt, bad input -
 	// and propagates: retrying it cannot succeed, and swallowing it into a "TransportError"
@@ -596,7 +577,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			if (lower == "expect") {
 				has_expect = true;
 			}
-			headers[header.first] = header.second;
+			headers.Set(header.first, header.second);
 		}
 		// botocore - the wire oracle - never sends Expect: 100-continue for an in-memory body
 		// (only for file-like S3 bodies), but libcurl adds it to a POST/PUT at or above its
@@ -606,7 +587,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		static constexpr idx_t CURL_EXPECT_100_THRESHOLD = 1024 * 1024;
 		if (!has_expect && body.size() >= CURL_EXPECT_100_THRESHOLD &&
 		    (method == "POST" || method == "PUT" || method == "PATCH")) {
-			headers["expect"] = "";
+			headers.Set("expect", "");
 		}
 
 		unique_ptr<HTTPResponse> response;
@@ -616,8 +597,8 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 
 		if (method == "GET") {
 			// The response callback runs before any body bytes, so status and headers survive
-			// an early stop of the transfer (the client reports an aborted receive as an
-			// error, not as this response).
+			// an early stop of the transfer (a stopped delivery is reported on the response,
+			// not as an error).
 			bool body_overflow = false;
 			int32_t seen_status = 0;
 			GetRequestInfo info(
@@ -633,32 +614,25 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 					    seen_headers[header.first] =
 					        StringUtil::Join(server_response.headers.GetHeaderValues(header.first), ", ");
 				    }
-				    return true;
+				    return HTTPResponseAction::CONTINUE;
 			    },
 			    [&](const_data_ptr_t data, idx_t len) {
 				    if (max_response_bytes > 0 && response_body.size() + len > max_response_bytes) {
 					    // Over the caller's bound: stop the transfer instead of buffering
 					    // the rest of an arbitrarily large body.
 					    body_overflow = true;
-					    return false;
+					    return HTTPResponseAction::STOP;
 				    }
 				    if (response_body.size() + len > response_body.capacity()) {
 					    AwsBodyStats::Copy("response.receive_regrow", response_body.size());
 				    }
 				    response_body.append(const_char_ptr_cast(data), len);
-				    return true;
+				    return HTTPResponseAction::CONTINUE;
 			    });
-			info.try_request = true;
-			try {
-				response = session.Request(info);
-			} catch (std::exception &) {
-				// A deliberately stopped transfer may surface as a client error; it is not one.
-				if (!body_overflow) {
-					throw;
-				}
-				response.reset();
-			}
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+			response = session.Request(info);
 			if (body_overflow) {
+				D_ASSERT(!response || response->stopped_by_callback);
 				result.request_made = true;
 				result.body_overflow = true;
 				result.status = seen_status;
@@ -668,24 +642,23 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 			}
 		} else if (method == "POST") {
 			PostRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size());
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
-			response_body = std::move(info.buffer_out);
 		} else if (method == "PUT") {
 			PutRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "PATCH") {
 			PatchRequestInfo info(url, headers, params, const_data_ptr_cast(body.c_str()), body.size(), content_type);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "DELETE") {
 			DeleteRequestInfo info(url, headers, params);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else if (method == "HEAD") {
 			HeadRequestInfo info(url, headers, params);
-			info.try_request = true;
+			info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 			response = session.Request(info);
 		} else {
 			throw NotImplementedException("HTTP method %s is not supported for aws_sdk_call", method);
@@ -699,7 +672,7 @@ AwsRawHttpResponse PerformAwsHttpRequest(DatabaseInstance &db, const string &met
 		// curl reports a connection that died mid-body as CURLE_PARTIAL_FILE on a response
 		// that carries the 200 it saw first (and the bytes received so far).
 		if (response->status == HTTPStatusCode::INVALID || response->HasRequestError()) {
-			result.error = response->GetError();
+			result.error = response->GetDiagnostic();
 			return result;
 		}
 		if (response_body.empty()) {

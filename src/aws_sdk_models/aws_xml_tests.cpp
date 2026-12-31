@@ -8,6 +8,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/table_function_input.hpp"
 #include "utils/utils.hpp"
 
 #include <functional>

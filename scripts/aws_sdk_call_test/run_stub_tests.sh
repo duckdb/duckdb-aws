@@ -57,7 +57,10 @@ run_required() {
     if [ "$status" -ne 0 ]; then
         exit "$status"
     fi
-    if ! printf '%s' "$output" | grep -q "All tests passed"; then
+    # The raw catch2 binary prints "All tests passed"; the run_tests.py wrapper the
+    # extension-ci-tools Makefile builds prints a per-file summary instead, where a
+    # skipped required file shows up in the "skipped" count.
+    if ! printf '%s' "$output" | grep -qE 'All tests passed|ran tests: [1-9][0-9]* passed, 0 skipped'; then
         echo "FAIL: required stub suite $file executed no assertions (skipped or matched nothing)" >&2
         exit 3
     fi

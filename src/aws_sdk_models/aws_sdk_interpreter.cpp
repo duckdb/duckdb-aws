@@ -19,7 +19,6 @@
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "utf8proc_wrapper.hpp"
-#include "miniz_wrapper.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -32,6 +31,7 @@
 #include <cstring>
 #include <random>
 #include <thread>
+#include <zlib.h>
 
 namespace duckdb {
 
@@ -1516,11 +1516,26 @@ void ApplyAwsRequestCompression(const AwsServiceModel &model, const AwsOperation
 		                            body.size());
 	}
 	AwsBodyPhase compress_phase("request.compress");
-	string compressed(MiniZStream::MaxCompressedLength(body.size()), '\0');
-	size_t compressed_size = compressed.size();
-	MiniZStream stream;
-	stream.Compress(body.data(), body.size(), &compressed[0], &compressed_size);
-	compressed.resize(compressed_size);
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	// windowBits 15+16 selects the gzip wrapper (header, deflate body, CRC footer).
+	if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+		throw InternalException("operation %s: failed to initialize gzip compression", operation.name);
+	}
+	// deflateBound must run after deflateInit2 so the bound includes the gzip wrapper.
+	string compressed(deflateBound(&zs, static_cast<uLong>(body.size())), '\0');
+	// zlib's next_in is non-const unless ZLIB_CONST is defined; deflate never writes it.
+	zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(body.data()));
+	zs.avail_in = static_cast<uInt>(body.size());
+	zs.next_out = reinterpret_cast<Bytef *>(&compressed[0]);
+	zs.avail_out = static_cast<uInt>(compressed.size());
+	auto z_ret = deflate(&zs, Z_FINISH);
+	if (z_ret != Z_STREAM_END) {
+		deflateEnd(&zs);
+		throw InternalException("operation %s: failed to gzip the request body (zlib error %d)", operation.name, z_ret);
+	}
+	compressed.resize(zs.total_out);
+	deflateEnd(&zs);
 	request.body = std::move(compressed);
 	// botocore _set_compression_header: append to an existing Content-Encoding.
 	for (auto &header : request.headers) {
